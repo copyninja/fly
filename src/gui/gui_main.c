@@ -8695,6 +8695,21 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         dirty = true;
                         break;
                     }
+                    /* Cmd+Shift+Enter toggles maximize/restore of the active 2x2 pane (preserves all 4 sessions). */
+                    if (cmd && !ctrl && shift && (key == SDLK_RETURN || key == SDLK_KP_ENTER)) {
+                        if (app.grid_2x2) {
+                            app.grid_2x2 = false;
+                            snprintf(app.status_msg, sizeof(app.status_msg), "Maximized pane %d (Cmd+Shift+Enter to restore 2x2)", app.grid_active + 1);
+                        } else {
+                            app.grid_2x2 = true;
+                            if (!app.grid_sids[0][0] && app.rt && app.rt->session.id[0]) {
+                                snprintf(app.grid_sids[0], sizeof(app.grid_sids[0]), "%s", app.rt->session.id);
+                            }
+                            snprintf(app.status_msg, sizeof(app.status_msg), "Restored 2x2 grid");
+                        }
+                        dirty = true;
+                        break;
+                    }
                     /* Cmd+1..4 switches straight to 2x2 pane 1..4 (turns on 2x2 if off). */
                     if (cmd && !ctrl && !shift && key >= SDLK_1 && key <= SDLK_4) {
                         int target = (int)(key - SDLK_1);

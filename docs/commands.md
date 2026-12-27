@@ -67,6 +67,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 
 - `Cmd+K` — open Command Palette
 - `Cmd+1`–`Cmd+4` — switch to 2x2 session pane 1–4 (opens 2x2 grid if single view)
+- `Cmd+Shift+Enter` — maximize / restore the active 2x2 session pane (preserves all 4 panes)
 - `Cmd+F` — open sidebar and focus SQLite FTS5 search
 - `Cmd+Shift+F` — open inline Find-in-Session bar (`Enter`/`Down` next, `Shift+Enter`/`Up` prev, `Esc` close)
 - `Cmd+N` — start a new SQLite session
