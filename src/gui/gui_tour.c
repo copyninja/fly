@@ -126,6 +126,16 @@ static const fly_tour_step_t k_tour_steps[] = {
         .payload = "Write a short C script using #include \"fly/script.h\" that parses a JSON string with yyjson and compresses it with zstd, then explain how to run it via `fly script`.",
         .action = FLY_TOUR_ACT_PASTE_PROMPT,
     },
+    {
+        .id = "extend",
+        .category = "AI & Scripts",
+        .title = "Self-Extend & Rebuild",
+        .summary = "Add new tools or slash commands in pure C23, register them in fly.modules, and run `fly rebuild` to compile them right into the running binary.",
+        .hint = "Shows exact working code from ext/example_hello.c plus the live rebuild loop.",
+        .btn_label = "Show /extend-demo",
+        .payload = "/extend-demo",
+        .action = FLY_TOUR_ACT_COMMAND,
+    },
 };
 
 enum { K_TOUR_COUNT = (int)(sizeof(k_tour_steps) / sizeof(k_tour_steps[0])) };
@@ -181,6 +191,7 @@ uint32_t fly_tour_mark_for_cmd(uint32_t mask, const char *cmd) {
         cmd_starts_with(cmd, "/mode") || cmd_starts_with(cmd, "/cwd")) {
         mask = fly_tour_mark_done(mask, 10);
     }
+    if (cmd_starts_with(cmd, "/extend-demo")) mask = fly_tour_mark_done(mask, 12);
     return mask;
 }
 

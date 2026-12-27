@@ -4,27 +4,30 @@ A minimal, single-binary AI coding agent and graphical workspace written in **pu
 
 `fly` implements a Pi-style agent core that compiles cleanly with both `clang` and [`ftlc`](https://rysana.com/ftlc), paired with an optional native **Clay + `SDL_GPU` + HarfBuzz/FreeType** GUI built directly into the same executable.
 
-- **Compile-time extensions:** C modules listed in [`fly.modules`](fly.modules) are compiled straight into the binary (with a JSONL-over-stdio runtime escape hatch for external scripts/tools).
-- **SQLite where we can, TOML for config, JSON where we must:** Sessions, full-text search (FTS5), binary image blobs, auth keys, project trust, and favorites live in `~/.fly/fly.db` (WAL mode). Config lives in `~/.fly/config.toml`.
+- **Compile-time extensions & pure-C scripting:** C modules listed in [`fly.modules`](fly.modules) compile straight into the binary, with both a **pure-C23 MCP client** (JSON-RPC 2.0 over stdio) and JSONL-over-stdio subprocess tools as runtime escape hatches. `fly script` ships 12 vendored pure-C libraries behind [`include/fly/script.h`](include/fly/script.h).
+- **SQLite where we can, TOML for config, JSON where we must:** Sessions (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), full-text search (FTS5), binary image blobs, auth keys, project trust, and favorites live in `~/.fly/fly.db` (WAL mode). Config lives in `~/.fly/config.toml`.
 - **Full Indic text shaping:** Weight-matched HarfBuzz + FreeType rendering across English, monospace, and all 9 major Indic scripts (Kannada, Devanagari, Tamil, Telugu, Malayalam, Bengali, Gujarati, Gurmukhi, Odia), including cluster-safe caret movement, wrapping, and IME input.
-- **Everything vendored:** Mbed TLS 3.6 LTS, SQLite (+ FTS5), Clay `v0.14`, SDL3 (`SDL_GPU`), FreeType, HarfBuzz, NanoSVG, `stb_image`, and `miniz` live under `vendor/`.
+- **Everything vendored:** Mbed TLS 3.6 LTS, SQLite (+ FTS5), Clay `v0.14`, SDL3 (`SDL_GPU`), FreeType, HarfBuzz, NanoSVG, `stb_image`, `miniz`, plus the pure-C scripting SDK (`yyjson`, `yxml`, `utf8proc`, `mpack`, `Monocypher`, `zstd`, `libyaml`, `PCRE2`, `stb_image_write`/`resize`, `tree-sitter`, `lexbor`) live under `vendor/`.
 
 ---
 
 ## Features
 
 ### Graphical Workspace (`build/fly-gui` / `build/fly.app`)
-- **Rich block stream:** Markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[link](url)`, tables, task lists), syntax-highlighted code, collapsible thinking/tool cards, inline SVG (NanoSVG), and drag-and-drop raster images (`stb_image` → SQLite `blobs`).
-- **Interactive visuals:** Declarative `fly-ui` widgets (tabs, toggles, checkboxes, sliders, choices, sparklines, buttons), interactive cycle-safe DAG graphs, sortable tables, and native charts (`bar`, `line`, `scatter`, `sparkline`, `flamegraph`) parsed from ```` ```fly-chart ```` or `render_chart` (tables also convert directly with **As Chart**).
-- **Actionable diffs:** Live `edit` tool calls render as unified/split diff cards where **Reject** atomically reverts the hunk on disk and **Accept** re-applies it.
-- **Auto session titling:** After 2 user interactions in an unnamed session, a background LLM call summarizes the chat into a short title (matching the conversation's language) for the sidebar and window title. Use `/title [custom name]` to summarize on demand or rename directly.
-- **Favorites & search:** Star any block into SQLite `favorites` and jump back from the reverse-chronological `/favorites` view. Search across all sessions with FTS5 from the sidebar or CLI.
-- **Export (`markdown`, `html`, `json`, `docx`):** `/export` opens an interactive modal with format pills, directory picker, preset folders (`Launch dir`, `~`, `Desktop`, `Downloads`), and filename editing. `.docx` exports real OOXML via vendored `miniz` with full UTF-8 Indic preservation; `.html` embeds vector SVG charts.
-- **Editor-grade input:** Monospace prompt box with proportional Indic fallback, clickable URLs & existing local filepaths, draggable scrollbars, drag-to-select across stream blocks, slash command autocomplete (`/`), Command Palette (`Cmd+K`), and macOS/readline editing shortcuts (`Cmd+A/C/X/V`, `Ctrl+A/E/K/U/W/Y/P/N/B/F`, `Option+Left/Right`, `Shift` selection).
+- **Rich block stream & themes:** Markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[link](url)`, tables, task lists), collapsible thinking/tool cards, inline SVG (NanoSVG, with **Raw SVG** / **Rendered** toggle), drag-and-drop raster images (`stb_image` → SQLite `blobs`), dual vibes (`crisp` Linear/Raycast vs `warm` Claude/Craft) × dark/light themes, and **9 high-contrast syntax highlighting themes** + `auto`.
+- **Interactive visuals:** Declarative `fly-ui` widgets, interactive cycle-safe DAG graphs, sortable tables, and native charts (`bar`, `line`, `scatter`, `sparkline`, `flamegraph`) parsed from ```` ```fly-chart ```` or `render_chart` (tables convert directly via **As Chart**).
+- **2×2 Parallel Split Workspace:** Run up to 4 independent sessions simultaneously with real parallel `pthread_t` workers (`/split`, `Cmd+1`–`4` switch panes, `Cmd+Shift+Enter` maximize/restore active pane). Each session pins its own `cwd`, `model_provider`, `model_id`, and `thinking_level` in SQLite.
+- **Multi-provider profiles & live model pickers:** Manage named `[providers.<name>]` profiles (with per-profile `aux_model` and SQLite auth keys) and Quick Presets (`OpenAI`, `OpenRouter`, `Ollama`, `LM Studio`, `Gemini`) inside `/config`. Both `/config` (**Model ID** & **Aux Model**, with `Up`/`Down`/`Enter` keyboard selection) and the bottom status bar model pill (`/models`) fetch and filter live `/v1/models` responses asynchronously.
+- **Workspace Git panel & actionable diffs:** Live `edit` tool calls render as unified/split diff cards with atomic hunk **Accept** / **Reject**. The `Changes` drawer adds `Unstaged`/`Staged` tabs, untracked files, async **Stage / Unstage / Stage All**, per-hunk **Revert**, and **Commit**, auto-refreshing after `edit`/`write`/`bash`.
+- **Bottom status bar & navigation:** Clean `TopBar` + pinned `28px` footer (`cwd` and `git:<branch>*` on the left; model picker, thinking level, `ctx`/cost, and live streaming `tok/s` on the right). Includes **Find-in-Session** (`Cmd+Shift+F` / `/find`), clickable `/tree` branch DAG, `/stats` model bar chart + 14-day sparkline + optional `daily_budget_usd` warning, `/tour` interactive guide, rich Markdown `/help`, sidebar `All` / `This cwd` filter with pagination, and natural macOS scrolling.
+- **Streaming controls:** Non-destructive tree-branch **Edit** & **Regen** (forks strictly before the turn in SQLite, with a dismissible branch-edit chip), follow-up prompt **Queue** (auto-queues per busy pane in `2x2` mode), mid-run steering, and live elapsed / `tok/s` readout.
+- **Favorites, `Save As`, and `/export`:** Star any block into SQLite `favorites` (`/favorites`), save individual blocks via native macOS `Save As` (`.svg`, `.csv`, `.json`, `.patch`, detected source extensions, `.md`), or export full sessions as `markdown`, `html` (embedded SVG charts), `json`, or `docx` (OOXML via vendored `miniz` with full Indic UTF-8).
+- **Editor-grade input:** Monospace prompt box with proportional Indic fallback, clickable URLs & local filepaths, draggable scrollbars, drag-to-select across stream blocks, slash command autocomplete (`/`), `@file` fuzzy mentions, Command Palette (`Cmd+K`), and macOS/readline editing shortcuts.
 
 ### Headless Core & Tools
-- **Providers:** `anthropic` (Messages API), `openai-completions` (Chat Completions + LM Studio / Ollama / compatible servers), `openai-responses`.
-- **Built-in tools:** `read`, `bash`, `edit`, `write`, `web_search` (`duckduckgo` zero-key fallback, `brave`, `tavily`, `exa`, `searxng`, `custom`), `web_fetch` (`direct` Mbed TLS + HTML-to-text, `jina`, `firecrawl`, `custom`), and `fly_docs` (offline FTS5 search over embedded app docs).
+- **Providers:** `anthropic` (Messages API), `openai-completions` (Chat Completions + OpenRouter / LM Studio / Ollama / Gemini / compatible servers), `openai-responses`.
+- **Built-in tools:** `read`, `bash`, `edit`, `write`, `glob`, `grep` (PCRE2 `regex: true` in `clang` builds), `ls`, `web_search` (`duckduckgo` zero-key fallback, `brave`, `tavily`, `exa`, `searxng`, `custom`), `web_fetch` (`direct` Mbed TLS + `lexbor` HTML5 parser, `jina`, `firecrawl`, `custom`), and `fly_docs` (offline FTS5 search over embedded app docs).
+- **Pure-C23 MCP client:** Connects `[mcp]` stdio JSON-RPC 2.0 servers (tools, resources, prompts, `/mcp reload`, editable in `/config`, gated by SQLite `project_trust`).
 - **GUI-only tools:** `render_widget` and `render_chart`.
 - **Embedded offline docs:** `docs/commands.md`, `docs/config.md`, `SPEC.md`, `GUI_SPEC.md`, `bench/README.md`, and `include/fly/api.h` are compiled into the binary as hex byte arrays and indexed with an in-memory SQLite FTS5 index.
 - **Output modes:** `--mode gui` (default for GUI build), `--print` (`-p`), `--mode json` (JSONL event stream), and `--mode rpc`.
@@ -126,6 +129,8 @@ commands = ["/path/to/my-tool-server"]
 make test                         # M0–M5 core & integration suite
 make test-m3                      # SQLite + core file/shell tools
 python3 tests/test_web.py build/fly
+python3 tests/test_mcp.py build/fly
+make script-test                  # Verify all 12 bundled pure-C script libs
 make gui-test                     # Builds build/fly-gui and runs --gui-self-test
 make gui-bench                    # Shaping, layout, tokenizer & DAG benchmarks
 make bench                        # Core benchmarks (see bench/README.md)
@@ -148,12 +153,13 @@ make tsan                         # TSan
 | `src/session/` | Prompt builder, compaction, SQLite WAL + FTS5 store (`store_sqlite.c`) |
 | `src/modes/` | `runtime.c`, `print.c`, `json.c`, `rpc.c`, `event_json.c` |
 | `src/modules/` | Built-in tools, LLM providers, and `stdio_tools` extension host |
-| `src/gui/` | Clay + `SDL_GPU` + HarfBuzz/FreeType UI, charts, widgets, diffs, SVG/images, `.docx`/HTML/MD/JSON export |
+| `src/gui/` | Clay + `SDL_GPU` + HarfBuzz/FreeType UI (`gui_main.c`, `gui_internal.h`, `gui_drawer.c`, `gui_overlays.c`, `gui_bench.c`, `gui_git.c`, `gui_usage.c`, `gui_find.c`, `gui_tour.c`, charts, widgets, diffs, syntax themes, SVG/images, `.docx`/HTML/MD/JSON export) |
+| `src/script/` | Pure-C scripting SDK glue (`libfly_script.a`, `include/fly/script.h`) |
 | `src/core/` | CLI, docs index, module registry, extension API host, self-rebuild |
 | `tools/` | Pure-C23 build generators (`gen_manifest.c`, `gen_docs.c`) |
-| `vendor/` | Mbed TLS, SQLite, Clay, SDL3, FreeType, HarfBuzz, NanoSVG, `stb_image`, `miniz` |
+| `vendor/` | Mbed TLS, SQLite, Clay, SDL3, FreeType, HarfBuzz, NanoSVG, `stb`, `miniz`, `yyjson`, `yxml`, `utf8proc`, `mpack`, `Monocypher`, `zstd`, `libyaml`, `PCRE2`, `tree-sitter`, `lexbor` |
 | `docs/` | [`commands.md`](docs/commands.md), [`config.md`](docs/config.md) |
-| `tests/` | Unit & end-to-end test suite (`test_m0.sh`–`test_m5.py`, `test_web.py`) |
+| `tests/` | Unit & end-to-end test suite (`test_m0.sh`–`test_m5.py`, `test_web.py`, `test_mcp.py`, `test_script_libs.c`) |
 | `bench/` | Benchmarks comparing `fly` against Pi ([`bench/README.md`](bench/README.md)) |
 
 ---

@@ -2621,6 +2621,64 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
     if (raw[0] == '/') tour_mark_cmd(app, raw);
 
     /* Built-in local GUI slash commands (instant, zero API call). */
+    if (strcmp(raw, "/extend-demo") == 0) {
+        fly_blocks_append_markdown(
+            &app->blocks,
+            "## Self-Extending `fly` at Runtime (Pure C23 + `fly rebuild`)\n\n"
+            "`fly` compiles user extensions directly into its single binary using `fly.modules` and `tools/gen_manifest.c` — zero dynamic loader, zero runtime overhead.\n\n"
+            "### 1. Write a C23 Module (`ext/example_hello.c`)\n"
+            "```c\n"
+            "#include \"fly/module.h\"\n"
+            "#include <stdio.h>\n\n"
+            "static fly_status_t hello_greet_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {\n"
+            "    const fly_json_t *nm = fly_json_obj_get(ctx->args, \"name\");\n"
+            "    const char *who = (nm && nm->kind == FLY_JSON_STRING) ? nm->as.string.ptr : \"world\";\n"
+            "    char msg[256];\n"
+            "    snprintf(msg, sizeof(msg), \"Hello, %s (from compiled-in C extension)!\", who);\n"
+            "    return fly_tool_result_set_text(out, msg, false);\n"
+            "}\n\n"
+            "static fly_status_t hello_cmd(const char *args, void *user_ctx, fly_buf_t *out_text) {\n"
+            "    (void)user_ctx;\n"
+            "    return fly_buf_append_fmt(out_text, \"Hello, %s! (/hello slash command)\", (args && args[0]) ? args : \"world\");\n"
+            "}\n\n"
+            "static fly_status_t example_hello_init(fly_api_t *api, void **out_state) {\n"
+            "    (void)out_state;\n"
+            "    fly_agent_tool_t tool = {\n"
+            "        .name = \"hello_greet\", .label = \"Hello Greet\",\n"
+            "        .description = \"Greet someone from example_hello.\",\n"
+            "        .parameters_json = \"{\\\"type\\\":\\\"object\\\",\\\"required\\\":[\\\"name\\\"],\\\"properties\\\":{\\\"name\\\":{\\\"type\\\":\\\"string\\\"}}}\",\n"
+            "        .execute = hello_greet_exec,\n"
+            "    };\n"
+            "    fly_status_t st = api->register_tool(api, &tool);\n"
+            "    if (st != FLY_OK) return st;\n"
+            "    fly_command_def_t cmd = { .name = \"hello\", .description = \"Greeting command\", .handler = hello_cmd };\n"
+            "    return api->register_command(api, &cmd);\n"
+            "}\n\n"
+            "FLY_EXPORT_MODULE(example_hello) = {\n"
+            "    .abi_version = FLY_ABI_VERSION, .name = \"example-hello\", .version = \"0.1.0\",\n"
+            "    .kind_flags = FLY_MOD_EXT, .priority = 100,\n"
+            "    .description = \"Example compile-time user extension\",\n"
+            "    .init = example_hello_init, .shutdown = nullptr,\n"
+            "};\n"
+            "```\n\n"
+            "### 2. Register in `fly.modules`\n"
+            "```text\n"
+            "example_hello ext/example_hello.c\n"
+            "```\n\n"
+            "### 3. Rebuild & Verify (even from inside a live session!)\n"
+            "```sh\n"
+            "./build/fly rebuild --dry-run    # preview exact compiler command\n"
+            "./build/fly rebuild              # regenerate manifest & swap in new binary\n"
+            "./build/fly --list-modules       # confirms example-hello is compiled in\n"
+            "make gui-test && make app        # rebuild GUI bundle with the new module\n"
+            "```\n\n"
+            "### 4. Ask `fly` to Extend Itself\n"
+            "Try sending:\n"
+            "> *\"Add a new C module in `ext/pomodoro.c` with a `/timer` command, register it in `fly.modules`, run `fly rebuild --dry-run`, then rebuild and verify with `--list-modules`.\"*"
+        );
+        app->auto_scroll = true;
+        return;
+    }
     if (strcmp(raw, "/tour") == 0) {
         tour_open(app);
         return;
@@ -5132,6 +5190,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
     static const slash_item_t k_slash[] = {
         { "/help",            "/help",                          "Show commands & keyboard shortcuts",         "builtin", false },
         { "/tour",            "/tour [reset]",                  "Interactive feature tour in side drawer",    "builtin", false },
+        { "/extend-demo",     "/extend-demo",                   "Walkthrough: add C module + fly rebuild",    "ext",     false },
         { "/docs",            "/docs [search <q> | name]",      "Browse/search embedded docs offline",        "builtin", false },
         { "/config",          "/config",                        "Open Settings & API key modal",              "builtin", false },
         { "/new",             "/new",                           "Start a new SQLite session",                 "session", false },
@@ -5238,6 +5297,7 @@ static void apply_slash_item(gui_app_t *app, const slash_item_t *it, bool execut
 int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
     static const palette_item_t k_base[] = {
         { "Open Interactive Tour",           "/tour",    "/tour" },
+        { "Self-Extend & Rebuild Walkthrough","/extend-demo", "/extend-demo" },
         { "Insert Full G2 Viz Suite",        "/viz",     "/viz" },
         { "Insert Interactive Widget Card",  "/widget",  "/widget" },
         { "Insert Charts & Flamegraph",      "/charts",  "/charts" },

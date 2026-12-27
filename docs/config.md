@@ -2,7 +2,7 @@
 
 All persistent user data lives under `~/.fly/`:
 
-- `~/.fly/config.toml` — provider, model, base URL, thinking level, web tool backends, and optional `stdio_tools`
+- `~/.fly/config.toml` — default provider/model, named `[providers.<name>]` profiles, `aux_*`, `theme`, `style`, `syntax_theme`, `daily_budget_usd`, `tool_mode`/`tool_allow`/`tool_deny`, `[mcp]`, `[web.search]`, `[web.fetch]`, and optional `[stdio_tools]`
 - `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, and `favorites`
 - `~/.fly/last_export_dir` — remembered folder for `/export` (defaults to launch directory, then `$HOME`)
 - `~/.fly/last_cwd` — remembered workspace folder when `fly.app` is launched from Finder (`cwd = "/"`)
@@ -80,8 +80,8 @@ commands = []
 
 For LLM providers, keys resolve in order:
 1. `--api-key` CLI override
-2. Provider environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.)
-3. SQLite `auth` table (editable from `/config` in the GUI)
+2. SQLite `auth` table keyed by active profile name (editable from `/config` in the GUI)
+3. Provider environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.)
 
 For `web_search` / `web_fetch`, keys resolve in order:
 1. Inline TOML `api_key`

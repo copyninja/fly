@@ -24,15 +24,17 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 - `vendor/nanosvg/` — NanoSVG header-only SVG → RGBA8 rasterizer.
 - `vendor/stb/` — `stb_image.h` header-only PNG/JPEG/BMP/GIF/TGA decoder.
 - `vendor/miniz/` — `miniz` 3.0.2 single-file ZIP/DEFLATE library (used by `gui_docx.c` for `.docx` export).
+- Pure-C scripting SDK (`build/libfly_script.a`, `include/fly/script.h`, bundled into `fly.app/Contents/Resources/script_sdk/`): `yyjson`, `yxml`, `utf8proc`, `mpack`, `Monocypher`, `zstd`, `libyaml`, `PCRE2` (interpreter mode, no JIT), `stb_image_write`/`stb_image_resize` (`src/script/fly_script_stb.c`), `tree-sitter` (+ C/Py/JS/JSON/TOML grammars), `lexbor`. (`clang` builds define `-DFLY_HAVE_SCRIPT_LIBS=1`; `ftlc` builds fall back to pure-C23.)
 
 ## Directory Map
 
 | Path | Responsibility |
 | --- | --- |
 | `include/fly/` | Public C23 headers (`api.h`, `store.h`, `tools.h`, `docs.h`, `http.h`, `runtime.h`, etc.) |
-| `src/modules/tools/` | Built-in tools: `read.c`, `bash.c`, `edit.c`, `write.c`, `web.c` (`web_search`/`web_fetch`), `docs.c` (`fly_docs`) |
+| `src/modules/tools/` | Built-in tools: `read.c`, `bash.c`, `edit.c`, `write.c`, `search.c` (`glob`/`grep`/`ls`), `web.c` (`web_search`/`web_fetch`), `docs.c` (`fly_docs`) |
+| `src/modules/ext/` | `stdio_tools.c` (JSONL-over-stdio), `mcp_client.c` (pure-C23 JSON-RPC 2.0 MCP client) |
 | `src/modules/providers/` | `anthropic.c`, `openai_compat.c`, `openai_responses.c` |
-| `src/session/store_sqlite.c` | Only TU including `sqlite3.h`; owns `sessions`, `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, and lazy `:memory:` `docs_fts` |
+| `src/session/store_sqlite.c` | Only TU including `sqlite3.h`; owns `sessions` (with pinned `cwd`/`model_provider`/`model_id`/`thinking_level` + pagination), `entries` (+ usage aggregation by model & day), `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, and lazy `:memory:` `docs_fts` |
 | `src/gui/gui_fonts.{h,c}` | Logical fonts (`FLY_FONT_UI`, `FLY_FONT_MONO`, `FLY_FONT_UI_BOLD`) + weight-matched Indic fallbacks (all 9 scripts) |
 | `src/gui/gui_text.{h,c}` | Script-run itemizer, HarfBuzz shaping, R8 glyph atlas, Indic-safe cluster stepping, hit-testing, wrapping |
 | `src/gui/gui_gpu.{h,c}` | `SDL_GPU` single-pass batcher (`sdf_box`, `vector_aa`, `text_atlas`, `image_quad`) |
@@ -40,7 +42,15 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 | `src/gui/gui_blocks.{h,c}` | Block stream (`USER`, `PROSE`, `THINKING`, `CODE`, `DIFF`, `TOOL`, `ERROR`, `CHART`, `GRAPH`, `TABLE`, `WIDGET`, `IMAGE`, `SVG`), `file_path`, `fav_id` |
 | `src/gui/gui_viz.{h,c}` | Line/Bar/Scatter/Sparkline/Flamegraph, interactive cycle-safe DAG, sortable table |
 | `src/gui/gui_widgets.{h,c}` | Safe declarative `fly-ui` JSON → Clay AST widget engine |
-| `src/gui/gui_syntax.{h,c}` | Line syntax tokenizer, side-by-side diff pairing, diff path extraction, atomic hunk apply/revert (`fly_diff_apply_hunk`) |
+| `src/gui/gui_internal.h` | Shared GUI state (`gui_app_t`, `ui_ev_queue_t`, `str_arena_t`, `gui_theme_t`, `focus_target_t`) and cross-TU prototypes |
+| `src/gui/gui_syntax.{h,c}` | Line syntax tokenizer, 9 high-contrast syntax themes + `auto`, side-by-side diff pairing, diff path extraction, atomic hunk apply/revert (`fly_diff_apply_hunk`) |
+| `src/gui/gui_git.{h,c}` | Workspace Git snapshot, staging/unstaging, stage-all, commit (invoked via async workers) |
+| `src/gui/gui_usage.{h,c}` | Local fallback pricing, `/stats` model usage bar chart, 14-day sparkline, `/tree` session DAG (`fly_graph_node_t.id[64]`) |
+| `src/gui/gui_find.{h,c}` | Pure-C23 Find-in-Session (`Cmd+Shift+F` / `/find`) scanner and navigation state |
+| `src/gui/gui_tour.{h,c}` | 13-step interactive Tour state & progress persistence (`~/.fly/tour_progress`) |
+| `src/gui/gui_drawer.c` | Right drawer panels (`Pinned`, `Tour`, full `Changes` Git panel) |
+| `src/gui/gui_overlays.c` | Floating overlays (`FindBar`, `Export`, `Config` with inline model pickers, `Models`, `Palette`, `Approval`, `Rename`, context menus) |
+| `src/gui/gui_bench.c` | `fly_gui_write_icon_ppm()`, `fly_gui_export_session()`, `fly_gui_bench()` |
 | `src/gui/gui_md.{h,c}` | Rich Markdown block + inline parser (`**bold**`, `*italic*`, `` `code` ``, `[link](url)`, `~~strike~~`, tables, tasks) |
 | `src/gui/gui_svg.{h,c}` | NanoSVG rasterizer |
 | `src/gui/gui_img.{h,c}` | `stb_image` raster decoder + format checks |
@@ -48,9 +58,9 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 | `src/gui/gui_docx.{h,c}` | Pure-C OOXML `.docx` exporter via vendored `miniz` |
 | `src/gui/gui_links.{h,c}` | Clickable URL & existing filepath scanner (`stat()`-verified, `:line[:col]` stripped, `SDL_OpenURL`) |
 | `src/gui/gui_icon.{h,c}` | Procedural SDF colorful dragonfly app icon (feeds `SDL_SetWindowIcon` and `.icns`) |
-| `src/gui/gui_main.c` | Workspace UI, `ComposerBox` (`FLY_FONT_MONO`, `14px`), macOS/readline editing, `SlashPopup`, `ExportOverlay`, `ConfigOverlay`, `PaletteOverlay`, `/favorites`, scrollbars, drag selection, drag-and-drop |
+| `src/gui/gui_main.c` | Workspace UI, `TopBar` + pinned `28px` `FooterBar`, `ComposerBox` (`FLY_FONT_MONO`, `14px`), macOS/readline editing, async workers (`models`, `changes`, `git_op`, `qworkers[4]`), `Save As`, drag selection, drag-and-drop |
 | `tools/` | `gen_manifest.c`, `gen_docs.c` (pure-C23 build-time generators) |
-| `tests/` | `test_m0.sh`, `test_m1.c`–`test_m3.c`, `test_m4.py`, `test_m5.py`, `test_web.py` |
+| `tests/` | `test_m0.sh`, `test_m1.c`–`test_m3.c`, `test_m4.py`, `test_m5.py`, `test_web.py`, `test_mcp.py`, `test_script_libs.c` |
 
 ## Build & Verify Commands
 
@@ -89,12 +99,16 @@ make tsan                 # TSan
   - Unclipped `GROW(0)` parents let tall scroll children push `ComposerRow` off-screen — always pin `Root`/`Body`/`MainPane`/`Stream` heights explicitly with `.clip = { .vertical = true }`.
   - Pass `enableDragScrolling = false` to `Clay_UpdateScrollContainers()` so drag-to-select and draggable scrollbars do not conflict.
   - Anchor popups above `ComposerBox` with `.attachTo = CLAY_ATTACH_TO_ELEMENT_WITH_ID`, `.parentId = CLAY_ID("ComposerBox").id`.
+  - **`Clay_UpdateScrollContainers()` multiplies `scrollDelta` by `10.0f` internally** — keep `ev.wheel.{x,y}` gain small (~`1.6f`, clamped to `±12.0f`) so macOS trackpad scrolling stays natural.
+  - `Clay_GetElementData()` retains stale bounds for closed floating overlays — always gate overlay shadows on their actual open booleans.
 - **HarfBuzz + FreeType + Indic:**
   - Call `hb_font_set_scale(hb_font, x_ppem*64, y_ppem*64)` alongside `hb_ft_font_changed()` on resize (`hb_ft_font_create_referenced()` freezes scale otherwise).
   - macOS `.ttc` index `0` is not always Regular (`NotoSansKannada.ttc#0` is Thin 100; `KohinoorGujarati.ttc#0` is Bold 700). `gui_fonts.c` selects Regular by probing `OS/2` `usWeightClass`.
   - `ComposerBox` uses `FLY_FONT_MONO` (`14px`) with proportional Indic HarfBuzz fallbacks; keep `draw_caret_overlay()`, `move_caret_vertical()`, `build_ui()`, and IME anchor using the same font ID/size.
 - **macOS Finder launch cwd:** Double-clicking `fly.app` launches with `cwd = "/"`. Guard against `"/"` when defaulting user directories (see `fly_export_resolve_dir()`).
-- **SDL3 callbacks:** `SDL_ShowOpenFolderDialog` may invoke its callback off the main thread — always push results through `ui_ev_queue_t` (`UI_EV_EXPORT_DIR`) instead of mutating `gui_app_t` directly.
+- **SDL3 callbacks:** `SDL_ShowOpenFolderDialog` and `SDL_ShowSaveFileDialog` may invoke callbacks off the main thread — always push results through `ui_ev_queue_t` (`UI_EV_EXPORT_DIR`, `UI_EV_WORKSPACE_DIR`, `UI_EV_SAVE_DONE`) instead of mutating `gui_app_t` directly.
+- **Config persistence:** `persist_config_toml()` rewrites `~/.fly/config.toml` atomically — always call both `fly_runtime_profiles_write_toml()` and `fly_runtime_mcp_write_toml()` so saved profiles and `[mcp]` servers are preserved.
+- **Counts:** `fly.modules` registers **12** default modules (`13` with `example_hello`); `collect_slash_items()` returns **47** built-in slash items.
 - **NanoSVG:** Does not render `<text>` inside SVGs; malformed SVGs fall back to syntax-highlighted source.
 - **macOS `clang`/`python3` sandbox:** On this environment, `clang`, `python3`, network calls, and paths outside the workspace need elevated access outside the sandbox. Keep `make` invocations clean and single-purpose.
 - **Test hygiene:** `fly_gui_self_test()` asserts zero missing glyphs across all 9 Indic scripts, Kannada conjunct clustering (`ಕ್ಷ`), layout pinning under 3200px overflow, `viz`, `widget`, `syntax` (temp-file diff apply/revert), `svg`, `image` (`stb_image` BMP+PNG), `markdown`, `links`, `export`, `editing`, `slash`, `favorites` (`:memory:` SQLite), and `docs` (embedded + FTS5). Keep adding a focused check here whenever adding a GUI module.

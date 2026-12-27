@@ -27,9 +27,10 @@ Common flags:
 
 Typing `/` at the start of the prompt box opens the live slash-command autocomplete popup (`Up`/`Down`, `Tab` autocomplete, `Enter` run, `Esc` dismiss).
 
-- `/help` — show commands and shortcuts
+- `/help` — show the categorized Markdown quick-reference guide (commands, models, git, visuals & shortcuts)
 - `/tour [reset]` — open the interactive feature tour inside the side drawer (or reset saved progress)
-- `/config` (or `/settings`) — open Settings & API key modal (persists to `~/.fly/config.toml` and SQLite `auth`)
+- `/extend-demo` — show the step-by-step walkthrough for adding a pure-C23 module to `fly.modules` and recompiling with `fly rebuild`
+- `/config` (or `/settings`) — open Settings modal (saved provider profiles, live searchable `/v1/models` pickers for Model ID & Aux Model with `Up`/`Down`/`Enter`, MCP servers, theme, vibe, high-contrast syntax theme, and SQLite API keys)
 - `/docs [search <query> | <name>]` — browse or search embedded documentation offline
 - `/export [markdown|html|json|docx] [path]` — open the Export dialog (format pills, folder picker, rename) or write directly when `[path]` is given
 - `/favorites` (or `/favs`) — reverse-chronological summary page of starred blocks with `Jump`, `Copy`, and `Remove`
@@ -37,7 +38,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/cwd [folder]` — switch active workspace folder (opens folder picker if omitted), update session `cwd`, and load `AGENTS.md`/`CLAUDE.md`
 - `/fork` — fork the current session into a new branch (also available via right-click → **Fork from here**)
 - `/compact [focus notes]` — summarize older conversation turns into a compaction entry (also runs automatically at 80% of context window)
-- `/stats` — display session token usage, context %, compactions, and reported cost (also click the top-bar `ctx` pill)
+- `/stats` — display session token/cost stats (with local fallback pricing when omitted), a native model usage bar chart, a 14-day daily token sparkline, and optional `daily_budget_usd` warning (also click `ctx` in the bottom status bar)
 - `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit`, or block mutations)
 - `@file` — type `@` in the prompt box to fuzzy-insert a workspace file path
 - `/title [custom name]` — summarize the session into a short title using the active LLM, or set a custom name (unnamed sessions also auto-title after 2 interactions)
@@ -48,11 +49,10 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/model <provider> <model>` — switch active provider and model
 - `/providers` — list all saved named provider profiles
 - `/provider <name>` — switch to a saved provider profile (add/edit/delete in `/config`)
-- `/models` — open the searchable Provider & Model Picker overlay (also click the top-bar `provider / model` pill) and fetch live `/v1/models` entries
-- `/changes` (or `/diff-ws`) — open the Workspace Changes git panel (Unstaged / Staged tabs, untracked files, Stage / Unstage / Stage All, per-hunk Revert, and Commit; refreshes asynchronously and auto-updates after `edit`/`write`/`bash`)
-- `/tree` — render a visual pan/zoom DAG of recent sessions and forks from SQLite
+- `/models` — open the searchable Provider & Model Picker overlay (also click the model pill in the bottom status bar) and fetch live `/v1/models` entries
+- `/changes` (or `/diff-ws`) — open the Workspace Changes git panel (Unstaged / Staged tabs, untracked files, async Stage / Unstage / Stage All, per-hunk Revert, and Commit; refreshes asynchronously and auto-updates after `edit`/`write`/`bash`)
+- `/tree` — render a visual pan/zoom DAG of recent sessions and forks from SQLite (click any node to switch to that session)
 - `/find` — open Find-in-Session bar (`Cmd+Shift+F`) to highlight and jump between matching blocks in the active conversation
-- `/stats` — display session token/cost stats (with local fallback pricing when omitted) plus a native bar chart of SQLite token usage by model
 - `/queue <prompt>` — queue a follow-up prompt to run automatically after the current streaming turn finishes (also click `Queue` next to `Stop`)
 - `/skills` — discover `SKILL.md` skills in `~/.fly/skills/` and `.fly/skills/`
 - `/mcp [resources|read <server> <uri>|prompts|reload]` — list connected MCP (JSON-RPC 2.0 over stdio) servers & tools, inspect resources/prompts, or reload configured `[mcp]` servers (also editable in `/config`)
@@ -96,10 +96,12 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - **Clickable URLs & file paths:** `http://`, `https://`, `file://`, Markdown `[label](url)` links, inline code pills, and existing local paths (`~/`, `/abs/`, relative) open via `SDL_OpenURL()` on click (drag-select still works without opening).
 - **Drag-and-drop:** Drop `.png`/`.jpg`/`.jpeg`/`.bmp`/`.gif`/`.tga` images (decoded via `stb_image`, persisted in SQLite `blobs`), `.svg` files (rendered via NanoSVG), `.docx`/`.xlsx`/`.pptx`/`.zip` archives (text/listing extracted via `miniz`), or any other file (inserts its path into the prompt).
 - **Clipboard image paste:** Pressing `Cmd+V` inside the prompt box decodes PNG/JPEG/BMP/GIF clipboard images into SQLite `blobs` and renders them inline.
-- **Right-click block menu:** Right-click any stream block for **Copy text**, **Favorite / Unfavorite**, **Pin to drawer**, **Render as chart** (for tables), or **Delete block**.
+- **Right-click block menu:** Right-click any stream block for **Copy text**, **Save As...**, **Favorite / Unfavorite**, **Pin to drawer**, **Render as chart** (for tables), **Fork from here**, or **Delete block**.
+- **Bottom status bar:** Shows clickable workspace `cwd` and live `git:<branch>*` on the left; clickable model picker, thinking level, `ctx` / cost stats, and live status/streaming `tok/s` on the right.
 - **Resizable panes & native cursors:** Drag the right edge of the Sidebar or left edge of the Artifact Drawer to resize; cursors switch automatically between arrow, I-beam, hand, and resize arrows.
-- **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit` and `Regen` on user prompt blocks branch non-destructively strictly before that turn in SQLite; `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
-- **Paginated sidebar:** Initially loads 50 SQLite sessions with `Load N more` pagination; FTS5 search queries the full database.
+- **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit` and `Regen` on user prompt blocks branch non-destructively strictly before that turn in SQLite (with a dismissible `Branching before turn` chip above the composer); `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
+- **Paginated sidebar & cwd filter:** Initially loads 50 SQLite sessions with `Load N more` pagination and an `All` / `This cwd` filter toggle; FTS5 search queries the full database.
+- **Per-session pins:** Each session stores its own pinned `cwd`, `model_provider`, `model_id`, and `thinking_level` in SQLite (restored on switch and honored independently per pane in `2x2` mode).
 - **Favorites:** Click `Fav` on any text-bearing block header to star/unstar it into SQLite `favorites`.
 - **Save As:** Click `Save As` on any block header (or right-click → **Save As...**) to export via the native macOS save dialog (`.svg` for SVG/charts, `.csv` for tables, `.json` for widgets/JSON, `.patch` for diffs, auto-detected source extensions, or `.md`).
 - **Actionable diffs:** `edit` tool calls render as unified/split diff cards; `Reject` reverts the hunk on disk atomically and `Accept` re-applies it.
