@@ -62,7 +62,7 @@ typedef struct fly_viz_chart {
 /* ------------------------------------------------------------------------- */
 
 typedef struct fly_graph_node {
-    char       id[32];
+    char       id[64];
     char       label[64];
     char       subtitle[64];
     fly_rgba_t accent;

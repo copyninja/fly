@@ -18,6 +18,7 @@ theme            = "system"             # system | dark | light
 style            = "crisp"              # crisp (Linear/Raycast) | warm (Claude/Craft editorial)
 syntax_theme     = "auto"               # auto | tokyo-night | github-dark | dracula | gruvbox-dark | catppuccin-mocha | github-light | solarized-light | catppuccin-latte | gruvbox-light
 reduced_motion   = false                # disable pulsing animations
+daily_budget_usd = 0.0                  # optional soft warning threshold in /stats (>0 enables)
 tool_mode        = "auto"               # auto | ask | readonly
 tool_allow       = ""                   # optional CSV globs (e.g. "bash:git status,web_*")
 tool_deny        = ""                   # optional CSV globs always blocked (e.g. "bash:rm -rf")

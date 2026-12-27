@@ -36,12 +36,6 @@
 #include <time.h>
 #include <unistd.h>
 
-static double bench_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
-}
-
 /* ------------------------------------------------------------------------- */
 /* Built-in visual demo tags (Clay CUSTOM commands).                         */
 /* ------------------------------------------------------------------------- */
@@ -58,8 +52,8 @@ static float         g_mouse_y = -1000.0f;
 fly_viz_tag_t g_blk_viz_tags[64];
 size_t        g_blk_viz_tag_count = 0;
 
-static const char *k_kannada_sample    = "ಕನ್ನಡ — ಸ್ವಾಗತ! ಸಂಯುಕ್ತಾಕ್ಷರಗಳು: ಕ್ಷ, ಜ್ಞ, ಸ್ತ್ರೀ, ಪ್ರಸಾದ್, ಒತ್ತಕ್ಷರ";
-static const char *k_devanagari_sample = "देवनागरी — नमस्ते! संयुक्ताक्षर: क्ष, ज्ञ, श्री, प्रणाम, हिन्दी व्याकरण";
+const char *k_kannada_sample    = "ಕನ್ನಡ — ಸ್ವಾಗತ! ಸಂಯುಕ್ತಾಕ್ಷರಗಳು: ಕ್ಷ, ಜ್ಞ, ಸ್ತ್ರೀ, ಪ್ರಸಾದ್, ಒತ್ತಕ್ಷರ";
+const char *k_devanagari_sample = "देवनागरी — नमस्ते! संयुक्ताक्षर: क्ष, ज्ञ, श्री, प्रणाम, हिन्दी व्याकरण";
 static const char *k_tamil_sample      = "தமிழ் — வணக்கம்! ஸ்ரீ, க்ஷ, தமிழ் எழுத்துக்கள்";
 static const char *k_telugu_sample     = "తెలుగు — స్వాగతం! క్ష, జ్ఞ, శ్రీ, ప్రసాద్";
 static const char *k_malayalam_sample  = "മലയാളം — സ്വാഗതം! ക്ഷ, ജ്ഞ, ശ്രീ";
@@ -68,7 +62,7 @@ static const char *k_gujarati_sample   = "ગુજરાતી — સ્વા
 static const char *k_gurmukhi_sample   = "ਪੰਜਾਬੀ — ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ!";
 static const char *k_odia_sample       = "ଓଡ଼ିଆ — ସ୍ୱାଗତ! କ୍ଷ, ଜ୍ଞ, ଶ୍ରୀ";
 
-static const char *k_sample_diff =
+const char *k_sample_diff =
     "@@ -38,6 +38,12 @@ static fly_tls_ctx_t *rt_ensure_tls(void *ctx)\n"
     " static fly_tls_ctx_t *rt_ensure_tls(void *ctx) {\n"
     "-    /* eager CA parse during init: 178 ms on ftlc */\n"
@@ -238,7 +232,7 @@ static void history_free(history_vec_t *h) {
 /* Custom GPU visualization renderer (chart + Bezier node-edge diagram).     */
 /* ------------------------------------------------------------------------- */
 
-static void draw_custom_viz(fly_gpu_t *gpu, fly_text_engine_t *te,
+void draw_custom_viz(fly_gpu_t *gpu, fly_text_engine_t *te,
                             Clay_BoundingBox bb, void *custom_data) {
     fly_viz_tag_t *tag = (fly_viz_tag_t *)custom_data;
     if (!tag) return;
@@ -717,178 +711,6 @@ int fly_gui_self_test(void) {
     return 0;
 }
 
-int fly_gui_write_icon_ppm(const char *path) {
-    return fly_icon_write_ppm(path, 512) ? 0 : 1;
-}
-
-int fly_gui_export_session(fly_store_t *store, const char *session_id,
-                           const char *fmt_str, const char *out_path) {
-    if (!store || !session_id || !fmt_str) return 2;
-    fly_export_fmt_t fmt;
-    if (!fly_export_parse_fmt(fmt_str, &fmt)) {
-        fprintf(stderr, "fly export: unknown format '%s' (expected jsonl|markdown|html|json|docx)\n", fmt_str);
-        return 2;
-    }
-    fly_session_record_t sess = {};
-    if (fly_store_session_get(store, session_id, &sess) != FLY_OK) {
-        fprintf(stderr, "fly export: session '%s' not found\n", session_id);
-        return 1;
-    }
-    fly_entry_record_t *entries = nullptr;
-    size_t count = 0;
-    if (fly_store_build_context_entries(store, session_id, nullptr, &entries, &count) != FLY_OK) {
-        fprintf(stderr, "fly export: failed reading entries for '%s'\n", session_id);
-        return 1;
-    }
-    fly_block_stream_t bs;
-    fly_blocks_init(&bs);
-    fly_blocks_load_entries(&bs, entries, count);
-    fly_entry_record_array_free(entries, count);
-
-    fly_export_meta_t meta = {
-        .session_id = sess.id,
-        .session_name = sess.name,
-        .provider = sess.model_provider,
-        .model = sess.model_id,
-    };
-
-    char path_buf[1088] = { 0 };
-    if (out_path && out_path[0]) {
-        snprintf(path_buf, sizeof(path_buf), "%s", out_path);
-    } else {
-        char cwd[512] = { 0 };
-        (void)getcwd(cwd, sizeof(cwd));
-        (void)fly_export_default_path(sess.id, cwd, fmt, path_buf, sizeof(path_buf));
-    }
-
-    size_t bytes = 0;
-    char err[256] = { 0 };
-    bool ok = fly_export_write_file(&bs, &meta, fmt, path_buf, &bytes, err, sizeof(err));
-    fly_blocks_destroy(&bs);
-    if (!ok) {
-        fprintf(stderr, "fly export: %s\n", err[0] ? err : "write failed");
-        return 1;
-    }
-    printf("Exported %s (%zu bytes) -> %s\n", fly_export_fmt_name(fmt), bytes, path_buf);
-    return 0;
-}
-
-int fly_gui_bench(void) {
-    printf("[GUI BENCH] fly-gui performance suite (CLOCK_MONOTONIC)\n");
-
-    double t0 = bench_now_ms();
-    fly_text_engine_t te;
-    if (!fly_text_init(&te, 2.0f)) return 1;
-    double font_ms = bench_now_ms() - t0;
-    printf("  fonts_init (%u faces):     %7.2f ms\n", te.fonts.face_count, font_ms);
-
-    /* 1. HarfBuzz cold shaping (unique Kannada/Devanagari/Mixed strings) */
-    const char *kn = k_kannada_sample;
-    const char *hi = k_devanagari_sample;
-    const char *mx = "Query: ಕನ್ನಡ + देवनागरी + SELECT * FROM entries WHERE id > 10;";
-    t0 = bench_now_ms();
-    const fly_shaped_line_t *sl = nullptr;
-    for (int i = 0; i < 200; i++) {
-        char buf[256];
-        snprintf(buf, sizeof(buf), "%s #%d", (i % 3 == 0) ? kn : ((i % 3 == 1) ? hi : mx), i);
-        sl = fly_text_shape(&te, buf, strlen(buf), FLY_FONT_UI, 15);
-    }
-    double cold_ms = bench_now_ms() - t0;
-    printf("  hb_shape cold (200x):      %7.2f ms  (%.3f ms/line)\n", cold_ms, cold_ms / 200.0);
-    (void)sl;
-
-    /* 2. HarfBuzz cached shaping */
-    t0 = bench_now_ms();
-    for (int i = 0; i < 50000; i++) {
-        sl = fly_text_shape(&te, kn, strlen(kn), FLY_FONT_UI, 15);
-    }
-    double cached_ms = bench_now_ms() - t0;
-    printf("  hb_shape cached (50k x):   %7.2f ms  (%.0f ops/s)\n", cached_ms, 50000.0 / (cached_ms / 1000.0));
-
-    /* 3. Indic cluster-safe text wrap */
-    t0 = bench_now_ms();
-    size_t total_lines = 0;
-    for (int i = 0; i < 1000; i++) {
-        fly_wrapped_line_t *wl = nullptr;
-        size_t wc = 0;
-        fly_text_wrap(&te, kn, strlen(kn), FLY_FONT_UI, 15, 280.0f, &wl, &wc);
-        total_lines += wc;
-        free(wl);
-    }
-    double wrap_ms = bench_now_ms() - t0;
-    printf("  text_wrap Kannada (1k x):  %7.2f ms  (%zu lines, %.3f ms/op)\n", wrap_ms, total_lines, wrap_ms / 1000.0);
-
-    /* 4. Syntax tokenizer throughput */
-    const char *cline = "static inline fly_status_t parse_node(const fly_json_t *j, char *err, size_t n) { return FLY_OK; } // 42";
-    size_t clen = strlen(cline);
-    fly_tok_span_t toks[48];
-    t0 = bench_now_ms();
-    size_t tok_sum = 0;
-    for (int i = 0; i < 100000; i++) {
-        tok_sum += fly_syntax_tokenize_line(cline, clen, "c", toks, 48);
-    }
-    double syn_ms = bench_now_ms() - t0;
-    printf("  syntax_tokenize (100k ln): %7.2f ms  (%.0f ln/s, %zu toks)\n", syn_ms, 100000.0 / (syn_ms / 1000.0), tok_sum);
-
-    /* 5. Split diff pairing */
-    size_t dlen = strlen(k_sample_diff);
-    t0 = bench_now_ms();
-    size_t pair_sum = 0;
-    for (int i = 0; i < 10000; i++) {
-        fly_diff_pair_t *pairs = nullptr;
-        size_t pc = 0;
-        fly_diff_build_split(k_sample_diff, dlen, &pairs, &pc);
-        pair_sum += pc;
-        free(pairs);
-    }
-    double diff_ms = bench_now_ms() - t0;
-    printf("  diff_split (10k x):        %7.2f ms  (%.0f ops/s, %zu rows)\n", diff_ms, 10000.0 / (diff_ms / 1000.0), pair_sum);
-
-    /* 6. DAG layout */
-    fly_viz_graph_t *g = fly_viz_make_arch_graph();
-    t0 = bench_now_ms();
-    for (int i = 0; i < 10000; i++) fly_viz_graph_layout(g);
-    double dag_ms = bench_now_ms() - t0;
-    fly_viz_graph_free(g);
-    printf("  dag_layout (10k x):        %7.2f ms  (%.0f layouts/s)\n", dag_ms, 10000.0 / (dag_ms / 1000.0));
-
-    /* 7. Declarative widget JSON -> AST parse */
-    const char *wjson = fly_widget_demo_json();
-    size_t wlen = strlen(wjson);
-    t0 = bench_now_ms();
-    for (int i = 0; i < 2000; i++) {
-        fly_widget_tree_t *wt = fly_widget_parse(wjson, wlen, nullptr, 0);
-        fly_widget_tree_free(wt);
-    }
-    double wid_ms = bench_now_ms() - t0;
-    printf("  widget_parse (2k x):       %7.2f ms  (%.0f ops/s)\n", wid_ms, 2000.0 / (wid_ms / 1000.0));
-
-    /* 8. Full Clay layout pass (20 cards with Indic text) */
-    fly_clay_ctx_t clay;
-    if (fly_clay_init(&clay, &te, 1360.0f, 820.0f, draw_custom_viz)) {
-        t0 = bench_now_ms();
-        int cmd_total = 0;
-        for (int f = 0; f < 1000; f++) {
-            Clay_BeginLayout();
-            CLAY({ .id = CLAY_ID("BenchRoot"), .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) }, .padding = { 16, 16, 16, 16 }, .childGap = 8 } }) {
-                for (int c = 0; c < 20; c++) {
-                    CLAY({ .id = CLAY_IDI("BC", (uint32_t)c), .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 10, 10, 8, 8 } }, .backgroundColor = { 24, 28, 37, 255 }, .cornerRadius = CLAY_CORNER_RADIUS(8) }) {
-                        CLAY_TEXT(CLAY_STRING("ಕನ್ನಡ — ಸ್ವಾಗತ! ಸಂಯುಕ್ತಾಕ್ಷರಗಳು"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 15 }));
-                        CLAY_TEXT(CLAY_STRING("देवनागरी — नमस्ते! संयुक्ताक्षर"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 15 }));
-                    }
-                }
-            }
-            Clay_RenderCommandArray cmds = Clay_EndLayout();
-            cmd_total += cmds.length;
-        }
-        double clay_ms = bench_now_ms() - t0;
-        printf("  clay_layout (1k frames):   %7.2f ms  (%.3f ms/frame, %d avg cmds)\n", clay_ms, clay_ms / 1000.0, cmd_total / 1000);
-        fly_clay_destroy(&clay);
-    }
-
-    fly_text_destroy(&te);
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Agent event hook & background worker.                                     */
@@ -1373,6 +1195,65 @@ static void trigger_block_save_as(gui_app_t *app, const fly_ui_block_t *blk) {
                     : (home && home[0] ? home : "."));
     snprintf(def_name, sizeof(def_name), "%s/fly-block-%u.%s", dir, blk->id, ext);
     SDL_ShowSaveFileDialog(on_block_save_picked, job, app->window, nullptr, 0, def_name);
+}
+
+typedef enum : uint8_t {
+    GIT_OP_STAGE_ALL = 0,
+    GIT_OP_STAGE_FILE,
+    GIT_OP_UNSTAGE_FILE,
+    GIT_OP_COMMIT,
+} git_op_kind_t;
+
+typedef struct git_op_job {
+    gui_app_t    *app;
+    git_op_kind_t kind;
+    char          cwd[1024];
+    char          arg[512];
+} git_op_job_t;
+
+static void *git_op_worker_main(void *arg) {
+    git_op_job_t *j = (git_op_job_t *)arg;
+    char err[256] = "";
+    bool ok = false;
+    const char *label = "git";
+    switch (j->kind) {
+        case GIT_OP_STAGE_ALL:
+            ok = fly_git_stage_all(j->cwd, err, sizeof(err));
+            label = ok ? "Staged all changes" : (err[0] ? err : "Stage failed");
+            break;
+        case GIT_OP_STAGE_FILE:
+            ok = fly_git_stage_file(j->cwd, j->arg, err, sizeof(err));
+            label = ok ? "Staged file" : (err[0] ? err : "Stage failed");
+            break;
+        case GIT_OP_UNSTAGE_FILE:
+            ok = fly_git_unstage_file(j->cwd, j->arg, err, sizeof(err));
+            label = ok ? "Unstaged file" : (err[0] ? err : "Unstage failed");
+            break;
+        case GIT_OP_COMMIT:
+            ok = fly_git_commit(j->cwd, j->arg, err, sizeof(err));
+            label = ok ? "Committed changes" : (err[0] ? err : "Commit failed");
+            break;
+    }
+    ui_ev_push(&j->app->evq, UI_EV_GIT_OP_DONE, ok ? "ok" : "err", label, !ok);
+    free(j);
+    return nullptr;
+}
+
+static void start_git_op(gui_app_t *app, git_op_kind_t kind, const char *arg) {
+    if (!app || app->git_op_active) return;
+    git_op_job_t *j = calloc(1, sizeof(*j));
+    if (!j) return;
+    j->app = app;
+    j->kind = kind;
+    snprintf(j->cwd, sizeof(j->cwd), "%s", app->rt ? app->rt->cwd : "");
+    if (arg) snprintf(j->arg, sizeof(j->arg), "%s", arg);
+    snprintf(app->status_msg, sizeof(app->status_msg), "Running git...");
+    if (pthread_create(&app->git_op_worker, nullptr, git_op_worker_main, j) == 0) {
+        app->git_op_active = true;
+    } else {
+        free(j);
+        snprintf(app->status_msg, sizeof(app->status_msg), "Failed to spawn git worker");
+    }
 }
 
 static void refresh_sessions(gui_app_t *app) {
@@ -2534,6 +2415,22 @@ static void drain_agent_events(gui_app_t *app) {
                     pthread_mutex_unlock(&app->models_mu);
                 }
                 break;
+            case UI_EV_GIT_OP_DONE:
+                if (app->git_op_active) {
+                    pthread_join(app->git_op_worker, nullptr);
+                    app->git_op_active = false;
+                }
+                snprintf(app->status_msg, sizeof(app->status_msg), "%s", e->text ? e->text : (e->is_error ? "Git error" : "Done"));
+                if (!e->is_error) {
+                    if (e->text && strcmp(e->text, "Committed changes") == 0) {
+                        app->git_commit_buf[0] = '\0';
+                        app->git_commit_len = 0;
+                        app->git_commit_caret = 0;
+                        app->focus = FOCUS_COMPOSER;
+                    }
+                    refresh_workspace_changes(app);
+                }
+                break;
             case UI_EV_SAVE_DONE:
                 if (e->is_error) {
                     snprintf(app->status_msg, sizeof(app->status_msg), "Save failed: %s", e->text ? e->text : "error");
@@ -3422,7 +3319,16 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         char csum[256] = "";
         fly_viz_chart_t *ch = fly_usage_build_model_chart(app->rt->store, csum, sizeof(csum));
         if (ch) fly_blocks_push_viz(&app->blocks, FLY_BLK_CHART, ch->title, ch, fly_viz_chart_free);
+        double today_cost = 0.0;
+        fly_viz_chart_t *sp = fly_usage_build_daily_sparkline(app->rt->store, &today_cost);
+        if (sp) fly_blocks_push_viz(&app->blocks, FLY_BLK_CHART, sp->title, sp, fly_viz_chart_free);
         if (csum[0]) fly_blocks_append_markdown(&app->blocks, csum);
+        double budget = fly_toml_get_float(&app->rt->config, "daily_budget_usd", 0.0);
+        if (budget > 0.0 && today_cost > budget) {
+            char bw[192];
+            snprintf(bw, sizeof(bw), "**Budget warning:** Today's reported spend (`$%.3f`) exceeds `daily_budget_usd = %.2f`.", today_cost, budget);
+            fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Budget Alert", bw, false);
+        }
         app->auto_scroll = true;
         return;
     }
@@ -5994,10 +5900,23 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                         } else {
                             snprintf(hdr, sizeof(hdr), "Sessions (%zu)", app->session_count);
                         }
-                        CLAY_TEXT(str_arena_cstr(&app->sarena, hdr),
-                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                        CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, hdr),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                            CLAY({
+                                .id = CLAY_ID("SidebarFilterCwd"),
+                                .layout = { .padding = { 6, 6, 2, 2 } },
+                                .backgroundColor = app->sidebar_cwd_only ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                                .cornerRadius = CLAY_CORNER_RADIUS(4),
+                            }) {
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, app->sidebar_cwd_only ? "This cwd" : "All"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = app->sidebar_cwd_only ? accent : text_dim }));
+                            }
+                        }
                         for (size_t i = 0; i < app->session_count; i++) {
                             const fly_session_record_t *sr = &app->sessions[i];
+                            if (app->sidebar_cwd_only && app->rt->cwd[0] && strcmp(sr->cwd, app->rt->cwd) != 0) continue;
                             int slot = app->grid_2x2 ? grid_find_slot(app, sr->id) : -1;
                             bool is_primary = app->grid_2x2 ? (slot >= 0 && slot == app->grid_active)
                                                             : (strcmp(sr->id, app->rt->session.id) == 0);
@@ -6820,6 +6739,30 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                     }
                 }
 
+                /* --- Branch-Edit Indicator Chip (dismissible) --- */
+                if (app->edit_fork_text[0] != '\0') {
+                    CLAY({
+                        .layout = {
+                            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                            .childGap = 8,
+                            .padding = { 2, 2, 2, 2 },
+                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                        },
+                    }) {
+                        CLAY({
+                            .id = CLAY_ID("BranchEditChip"),
+                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .padding = { 8, 8, 3, 3 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                            .backgroundColor = accent_bg,
+                            .cornerRadius = CLAY_CORNER_RADIUS(5),
+                        }) {
+                            CLAY_TEXT(CLAY_STRING("Branching before turn — Enter forks · Esc cancels"),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = accent }));
+                            emit_ui_icon(app, FLY_ICON_CLOSE, 9.0f, accent);
+                        }
+                    }
+                }
+
                 /* --- Queued Follow-Up Prompts Strip --- */
                 if (app->prompt_queue_len > 0) {
                     CLAY({
@@ -7276,6 +7219,7 @@ static void delete_cluster_after_caret(char *buf, size_t *len, size_t *caret) {
 static void on_field_mutated(gui_app_t *app) {
     if (app->show_palette) app->palette_sel = 0;
     else if (app->show_models) app->models_sel = 0;
+    else if (app->show_config && (app->focus == FOCUS_CFG_MODEL || app->focus == FOCUS_CFG_AUX)) app->cfg_pick_sel = 0;
     else if (app->focus == FOCUS_FIND) {
         gui_find_scan(&app->find, &app->blocks);
         if (app->find.match_count > 0) app->scroll_to_block_id = app->find.match_ids[app->find.selected];
@@ -8356,6 +8300,11 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsRefreshBtn")))) {
                         refresh_workspace_changes(&app);
                         snprintf(app.status_msg, sizeof(app.status_msg), "%s", app.changes_msg);
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarFilterCwd")))) {
+                        app.sidebar_cwd_only = !app.sidebar_cwd_only;
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("BranchEditChip")))) {
+                        app.edit_fork_text[0] = '\0';
+                        snprintf(app.status_msg, sizeof(app.status_msg), "Branch-edit cancelled");
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("FooterCwd")))) {
                         submit_prompt(&app, "/cwd");
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("FooterGit")))) {
@@ -8519,35 +8468,17 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsTabStaged")))) {
                                 app.git_show_staged = true;
                             } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsStageAll")))) {
-                                char err[256] = "";
-                                if (fly_git_stage_all(app.rt->cwd, err, sizeof(err))) {
-                                    snprintf(app.status_msg, sizeof(app.status_msg), "Staged all changes");
-                                    refresh_workspace_changes(&app);
-                                } else {
-                                    snprintf(app.status_msg, sizeof(app.status_msg), "Stage failed: %s", err);
-                                }
+                                start_git_op(&app, GIT_OP_STAGE_ALL, nullptr);
                             } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("GitCommitInput")))) {
                                 app.focus = FOCUS_GIT_COMMIT;
                                 input_sel_clear(&app);
                             } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("GitCommitBtn")))) {
-                                char err[256] = "";
-                                if (fly_git_commit(app.rt->cwd, app.git_commit_buf, err, sizeof(err))) {
-                                    app.git_commit_buf[0] = '\0'; app.git_commit_len = 0; app.git_commit_caret = 0;
-                                    app.focus = FOCUS_COMPOSER;
-                                    snprintf(app.status_msg, sizeof(app.status_msg), "Committed changes");
-                                    refresh_workspace_changes(&app);
-                                } else {
-                                    snprintf(app.status_msg, sizeof(app.status_msg), "Commit failed: %s", err);
-                                }
+                                start_git_op(&app, GIT_OP_COMMIT, app.git_commit_buf);
                             }
                             if (!app.git_show_staged) {
                                 for (size_t ui = 0; ui < app.git_changes.untracked_count && ui < 12; ui++) {
                                     if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WsUntrackedStage"), (uint32_t)ui))) {
-                                        char err[256] = "";
-                                        if (fly_git_stage_file(app.rt->cwd, app.git_changes.untracked[ui], err, sizeof(err))) {
-                                            snprintf(app.status_msg, sizeof(app.status_msg), "Staged %s", app.git_changes.untracked[ui]);
-                                            refresh_workspace_changes(&app);
-                                        }
+                                        start_git_op(&app, GIT_OP_STAGE_FILE, app.git_changes.untracked[ui]);
                                         break;
                                     }
                                 }
@@ -8566,12 +8497,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                     char fpath[512] = "";
                                     (void)fly_diff_extract_path(cur, slen, fpath, sizeof(fpath));
                                     if (fpath[0] && Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WsFileStage"), fidx))) {
-                                        char err[256] = "";
-                                        bool ok = app.git_show_staged
-                                                      ? fly_git_unstage_file(app.rt->cwd, fpath, err, sizeof(err))
-                                                      : fly_git_stage_file(app.rt->cwd, fpath, err, sizeof(err));
-                                        snprintf(app.status_msg, sizeof(app.status_msg), ok ? (app.git_show_staged ? "Unstaged %s" : "Staged %s") : "Git error: %s", ok ? fpath : err);
-                                        if (ok) refresh_workspace_changes(&app);
+                                        start_git_op(&app, app.git_show_staged ? GIT_OP_UNSTAGE_FILE : GIT_OP_STAGE_FILE, fpath);
                                         ws_hit = true;
                                         break;
                                     }
@@ -8661,6 +8587,14 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                     vg->zoom = 1.0f; vg->pan_x = 0.0f; vg->pan_y = 0.0f;
                                 } else {
                                     fly_viz_graph_handle_pointer(vg, mx, my, true, true, false);
+                                    if (!app.is_streaming && vg->selected_node >= 0 && (size_t)vg->selected_node < vg->node_count &&
+                                        strstr(blk->title, "Session Branches") != nullptr) {
+                                        const char *target_sid = vg->nodes[vg->selected_node].id;
+                                        if (target_sid[0] && strcmp(target_sid, app.rt->session.id) != 0) {
+                                            open_session_in_ui(&app, target_sid);
+                                            snprintf(app.status_msg, sizeof(app.status_msg), "Switched to %.12s", target_sid);
+                                        }
+                                    }
                                 }
                             } else if (blk->kind == FLY_BLK_TABLE && blk->viz_data) {
                                 fly_viz_table_t *tb = (fly_viz_table_t *)blk->viz_data;
@@ -9092,6 +9026,18 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         dirty = true;
                         break;
                     }
+                    if (key == SDLK_ESCAPE && app.focus == FOCUS_GIT_COMMIT) {
+                        app.focus = FOCUS_COMPOSER;
+                        input_sel_clear(&app);
+                        dirty = true;
+                        break;
+                    }
+                    if (key == SDLK_ESCAPE && app.edit_fork_text[0] != '\0' && !app.show_palette && !app.show_config && !app.show_models && !app.show_export) {
+                        app.edit_fork_text[0] = '\0';
+                        snprintf(app.status_msg, sizeof(app.status_msg), "Branch-edit cancelled");
+                        dirty = true;
+                        break;
+                    }
                     if (app.show_ctx_menu && key == SDLK_ESCAPE) {
                         app.show_ctx_menu = false;
                         dirty = true;
@@ -9161,6 +9107,37 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         break;
                     }
                     if (app.show_config) {
+                        if (app.cfg_pick_target != 0 && (key == SDLK_DOWN || key == SDLK_UP || key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_ESCAPE)) {
+                            char mopt[8][256];
+                            const char *q = (app.cfg_pick_target == 1) ? app.cfg_model : app.cfg_aux;
+                            int mc = collect_cfg_model_matches(&app, q, mopt, 8);
+                            if (key == SDLK_ESCAPE) {
+                                app.cfg_pick_target = 0;
+                                dirty = true;
+                                break;
+                            } else if (mc > 0 && key == SDLK_DOWN) {
+                                app.cfg_pick_sel = (app.cfg_pick_sel + 1) % mc;
+                                dirty = true;
+                                break;
+                            } else if (mc > 0 && key == SDLK_UP) {
+                                app.cfg_pick_sel = (app.cfg_pick_sel - 1 + mc) % mc;
+                                dirty = true;
+                                break;
+                            } else if (mc > 0 && (key == SDLK_RETURN || key == SDLK_KP_ENTER)) {
+                                int idx = (app.cfg_pick_sel >= 0 && app.cfg_pick_sel < mc) ? app.cfg_pick_sel : 0;
+                                if (app.cfg_pick_target == 1) {
+                                    snprintf(app.cfg_model, sizeof(app.cfg_model), "%s", mopt[idx]);
+                                    app.cfg_model_len = strlen(app.cfg_model); app.cfg_model_caret = app.cfg_model_len;
+                                } else {
+                                    snprintf(app.cfg_aux, sizeof(app.cfg_aux), "%s", mopt[idx]);
+                                    app.cfg_aux_len = strlen(app.cfg_aux); app.cfg_aux_caret = app.cfg_aux_len;
+                                }
+                                app.cfg_pick_target = 0;
+                                app.cfg_pick_sel = 0;
+                                dirty = true;
+                                break;
+                            }
+                        }
                         if (key == SDLK_ESCAPE) {
                             app.show_config = false;
                             app.focus = FOCUS_COMPOSER;
@@ -9366,6 +9343,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     }
     if (app.models_worker_active) { pthread_join(app.models_worker, nullptr); app.models_worker_active = false; }
     if (app.changes_worker_active) { pthread_join(app.changes_worker, nullptr); app.changes_worker_active = false; }
+    if (app.git_op_active) { pthread_join(app.git_op_worker, nullptr); app.git_op_active = false; }
     if (app.models_mu_init) {
         for (size_t i = 0; i < app.pending_models_count; i++) free(app.pending_models_list[i]);
         free(app.pending_models_list);

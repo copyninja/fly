@@ -325,14 +325,15 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
                         }
                         for (int mi = 0; mi < mc; mi++) {
+                            bool m_sel = (mi == app->cfg_pick_sel);
                             CLAY({
                                 .id = CLAY_IDI("CfgModelOpt", (uint32_t)mi),
                                 .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 8, 8, 4, 4 } },
-                                .backgroundColor = Clay_Hovered() ? accent_bg : (Clay_Color){ 0, 0, 0, 0 },
+                                .backgroundColor = (m_sel || Clay_Hovered()) ? accent_bg : (Clay_Color){ 0, 0, 0, 0 },
                                 .cornerRadius = CLAY_CORNER_RADIUS(4),
                             }) {
                                 CLAY_TEXT(str_arena_cstr(&app->sarena, mopt[mi]),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_hi }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = m_sel ? accent : text_hi }));
                             }
                         }
                     }
@@ -369,14 +370,15 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
                         }
                         for (int mi = 0; mi < ac; mi++) {
+                            bool m_sel = (mi == app->cfg_pick_sel);
                             CLAY({
                                 .id = CLAY_IDI("CfgModelOpt", (uint32_t)mi),
                                 .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 8, 8, 4, 4 } },
-                                .backgroundColor = Clay_Hovered() ? accent_bg : (Clay_Color){ 0, 0, 0, 0 },
+                                .backgroundColor = (m_sel || Clay_Hovered()) ? accent_bg : (Clay_Color){ 0, 0, 0, 0 },
                                 .cornerRadius = CLAY_CORNER_RADIUS(4),
                             }) {
                                 CLAY_TEXT(str_arena_cstr(&app->sarena, aopt[mi]),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_hi }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = m_sel ? accent : text_hi }));
                             }
                         }
                     }

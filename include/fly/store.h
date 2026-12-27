@@ -203,6 +203,19 @@ typedef struct fly_usage_model_stat {
     size_t                  *out_count
 );
 
+typedef struct fly_usage_day_stat {
+    char     day[16]; /* YYYY-MM-DD */
+    uint64_t total_tokens;
+    double   reported_cost;
+} fly_usage_day_stat_t;
+
+[[nodiscard]] fly_status_t fly_store_usage_daily(
+    fly_store_t           *store,
+    size_t                 days,
+    fly_usage_day_stat_t **out_stats,
+    size_t                *out_count
+);
+
 /* Explicit JSONL export for human inspection / interoperability. */
 [[nodiscard]] fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out);
 

@@ -96,6 +96,7 @@ typedef enum : uint8_t {
     UI_EV_MODELS_DONE,
     UI_EV_CHANGES_DONE,
     UI_EV_SAVE_DONE,
+    UI_EV_GIT_OP_DONE,
 } ui_ev_kind_t;
 
 typedef struct ui_ev {
@@ -201,6 +202,7 @@ typedef struct gui_app {
     size_t                session_count;
     size_t                session_total;
     size_t                session_limit;
+    bool                  sidebar_cwd_only;
     fly_fts_hit_t        *fts_hits;
     size_t                fts_count;
     char                  search_buf[256];
@@ -281,6 +283,8 @@ typedef struct gui_app {
     pthread_t             changes_worker;
     bool                  changes_worker_active;
     bool                  changes_loading;
+    pthread_t             git_op_worker;
+    bool                  git_op_active;
     pthread_mutex_t       changes_mu;
     bool                  changes_mu_init;
     fly_git_changes_t     pending_git_changes;
@@ -296,6 +300,7 @@ typedef struct gui_app {
     char                  models_msg[128];
     char                  models_fetch_key[1200];
     int                   cfg_pick_target; /* 0=closed, 1=Model ID, 2=Aux Model */
+    int                   cfg_pick_sel;
     /* Non-blocking background /v1/models fetch worker */
     pthread_t             models_worker;
     bool                  models_worker_active;
@@ -472,6 +477,12 @@ typedef struct model_pick_item {
 
 extern fly_viz_tag_t g_blk_viz_tags[64];
 extern size_t        g_blk_viz_tag_count;
+extern const char   *k_kannada_sample;
+extern const char   *k_devanagari_sample;
+extern const char   *k_sample_diff;
+
+void draw_custom_viz(fly_gpu_t *gpu, fly_text_engine_t *te,
+                     Clay_BoundingBox bb, void *custom_data);
 
 void emit_ui_icon(gui_app_t *app, fly_ui_icon_id_t id, float sz, Clay_Color c);
 void emit_wrapped_text(gui_app_t *app, const char *text, size_t len,

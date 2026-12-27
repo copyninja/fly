@@ -75,6 +75,23 @@ fly_viz_chart_t *fly_usage_build_model_chart(fly_store_t *store, char *out_summa
     return c;
 }
 
+fly_viz_chart_t *fly_usage_build_daily_sparkline(fly_store_t *store, double *out_today_cost) {
+    if (out_today_cost) *out_today_cost = 0.0;
+    if (!store) return nullptr;
+    fly_usage_day_stat_t *days = nullptr;
+    size_t count = 0;
+    if (fly_store_usage_daily(store, 14, &days, &count) != FLY_OK || count == 0) {
+        free(days);
+        return nullptr;
+    }
+    if (out_today_cost) *out_today_cost = days[count - 1u].reported_cost;
+    float vals[14] = { 0 };
+    size_t n = count < 14 ? count : 14;
+    for (size_t i = 0; i < n; i++) vals[i] = (float)((double)days[i].total_tokens / 1000.0);
+    free(days);
+    return fly_viz_make_sparkline("Daily Tokens (14d)", vals, n, (fly_rgba_t){ 0.35f, 0.85f, 0.55f, 1.0f }, "k");
+}
+
 fly_viz_graph_t *fly_tree_build_session_dag(fly_store_t *store, const char *active_session_id,
                                             char *out_summary, size_t summary_cap) {
     if (out_summary && summary_cap > 0) out_summary[0] = '\0';
@@ -100,7 +117,7 @@ fly_viz_graph_t *fly_tree_build_session_dag(fly_store_t *store, const char *acti
     g->node_count = nlim;
     for (size_t i = 0; i < nlim; i++) {
         fly_graph_node_t *nd = &g->nodes[i];
-        snprintf(nd->id, sizeof(nd->id), "%.31s", list[i].id);
+        snprintf(nd->id, sizeof(nd->id), "%.63s", list[i].id);
         if (list[i].name[0]) snprintf(nd->label, sizeof(nd->label), "%.22s", list[i].name);
         else snprintf(nd->label, sizeof(nd->label), "%.10s", list[i].id);
         snprintf(nd->subtitle, sizeof(nd->subtitle), "%.12s", list[i].parent_session_id[0] ? "fork" : "root");
