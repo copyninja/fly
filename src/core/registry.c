@@ -96,7 +96,9 @@ fly_status_t fly_registry_init(fly_registry_t *reg) {
     for (size_t i = 0; i < count; ++i) {
         const fly_module_t *mod = reg->entries[i].mod;
         if (mod->init != nullptr) {
+            fly_host_ext_set_owner(reg->ext_state, mod->name);
             fly_status_t st = mod->init(&reg->api, &reg->entries[i].state);
+            fly_host_ext_set_owner(reg->ext_state, nullptr);
             if (st != FLY_OK) {
                 fprintf(stderr, "fly: module '%s' init failed: %s\n", mod->name, fly_status_str(st));
                 fly_registry_shutdown(reg);

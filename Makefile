@@ -10,7 +10,7 @@ BUILD_DIR   ?= $(SOURCE_ROOT)/build/ftlc
 FLY_CFLAGS  ?= -std=c23 -O3
 else
 BUILD_DIR   ?= $(SOURCE_ROOT)/build
-FLY_CFLAGS  ?= -std=c23 -O2 -Wall -Wextra -Wpedantic -Werror
+FLY_CFLAGS  ?= -std=c23 -O2 -Wall -Wextra -Wpedantic -Werror -DFLY_HAVE_HOT_RELOAD=1
 endif
 
 FLY_BIN     ?= $(BUILD_DIR)/fly
@@ -93,6 +93,7 @@ CORE_SRCS := \
 	src/core/api_host.c \
 	src/core/registry.c \
 	src/core/rebuild.c \
+	src/core/hot_reload.c \
 	src/core/cli.c \
 	src/main.c
 
@@ -249,7 +250,7 @@ GUI_INCS      := -I"$(SOURCE_ROOT)/include" -I"$(BUILD_DIR)" \
                  -I"$(SOURCE_ROOT)/vendor/pcre2/src" \
                  -I"$(SOURCE_ROOT)/vendor/lexbor/source" \
                  -I"$(SOURCE_ROOT)/vendor/yxml"
-GUI_CFLAGS    := -std=c23 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -DFLY_HAVE_GUI=1 -DFLY_HAVE_MINIZ=1 -DFLY_HAVE_SCRIPT_LIBS=1 $(GUI_INCS)
+GUI_CFLAGS    := -std=c23 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -DFLY_HAVE_GUI=1 -DFLY_HAVE_HOT_RELOAD=1 -DFLY_HAVE_MINIZ=1 -DFLY_HAVE_SCRIPT_LIBS=1 $(GUI_INCS)
 GUI_SRCS      := src/gui/gui_fonts.c src/gui/gui_text.c src/gui/gui_gpu.c src/gui/gui_clay.c src/gui/gui_blocks.c src/gui/gui_viz.c src/gui/gui_widgets.c src/gui/gui_syntax.c src/gui/gui_icon.c src/gui/gui_svg.c src/gui/gui_img.c src/gui/gui_md.c src/gui/gui_export.c src/gui/gui_docx.c src/gui/gui_links.c src/gui/gui_tour.c src/gui/gui_git.c src/gui/gui_usage.c src/gui/gui_find.c src/gui/gui_drawer.c src/gui/gui_overlays.c src/gui/gui_bench.c src/gui/gui_main.c
 MINIZ_OBJ     := $(BUILD_DIR)/miniz.o
 GUI_FT_LIB    := $(GUI_DEP_DIR)/freetype/libfreetype.a

@@ -101,6 +101,7 @@ typedef enum : uint8_t {
     UI_EV_MENU_ACTION,
     UI_EV_MODEL_TEST_DONE,
     UI_EV_RELOAD_DONE,
+    UI_EV_HOT_MOD_DONE,
 } ui_ev_kind_t;
 
 typedef struct ui_ev {
@@ -317,6 +318,11 @@ typedef struct gui_app {
     bool                  reload_running;
     bool                  reload_when_idle;
     bool                  pending_exec_restart;
+    pthread_t             hot_mod_worker;
+    bool                  hot_mod_worker_active;
+    bool                  hot_mod_running;
+    uint64_t              last_hot_poll_ms;
+    void                 *pending_hot_result;
     int                   cfg_pick_sel;
     /* Non-blocking background /v1/models fetch worker */
     pthread_t             models_worker;

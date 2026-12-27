@@ -97,6 +97,8 @@ typedef struct fly_host_ext_state fly_host_ext_state_t;
 void                                fly_host_ext_destroy(fly_host_ext_state_t *st);
 void                                fly_host_ext_bind_api(fly_api_t *api, fly_host_ext_state_t *st);
 void                                fly_host_ext_bind_runtime(fly_host_ext_state_t *st, void *runtime_ptr);
+void                                fly_host_ext_set_owner(fly_host_ext_state_t *st, const char *owner);
+void                                fly_host_ext_unregister_owner(fly_host_ext_state_t *st, const char *owner);
 
 [[nodiscard]] fly_status_t          fly_host_dispatch(fly_host_ext_state_t *st, fly_event_kind_t kind, void *event_data);
 [[nodiscard]] size_t                fly_host_tool_count(const fly_host_ext_state_t *st);

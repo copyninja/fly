@@ -721,6 +721,10 @@ static void rt_install_tools(fly_runtime_t *rt) {
     }
 }
 
+void fly_runtime_refresh_tools(fly_runtime_t *rt) {
+    rt_install_tools(rt);
+}
+
 size_t fly_runtime_discover_skills(const fly_runtime_t *rt, fly_skill_entry_t *out, size_t max_out) {
     if (!rt || !out || max_out == 0) return 0;
     static const char *const k_harnesses[] = { "fly", "claude", "codex", "opencode", "agents" };

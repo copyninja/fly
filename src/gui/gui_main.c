@@ -5,6 +5,7 @@
 #include "fly/runtime.h"
 #include "fly/store.h"
 
+#include "../core/hot_reload.h"
 #include "../core/rebuild.h"
 #include "gui_blocks.h"
 #include "gui_clay.h"
@@ -357,6 +358,32 @@ static void input_sel_clear(gui_app_t *app);
 
 static bool persist_skip_managed_key(const char *k);
 
+static fly_status_t selftest_dummy_cmd(const char *args, void *ctx, fly_buf_t *out) {
+    (void)args; (void)ctx; (void)out; return FLY_OK;
+}
+
+static bool selftest_hot_reload_owners(void) {
+    fly_host_ext_state_t *st = fly_host_ext_create();
+    if (!st) return false;
+    fly_api_t api;
+    fly_host_ext_bind_api(&api, st);
+    fly_command_def_t c1 = { .name = "keep_me", .description = "a", .handler = selftest_dummy_cmd };
+    fly_command_def_t c2 = { .name = "drop_me", .description = "b", .handler = selftest_dummy_cmd };
+    fly_host_ext_set_owner(st, "mod_a");
+    bool ok1 = (api.register_command(&api, &c1) == FLY_OK);
+    fly_host_ext_set_owner(st, "mod_b");
+    bool ok2 = (api.register_command(&api, &c2) == FLY_OK);
+    fly_host_ext_set_owner(st, nullptr);
+    fly_host_ext_unregister_owner(st, "mod_b");
+    bool ok = ok1 && ok2 &&
+              fly_host_command_count(st) == 1 &&
+              fly_host_find_command(st, "keep_me") != nullptr &&
+              fly_host_find_command(st, "drop_me") == nullptr &&
+              fly_hot_reload_supported();
+    fly_host_ext_destroy(st);
+    return ok;
+}
+
 int fly_gui_self_test(void) {
     printf("[GUI G1] Self-test: HarfBuzz + FreeType + Clay v0.14 + Cluster Wrap\n");
     fly_text_engine_t te;
@@ -614,8 +641,11 @@ int fly_gui_self_test(void) {
         fly_log_clear();
     }
     printf("  ecosystem   plan/memory FTS5/TOML/guardrails %s\n", eco_ok ? "ok" : "FAILED");
+    bool hot_ok = selftest_hot_reload_owners();
     printf("  debug_log   ring buffer newest-first/clear %s\n", log_ok ? "ok" : "FAILED");
+    printf("  hot_reload  owner unregister + dylib ready %s\n", hot_ok ? "ok" : "FAILED");
     if (!log_ok) failed++;
+    if (!hot_ok) failed++;
     if (!eco_ok) failed++;
 
     fly_doc_hit_t *dhits = nullptr;
@@ -1665,6 +1695,66 @@ static void *reload_worker_main(void *arg) {
     free(job);
     ui_ev_push(&app->evq, UI_EV_RELOAD_DONE, st == FLY_OK ? "ok" : "err", msg, st != FLY_OK);
     return nullptr;
+}
+
+typedef struct async_hot_job {
+    gui_app_t *app;
+    char       sym[64];
+    char       rel_path[512];
+} async_hot_job_t;
+
+static void *hot_mod_worker_main(void *arg) {
+    async_hot_job_t *job = (async_hot_job_t *)arg;
+    gui_app_t *app = job->app;
+    fly_hot_mod_result_t *res = calloc(1, sizeof(*res));
+    fly_status_t st = res ? fly_hot_reload_compile_load(nullptr, job->sym, job->rel_path, res) : FLY_ERR_NO_MEMORY;
+    app->pending_hot_result = res;
+    char msg[1200] = { 0 };
+    if (res && res->err[0]) snprintf(msg, sizeof(msg), "%s", res->err);
+    else if (st == FLY_OK && res) snprintf(msg, sizeof(msg), "%s (gen %u, %ums)", res->mod_name, res->generation, res->elapsed_ms);
+    else snprintf(msg, sizeof(msg), "%s", fly_status_str(st));
+    char sym_copy[64];
+    snprintf(sym_copy, sizeof(sym_copy), "%s", job->sym);
+    free(job);
+    ui_ev_push(&app->evq, UI_EV_HOT_MOD_DONE, sym_copy, msg, st != FLY_OK);
+    return nullptr;
+}
+
+static void start_hot_mod_reload(gui_app_t *app, const char *sym, const char *rel_path) {
+    if (!app || app->hot_mod_running || !sym || !sym[0] || !rel_path || !rel_path[0]) return;
+    if (!fly_hot_reload_supported()) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Hot reload unavailable — use /reload");
+        return;
+    }
+    async_hot_job_t *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->app = app;
+    snprintf(job->sym, sizeof(job->sym), "%s", sym);
+    snprintf(job->rel_path, sizeof(job->rel_path), "%s", rel_path);
+    app->hot_mod_running = true;
+    snprintf(app->status_msg, sizeof(app->status_msg), "Hot-reloading %s...", sym);
+    FLY_LOGI("hot", "compiling %s (%s)", sym, rel_path);
+    if (pthread_create(&app->hot_mod_worker, nullptr, hot_mod_worker_main, job) == 0) {
+        app->hot_mod_worker_active = true;
+    } else {
+        free(job);
+        app->hot_mod_running = false;
+        snprintf(app->status_msg, sizeof(app->status_msg), "Failed to spawn hot-reload worker");
+    }
+}
+
+static void derive_sym_from_path(const char *path, char *out, size_t cap) {
+    if (!path || !out || cap < 2) return;
+    const char *base = strrchr(path, '/');
+    base = base ? (base + 1) : path;
+    size_t i = 0;
+    while (base[i] && base[i] != '.' && i + 1 < cap) {
+        char c = base[i];
+        out[i] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_') ? c : '_';
+        i++;
+    }
+    out[i] = '\0';
 }
 
 static void start_hot_reload(gui_app_t *app) {
@@ -2919,6 +3009,39 @@ static void drain_agent_events(gui_app_t *app) {
                 snprintf(app->model_test_msg, sizeof(app->model_test_msg), "%s", e->text ? e->text : (e->is_error ? "Failed" : "OK"));
                 snprintf(app->status_msg, sizeof(app->status_msg), "%s", e->is_error ? "Model test failed" : "Model test OK");
                 break;
+            case UI_EV_HOT_MOD_DONE: {
+                if (app->hot_mod_worker_active) {
+                    pthread_join(app->hot_mod_worker, nullptr);
+                    app->hot_mod_worker_active = false;
+                }
+                app->hot_mod_running = false;
+                fly_hot_mod_result_t *res = (fly_hot_mod_result_t *)app->pending_hot_result;
+                app->pending_hot_result = nullptr;
+                if (e->is_error || !res) {
+                    FLY_LOGE("hot", "failed %s: %s", e->name, e->text ? e->text : "error");
+                    fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Module Hot Reload Failed",
+                                    e->text ? e->text : "compile/dlopen error — previous module active", false);
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Hot reload failed (%s)", e->name);
+                    app->auto_scroll = true;
+                } else {
+                    fly_status_t ast = fly_hot_reload_activate(app->rt, res);
+                    if (ast == FLY_OK) {
+                        char okmsg[160];
+                        snprintf(okmsg, sizeof(okmsg), "Hot-reloaded %s (gen %u, %ums)",
+                                 res->mod_name, res->generation, res->elapsed_ms);
+                        FLY_LOGI("hot", "%s", okmsg);
+                        snprintf(app->status_msg, sizeof(app->status_msg), "%s", okmsg);
+                    } else {
+                        FLY_LOGE("hot", "activate failed %s: %s", res->sym, res->err);
+                        fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Module Activate Failed",
+                                        res->err[0] ? res->err : fly_status_str(ast), false);
+                        snprintf(app->status_msg, sizeof(app->status_msg), "Activate failed (%s)", res->sym);
+                        app->auto_scroll = true;
+                    }
+                }
+                free(res);
+                break;
+            }
             case UI_EV_RELOAD_DONE:
                 if (app->reload_worker_active) {
                     pthread_join(app->reload_worker, nullptr);
@@ -3965,6 +4088,31 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             app->show_palette = true;
             app->focus = FOCUS_PALETTE;
             app->palette_sel = 0;
+        }
+        return;
+    }
+    if (strcmp(raw, "/hot") == 0 || strncmp(raw, "/hot ", 5) == 0) {
+        const char *arg = (strlen(raw) > 5) ? raw + 5 : "";
+        while (*arg == ' ') arg++;
+        if (arg[0] != '\0') {
+            char sym[64] = { 0 };
+            char path[512] = { 0 };
+            if (strchr(arg, '/') != nullptr || strstr(arg, ".c") != nullptr) {
+                snprintf(path, sizeof(path), "%s", arg);
+                derive_sym_from_path(arg, sym, sizeof(sym));
+            } else {
+                snprintf(sym, sizeof(sym), "%s", arg);
+                snprintf(path, sizeof(path), "ext/%s.c", arg);
+            }
+            start_hot_mod_reload(app, sym, path);
+        } else {
+            fly_hot_mod_spec_t specs[8];
+            size_t cnt = fly_hot_reload_poll_changes(nullptr, nullptr, specs, 8);
+            if (cnt > 0) {
+                start_hot_mod_reload(app, specs[0].sym, specs[0].rel_path);
+            } else {
+                snprintf(app->status_msg, sizeof(app->status_msg), "No modified ext/*.c modules (try /hot ext/<name>.c)");
+            }
         }
         return;
     }
@@ -5906,6 +6054,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/guardrails",      "/guardrails",                    "Show active bash/path/secret guardrails",    "safety",  false },
         { "/logs",            "/logs",                          "Open live slide-out Debug Logs drawer",      "debug",   false },
         { "/reload",          "/reload",                        "Rebuild, self-test & hot-restart fly",       "dev",     false },
+        { "/hot",             "/hot [ext/mod.c]",               "Flicker-free .dylib module hot reload",      "dev",     false },
         { "/changes",        "/changes",                       "Git staging, hunks & commit panel",          "git",     false },
         { "/tree",           "/tree",                          "Visual DAG of session branches & forks",     "session", false },
         { "/sessions",       "/sessions [bar]",                "Switch sessions via Cmd+K (or toggle bar)",  "session", false },
@@ -6020,6 +6169,7 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Active Guardrails Rules",         "/guardrails", "/guardrails" },
         { "Open Debug Logs Drawer",          "/logs",       "/logs" },
         { "Hot Reload & Rebuild (fly)",      "/reload",     "/reload" },
+        { "Hot Reload ext/ Module (.dylib)", "/hot",        "/hot" },
         { "Delete Current Session",          "/delete-session", "/delete-session" },
         { "Toggle 2x2 Session Split",        "/split",   "/split" },
         { "Clear Visible Blocks",            "/clear",   "/clear" },
@@ -8354,6 +8504,13 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
         load_session_blocks(&app, rt->session.id);
     }
 
+    /* Prime the flicker-free ext/ C manifest watcher (baseline mtimes). */
+    {
+        fly_hot_mod_spec_t prime_dummy[4];
+        (void)fly_hot_reload_poll_changes(nullptr, nullptr, prime_dummy, 4);
+        app.last_hot_poll_ms = fly_monotonic_ms();
+    }
+
     SDL_StartTextInput(window);
     bool running = true;
     bool dirty = true;
@@ -8363,6 +8520,18 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     bool mouse_down = false;
 
     while (running) {
+        /* Lightweight 500ms poll for added/edited ext/ C modules in fly.modules (flicker-free .dylib reload). */
+        if (!app.is_streaming && !any_quad_running(&app) && !app.hot_mod_running) {
+            uint64_t now_ms = fly_monotonic_ms();
+            if (now_ms - app.last_hot_poll_ms >= 500u) {
+                app.last_hot_poll_ms = now_ms;
+                fly_hot_mod_spec_t changed[4];
+                if (fly_hot_reload_poll_changes(nullptr, nullptr, changed, 4) > 0) {
+                    start_hot_mod_reload(&app, changed[0].sym, changed[0].rel_path);
+                    dirty = true;
+                }
+            }
+        }
         if (dirty) {
             drain_agent_events(&app);
             if (app.pending_exec_restart) { running = false; break; }
@@ -8495,6 +8664,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
             wait_ms = (int)(530 - elapsed);
         }
         if ((app.is_streaming || any_quad_running(&app)) && !fly_toml_get_bool(&app.rt->config, "reduced_motion", false) && (wait_ms < 0 || wait_ms > 33)) wait_ms = 33;
+        if (fly_hot_reload_supported() && (wait_ms < 0 || wait_ms > 500)) wait_ms = 500;
         bool got_ev = (wait_ms >= 0) ? SDL_WaitEventTimeout(&ev, wait_ms) : SDL_WaitEvent(&ev);
         if (!got_ev) {
             if (app.is_streaming) dirty = true;
@@ -10303,6 +10473,12 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     fly_clay_destroy(&app.clay);
     fly_gpu_destroy(&app.gpu);
     fly_text_destroy(&app.te);
+    if (app.hot_mod_worker_active) {
+        pthread_join(app.hot_mod_worker, nullptr);
+        app.hot_mod_worker_active = false;
+    }
+    free(app.pending_hot_result);
+    app.pending_hot_result = nullptr;
     if (app.reload_worker_active) {
         pthread_join(app.reload_worker, nullptr);
         app.reload_worker_active = false;

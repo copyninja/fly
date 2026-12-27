@@ -135,6 +135,7 @@ void                       fly_runtime_mcp_write_toml(const fly_runtime_t *rt, F
 [[nodiscard]] fly_status_t fly_runtime_switch_session(fly_runtime_t *rt, const char *session_id);
 [[nodiscard]] fly_status_t fly_runtime_set_cwd(fly_runtime_t *rt, const char *new_cwd);
 void                       fly_runtime_rebuild_system_prompt(fly_runtime_t *rt);
+void                       fly_runtime_refresh_tools(fly_runtime_t *rt);
 [[nodiscard]] fly_status_t fly_runtime_replay_session(fly_runtime_t *rt);
 [[nodiscard]] uint64_t     fly_runtime_estimate_context_tokens(const fly_runtime_t *rt);
 void fly_runtime_resolve_aux(
