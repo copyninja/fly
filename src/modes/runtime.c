@@ -1138,9 +1138,13 @@ void fly_runtime_profiles_load(fly_runtime_t *rt) {
     for (size_t i = 0; i < rt->profile_count; i++) {
         refresh_profile_key_flag(rt, &rt->profiles[i]);
     }
-    /* Match active_profile if active provider/base_url corresponds to one. */
+    /* Match active_profile unless explicit CLI/caller overrides were supplied. */
+    bool has_override = (rt->opts.provider != nullptr && rt->opts.provider[0] != '\0') ||
+                        (rt->opts.model_id != nullptr && rt->opts.model_id[0] != '\0') ||
+                        (rt->opts.base_url != nullptr && rt->opts.base_url[0] != '\0') ||
+                        (rt->opts.api_key  != nullptr && rt->opts.api_key[0]  != '\0');
     const char *ap = fly_toml_get_str(&rt->config, "active_profile", "");
-    if (ap[0] && find_profile_mut(rt, ap) != nullptr) {
+    if (!has_override && ap[0] && find_profile_mut(rt, ap) != nullptr) {
         snprintf(rt->active_profile, sizeof(rt->active_profile), "%s", ap);
         (void)fly_runtime_profile_use(rt, ap);
     }
@@ -2315,10 +2319,21 @@ static int title_sink_cb(const fly_assistant_event_t *ev, void *sink_ctx) {
     return 0;
 }
 
+typedef struct models_fetch_ctx {
+    fly_http_response_t resp;
+    fly_buf_t           body;
+} models_fetch_ctx_t;
+
+static int models_resp_cb(const fly_http_response_t *resp, void *ctx) {
+    models_fetch_ctx_t *mc = (models_fetch_ctx_t *)ctx;
+    if (resp && mc) mc->resp = *resp;
+    return 0;
+}
+
 static int models_chunk_cb(const char *data, size_t len, void *ctx) {
-    fly_buf_t *b = (fly_buf_t *)ctx;
-    if (b->len + len > 2u * 1024u * 1024u) return -1;
-    return fly_buf_append(b, data, len) == FLY_OK ? 0 : -1;
+    models_fetch_ctx_t *mc = (models_fetch_ctx_t *)ctx;
+    if (mc->body.len + len > 2u * 1024u * 1024u) return -1;
+    return fly_buf_append(&mc->body, data, len) == FLY_OK ? 0 : -1;
 }
 
 fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, size_t *out_count) {
@@ -2366,15 +2381,21 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
         .connect_timeout_ms = 8000u,
         .read_timeout_ms = 12000u,
     };
-    fly_buf_t body;
-    fly_buf_init(&body);
+    models_fetch_ctx_t mc = { 0 };
+    fly_buf_init(&mc.body);
     char err[256] = { 0 };
     FLY_LOGI("models", "GET %s auth=%s", url, (rt->api_key && rt->api_key[0]) ? "yes" : "no");
     fly_status_t st = fly_http_request_stream(
-        rt->prov_rt.tls_ctx, &req, nullptr, nullptr, models_chunk_cb, &body, err, sizeof(err));
-    if (st != FLY_OK || body.len == 0) {
-        FLY_LOGW("models", "failed status=%s bytes=%zu err=%s", fly_status_str(st), body.len, err[0] ? err : "(none)");
-        fly_buf_free(&body);
+        rt->prov_rt.tls_ctx, &req, nullptr, models_resp_cb, models_chunk_cb, &mc, err, sizeof(err));
+    if (st != FLY_OK || mc.resp.status >= 400 || mc.body.len == 0) {
+        if (mc.resp.status >= 400) {
+            FLY_LOGW("models", "HTTP %d from %s: %.160s",
+                     mc.resp.status, url, mc.body.data ? mc.body.data : "(empty)");
+            fly_buf_free(&mc.body);
+            return FLY_ERR_IO;
+        }
+        FLY_LOGW("models", "failed status=%s bytes=%zu err=%s", fly_status_str(st), mc.body.len, err[0] ? err : "(none)");
+        fly_buf_free(&mc.body);
         return st != FLY_OK ? st : FLY_ERR_NOT_FOUND;
     }
 
@@ -2382,9 +2403,9 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
     fly_arena_init(&pa, 8192u);
     fly_json_t *root = nullptr;
     char jerr[128] = { 0 };
-    if (fly_json_parse(&pa, body.data, body.len, &root, jerr, sizeof(jerr)) != FLY_OK || root == nullptr) {
+    if (fly_json_parse(&pa, mc.body.data, mc.body.len, &root, jerr, sizeof(jerr)) != FLY_OK || root == nullptr) {
         fly_arena_destroy(&pa);
-        fly_buf_free(&body);
+        fly_buf_free(&mc.body);
         return FLY_ERR_PARSE;
     }
     const fly_json_t *arr = nullptr;
@@ -2398,7 +2419,7 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
     }
     if (arr == nullptr || arr->kind != FLY_JSON_ARRAY) {
         fly_arena_destroy(&pa);
-        fly_buf_free(&body);
+        fly_buf_free(&mc.body);
         return FLY_ERR_NOT_FOUND;
     }
     size_t max_n = arr->as.array.len < 200u ? arr->as.array.len : 200u;
@@ -2424,7 +2445,7 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
         }
     }
     fly_arena_destroy(&pa);
-    fly_buf_free(&body);
+    fly_buf_free(&mc.body);
     if (n == 0) {
         FLY_LOGW("models", "parsed 0 models from %s", url);
         free(list);

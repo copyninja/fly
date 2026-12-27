@@ -8,8 +8,39 @@
 - (void)dispatchMenuItem:(NSMenuItem *)sender;
 @end
 
+static bool is_sdl_handled_shortcut(fly_menu_action_t action) {
+    switch (action) {
+        case FLY_MENU_NEW_SESSION:
+        case FLY_MENU_CUT:
+        case FLY_MENU_COPY:
+        case FLY_MENU_PASTE:
+        case FLY_MENU_SELECT_ALL:
+        case FLY_MENU_FIND_IN_SESSION:
+        case FLY_MENU_SEARCH_SESSIONS:
+        case FLY_MENU_COMMAND_PALETTE:
+        case FLY_MENU_MAXIMIZE_PANE:
+        case FLY_MENU_PANE_1:
+        case FLY_MENU_PANE_2:
+        case FLY_MENU_PANE_3:
+        case FLY_MENU_PANE_4:
+            return true;
+        default:
+            return false;
+    }
+}
+
 @implementation FlyMenuTarget
 - (void)dispatchMenuItem:(NSMenuItem *)sender {
+    /*
+     * SDL3 Cocoa_DispatchEvent() sends SDL_EVENT_KEY_DOWN before [super sendEvent:]
+     * runs [NSMenu performKeyEquivalent:], so shortcuts already handled in SDL_EVENT_KEY_DOWN
+     * would otherwise fire twice (e.g. Cmd+V pasting API keys back-to-back).
+     */
+    NSEvent *ev = [NSApp currentEvent];
+    if (ev != nil && ev.type == NSEventTypeKeyDown &&
+        is_sdl_handled_shortcut((fly_menu_action_t)sender.tag)) {
+        return;
+    }
     if (self.callback != NULL) {
         self.callback((fly_menu_action_t)sender.tag, self.ctx);
     }
