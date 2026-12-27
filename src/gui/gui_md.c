@@ -152,13 +152,28 @@ size_t fly_md_parse_inline(const char *text, size_t len, fly_md_span_t *out, siz
                 continue;
             }
         }
-        /* Bold: **...** or __...__ */
+        /* Bold: **...** or __...__ (allow nested inline `code` pills) */
         if (i + 1 < len && ((text[i] == '*' && text[i + 1] == '*') || (text[i] == '_' && text[i + 1] == '_'))) {
             char m = text[i];
             size_t end = i + 2;
             while (end + 1 < len && !(text[end] == m && text[end + 1] == m)) end++;
             if (end + 1 < len && end > i + 2) {
-                push_span(out, &n, max_spans, FLY_MD_SPAN_BOLD, text + i + 2, end - i - 2);
+                size_t p = i + 2;
+                while (p < end && n < max_spans) {
+                    if (text[p] == '`') {
+                        size_t ce = p + 1;
+                        while (ce < end && text[ce] != '`') ce++;
+                        if (ce < end && ce > p + 1) {
+                            push_span(out, &n, max_spans, FLY_MD_SPAN_CODE, text + p + 1, ce - p - 1);
+                            p = ce + 1;
+                            continue;
+                        }
+                    }
+                    size_t run = p;
+                    while (run < end && text[run] != '`') run++;
+                    push_span(out, &n, max_spans, FLY_MD_SPAN_BOLD, text + p, run - p);
+                    p = run;
+                }
                 i = end + 2;
                 continue;
             }
@@ -173,12 +188,27 @@ size_t fly_md_parse_inline(const char *text, size_t len, fly_md_span_t *out, siz
                 continue;
             }
         }
-        /* Italic: *...* */
+        /* Italic: *...* (allow nested inline `code` pills) */
         if (text[i] == '*' && i + 1 < len && text[i + 1] != ' ') {
             size_t end = i + 1;
             while (end < len && text[end] != '*') end++;
             if (end < len && end > i + 1) {
-                push_span(out, &n, max_spans, FLY_MD_SPAN_ITALIC, text + i + 1, end - i - 1);
+                size_t p = i + 1;
+                while (p < end && n < max_spans) {
+                    if (text[p] == '`') {
+                        size_t ce = p + 1;
+                        while (ce < end && text[ce] != '`') ce++;
+                        if (ce < end && ce > p + 1) {
+                            push_span(out, &n, max_spans, FLY_MD_SPAN_CODE, text + p + 1, ce - p - 1);
+                            p = ce + 1;
+                            continue;
+                        }
+                    }
+                    size_t run = p;
+                    while (run < end && text[run] != '`') run++;
+                    push_span(out, &n, max_spans, FLY_MD_SPAN_ITALIC, text + p, run - p);
+                    p = run;
+                }
                 i = end + 1;
                 continue;
             }
@@ -245,5 +275,14 @@ bool fly_md_self_test(void) {
         if (spans[i].kind == FLY_MD_SPAN_CODE) hc = true;
         if (spans[i].kind == FLY_MD_SPAN_LINK) hl = true;
     }
-    return hb && hc && hl;
+    if (!(hb && hc && hl)) return false;
+
+    const char *nested = "*Add `ext/a.c` now*";
+    size_t nn = fly_md_parse_inline(nested, strlen(nested), spans, 16);
+    bool ni = false, nc = false;
+    for (size_t i = 0; i < nn; i++) {
+        if (spans[i].kind == FLY_MD_SPAN_ITALIC) ni = true;
+        if (spans[i].kind == FLY_MD_SPAN_CODE) nc = true;
+    }
+    return ni && nc;
 }

@@ -4427,7 +4427,7 @@ static void emit_md_inline_sel(gui_app_t *app, uint32_t sel_block_id, const char
                             .cornerRadius = CLAY_CORNER_RADIUS(4),
                             .border = { .color = Clay_Hovered() ? c_link : (Clay_Color){ 62, 114, 178, 255 }, .width = { 1, 1, 1, 1, 0 } },
                         }) {
-                            CLAY_TEXT(cs, CLAY_TEXT_CONFIG({ .fontId = pc->font_id, .fontSize = pc->font_size, .textColor = Clay_Hovered() ? (Clay_Color){ 164, 214, 255, 255 } : c_link }));
+                            CLAY_TEXT(cs, CLAY_TEXT_CONFIG({ .fontId = pc->font_id, .fontSize = pc->font_size, .textColor = Clay_Hovered() ? (Clay_Color){ 164, 214, 255, 255 } : c_link, .wrapMode = CLAY_TEXT_WRAP_NONE }));
                         }
                     } else {
                         CLAY({
@@ -4436,7 +4436,7 @@ static void emit_md_inline_sel(gui_app_t *app, uint32_t sel_block_id, const char
                             .cornerRadius = CLAY_CORNER_RADIUS(4),
                             .border = { .color = bd_code, .width = { 1, 1, 1, 1, 0 } },
                         }) {
-                            CLAY_TEXT(cs, CLAY_TEXT_CONFIG({ .fontId = pc->font_id, .fontSize = pc->font_size, .textColor = c_code }));
+                            CLAY_TEXT(cs, CLAY_TEXT_CONFIG({ .fontId = pc->font_id, .fontSize = pc->font_size, .textColor = c_code, .wrapMode = CLAY_TEXT_WRAP_NONE }));
                         }
                     }
                 } else if (pc->kind == FLY_MD_SPAN_LINK && pc->link_id != UINT32_MAX) {
@@ -4446,7 +4446,8 @@ static void emit_md_inline_sel(gui_app_t *app, uint32_t sel_block_id, const char
                     }) {
                         CLAY_TEXT(cs, CLAY_TEXT_CONFIG({
                             .fontId = pc->font_id, .fontSize = pc->font_size,
-                            .textColor = Clay_Hovered() ? (Clay_Color){ 164, 214, 255, 255 } : c_link
+                            .textColor = Clay_Hovered() ? (Clay_Color){ 164, 214, 255, 255 } : c_link,
+                            .wrapMode = CLAY_TEXT_WRAP_NONE,
                         }));
                     }
                 } else {
@@ -4454,7 +4455,7 @@ static void emit_md_inline_sel(gui_app_t *app, uint32_t sel_block_id, const char
                     if (pc->kind == FLY_MD_SPAN_LINK) tc = c_link;
                     else if (pc->kind == FLY_MD_SPAN_ITALIC) tc = c_italic;
                     else if (pc->kind == FLY_MD_SPAN_STRIKE) tc = c_strike;
-                    CLAY_TEXT(cs, CLAY_TEXT_CONFIG({ .fontId = pc->font_id, .fontSize = pc->font_size, .textColor = tc }));
+                    CLAY_TEXT(cs, CLAY_TEXT_CONFIG({ .fontId = pc->font_id, .fontSize = pc->font_size, .textColor = tc, .wrapMode = CLAY_TEXT_WRAP_NONE }));
                 }
             }
         }
