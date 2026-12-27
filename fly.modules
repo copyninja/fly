@@ -19,5 +19,6 @@ prov_responses  src/modules/providers/openai_responses.c
 ext_stdio_tools src/modules/ext/stdio_tools.c
 ext_mcp_client  src/modules/ext/mcp_client.c
 
-# Example user compile-time extension (uncomment and rebuild to enable)
-# example_hello ext/example_hello.c
+# Example user compile-time extensions (uncomment and rebuild to enable)
+example_hello  ext/example_hello.c
+list_modules   ext/list_modules.c
