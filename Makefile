@@ -110,10 +110,12 @@ $(GEN_BIN): tools/gen_manifest.c | $(BUILD_DIR)
 $(GEN_DOCS_BIN): tools/gen_docs.c | $(BUILD_DIR)
 	$(FLY_CC) $(FLY_CFLAGS) tools/gen_docs.c -o "$(GEN_DOCS_BIN)"
 
-docs-hdr: $(GEN_DOCS_BIN) $(DOCS_FILES)
+$(DOCS_HDR): $(GEN_DOCS_BIN) $(DOCS_FILES)
 	"$(GEN_DOCS_BIN)" --source-root "$(SOURCE_ROOT)" --out "$(DOCS_HDR)" $(DOCS_FILES)
 
-manifest: $(GEN_BIN) $(MANIFEST) docs-hdr
+docs-hdr: $(DOCS_HDR)
+
+manifest: $(GEN_BIN) $(MANIFEST) $(DOCS_HDR)
 	"$(GEN_BIN)" \
 		--source-root "$(SOURCE_ROOT)" \
 		--manifest "$(MANIFEST)" \
@@ -401,13 +403,30 @@ script-test: $(SCRIPT_LIB) build-only
 
 gui-deps: $(GUI_FT_LIB) $(GUI_HB_LIB) $(GUI_SDL_LIB) $(MINIZ_OBJ)
 
+GUI_OBJ_DIR   := $(BUILD_DIR)/gui_obj
+GUI_MOD_SRCS  := $(shell awk 'NF==2 && substr($$1,1,1) != "\043" {print $$2}' "$(MANIFEST)")
+GUI_ALL_SRCS  := $(CORE_SRCS) $(GUI_MOD_SRCS) $(GUI_SRCS)
+GUI_OBJS      := $(patsubst %.c,$(GUI_OBJ_DIR)/%.o,$(GUI_ALL_SRCS))
+GUI_DEPS      := $(GUI_OBJS:.o=.d)
+
+-include $(GUI_DEPS)
+
+$(GUI_OBJ_DIR)/src/core/docs.o: $(DOCS_HDR)
+$(GUI_OBJ_DIR)/src/core/registry.o: | manifest
+
+$(GUI_OBJ_DIR)/%.o: %.c | $(BUILD_DIR)
+	@mkdir -p "$(dir $@)"
+	$(GUI_CC) $(GUI_CFLAGS) -MMD -MP -c "$<" -o "$@"
+
 $(BUILD_DIR)/gui_macos_menu.o: src/gui/gui_macos_menu.m src/gui/gui_macos_menu.h | $(BUILD_DIR)
 	$(GUI_CC) -fobjc-arc -O2 -Wall -Wextra -Werror -I"$(SOURCE_ROOT)/src/gui" -c "src/gui/gui_macos_menu.m" -o "$(BUILD_DIR)/gui_macos_menu.o"
 
-gui: manifest mbedtls sqlite gui-deps $(SCRIPT_LIB) $(CORE_SRCS) $(GUI_SRCS) $(GUI_MACOS_MENU_OBJ)
-	$(GUI_CC) $(GUI_CFLAGS) $(CORE_SRCS) $$(cat "$(BUILD_DIR)/fly_module_sources.list") $(GUI_SRCS) $(GUI_MACOS_MENU_OBJ) \
+$(GUI_BIN): mbedtls sqlite gui-deps $(SCRIPT_LIB) $(GUI_OBJS) $(GUI_MACOS_MENU_OBJ)
+	$(GUI_CC) $(GUI_OBJS) $(GUI_MACOS_MENU_OBJ) \
 		"$(TLS_OBJ)" "$(MBEDTLS_LIB)" "$(STORE_OBJ)" "$(SQLITE_OBJ)" "$(SCRIPT_LIB)" \
 		"$(GUI_SDL_LIB)" "$(GUI_HB_LIB)" "$(GUI_FT_LIB)" $(GUI_LDFLAGS) -o "$(GUI_BIN)"
+
+gui: manifest $(GUI_BIN)
 
 gui-test: gui
 	"$(GUI_BIN)" --gui-self-test

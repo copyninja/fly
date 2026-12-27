@@ -52,6 +52,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/models` — open the searchable Provider & Model Picker overlay (also click the model pill in the bottom status bar) and fetch live `/v1/models` entries
 - `/changes` (or `/diff-ws`) — open the Workspace Changes git panel (Unstaged / Staged tabs, untracked files, async Stage / Unstage / Stage All, per-hunk Revert, and Commit; refreshes asynchronously and auto-updates after `edit`/`write`/`bash`)
 - `/tree` — render a visual pan/zoom DAG of recent sessions and forks from SQLite (click any node to switch to that session)
+- `/sessions [bar]` — open the unified `Cmd+K` session & command switcher (or toggle the hidden sidebar with `/sessions bar`)
 - `/find` — open Find-in-Session bar (`Cmd+Shift+F`) to highlight and jump between matching blocks in the active conversation
 - `/queue <prompt>` — queue a follow-up prompt to run automatically after the current streaming turn finishes (also click `Queue` next to `Stop`)
 - `/skills` — discover `SKILL.md` skills across `~/.{fly,claude,codex,opencode,agents}/skills/` and `<project>/.{fly,claude,codex,opencode,agents}/skills/`

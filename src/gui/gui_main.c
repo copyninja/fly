@@ -2326,6 +2326,7 @@ static void handle_menu_action(gui_app_t *app, fly_menu_action_t action) {
         case FLY_MENU_CLEAR_STREAM:     submit_prompt(app, "/clear"); break;
         case FLY_MENU_COMMAND_PALETTE:
             app->show_palette = !app->show_palette;
+            if (app->show_palette) refresh_sessions(app);
             app->focus = app->show_palette ? FOCUS_PALETTE : FOCUS_COMPOSER;
             input_sel_clear(app);
             app->palette_sel = 0;
@@ -3631,6 +3632,21 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         app->focus = FOCUS_FIND;
         gui_find_scan(&app->find, &app->blocks);
         caret_reset(app);
+        return;
+    }
+    if (strcmp(raw, "/sessions") == 0 || strncmp(raw, "/sessions ", 10) == 0) {
+        const char *arg = (raw[9] == ' ') ? raw + 10 : "";
+        while (*arg == ' ') arg++;
+        if (strcmp(arg, "bar") == 0 || strcmp(arg, "sidebar") == 0) {
+            app->show_sidebar = !app->show_sidebar;
+            if (app->show_sidebar) refresh_sessions(app);
+            snprintf(app->status_msg, sizeof(app->status_msg), app->show_sidebar ? "Sidebar shown" : "Sidebar hidden");
+        } else {
+            refresh_sessions(app);
+            app->show_palette = true;
+            app->focus = FOCUS_PALETTE;
+            app->palette_sel = 0;
+        }
         return;
     }
     if (strcmp(raw, "/tree") == 0) {
@@ -5549,6 +5565,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/guardrails",      "/guardrails",                    "Show active bash/path/secret guardrails",    "safety",  false },
         { "/changes",        "/changes",                       "Git staging, hunks & commit panel",          "git",     false },
         { "/tree",           "/tree",                          "Visual DAG of session branches & forks",     "session", false },
+        { "/sessions",       "/sessions [bar]",                "Switch sessions via Cmd+K (or toggle bar)",  "session", false },
         { "/find",           "/find",                          "Find text inside active session (Cmd+Shift+F)", "session", false },
         { "/queue",          "/queue <prompt>",                "Queue follow-up turn while streaming",       "chat",    true  },
         { "/mcp",            "/mcp [resources|prompts|reload]","MCP servers, resources, prompts & reload",   "ext",     false },
@@ -5679,8 +5696,29 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
     };
     int n = 0;
     const char *q = app->palette_buf;
+
+    /* Include recent/matching SQLite sessions right inside Cmd+K so sidebar stays hidden by default. */
+    size_t sess_limit = q[0] ? 10u : 6u;
+    size_t sess_added = 0;
+    for (size_t i = 0; i < app->session_count && sess_added < sess_limit && n < max_items; i++) {
+        const fly_session_record_t *sr = &app->sessions[i];
+        char sdisp[96];
+        if (sr->name[0]) snprintf(sdisp, sizeof(sdisp), "%s", sr->name);
+        else snprintf(sdisp, sizeof(sdisp), "session %.12s", sr->id);
+        if (q[0] && !str_contains_ci(sdisp, q) && !str_contains_ci(sr->id, q) && !str_contains_ci(sr->cwd, q)) {
+            continue;
+        }
+        bool is_cur = (strcmp(sr->id, app->rt->session.id) == 0);
+        palette_item_t it = {};
+        snprintf(it.label, sizeof(it.label), "%s", sdisp);
+        snprintf(it.hint, sizeof(it.hint), "%s", is_cur ? "current" : "session");
+        snprintf(it.cmd, sizeof(it.cmd), "@sess:%s", sr->id);
+        out[n++] = it;
+        sess_added++;
+    }
+
     for (size_t i = 0; i < sizeof(k_base) / sizeof(k_base[0]) && n < max_items; i++) {
-        if (!q[0] || strstr(k_base[i].label, q) || strstr(k_base[i].cmd, q)) {
+        if (!q[0] || str_contains_ci(k_base[i].label, q) || str_contains_ci(k_base[i].cmd, q)) {
             out[n++] = k_base[i];
         }
     }
@@ -5718,6 +5756,22 @@ static void exec_palette_cmd(gui_app_t *app, const char *cmd) {
     app->focus = FOCUS_COMPOSER;
     caret_reset(app);
     if (!cmd || !cmd[0]) return;
+    if (strncmp(cmd, "@sess:", 6) == 0) {
+        const char *sid = cmd + 6;
+        if (app->is_streaming) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "Wait for response or press Esc before switching sessions");
+            return;
+        }
+        load_session_blocks(app, sid);
+        if (app->grid_2x2 && app->grid_active >= 0 && app->grid_active < 4) {
+            snprintf(app->grid_sids[app->grid_active], sizeof(app->grid_sids[0]), "%s", app->rt->session.id);
+        }
+        app->show_favorites = false;
+        app->stream_scroll_y = 0.0f;
+        app->auto_scroll = true;
+        refresh_workspace_changes(app);
+        return;
+    }
     if (strcmp(cmd, "@sidebar") == 0) { app->show_sidebar = !app->show_sidebar; return; }
             if (strcmp(cmd, "@drawer") == 0) {
         if (app->show_drawer && app->drawer_mode == 0) {
@@ -6079,8 +6133,15 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
             }) {
                 CLAY_TEXT(CLAY_STRING("fly"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 15, .textColor = accent }));
             }
-            CLAY_TEXT(str_arena_cstr(&app->sarena, title_buf),
-                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 16, .textColor = text_hi }));
+            CLAY({
+                .id = CLAY_ID("SessionTitleBtn"),
+                .layout = { .padding = { 8, 8, 4, 4 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                .cornerRadius = CLAY_CORNER_RADIUS(6),
+            }) {
+                CLAY_TEXT(str_arena_cstr(&app->sarena, title_buf),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 16, .textColor = text_hi }));
+            }
 
             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
 
@@ -6640,7 +6701,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                         }) {
                             CLAY_TEXT(CLAY_STRING("fly"),
                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 36, .textColor = accent }));
-                            CLAY_TEXT(CLAY_STRING("Ask anything  ·  /help"),
+                            CLAY_TEXT(CLAY_STRING("Ask anything  ·  Cmd+K sessions  ·  /help"),
                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 15, .textColor = text_dim }));
                         }
                     } else {
@@ -7834,7 +7895,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
             snprintf(app.launch_cwd, sizeof(app.launch_cwd), "%s", rt->cwd);
         }
     }
-    app.show_sidebar = true;
+    app.show_sidebar = false;
     app.sidebar_w = 268.0f;
     app.drawer_w = 420.0f;
     app.tour_done_mask = fly_tour_load_progress();
@@ -8601,7 +8662,9 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         }
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarToggle")))) {
                         app.show_sidebar = !app.show_sidebar;
-                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("PaletteBtn")))) {
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("PaletteBtn"))) ||
+                               Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SessionTitleBtn")))) {
+                        refresh_sessions(&app);
                         app.show_palette = true;
                         app.focus = FOCUS_PALETTE;
                         app.palette_sel = 0;
@@ -9272,6 +9335,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     /* Cmd+K toggles Command Palette (Ctrl+K stays kill-to-end-of-line). */
                     if (cmd && !ctrl && key == SDLK_K) {
                         app.show_palette = !app.show_palette;
+                        if (app.show_palette) refresh_sessions(&app);
                         app.focus = app.show_palette ? FOCUS_PALETTE : FOCUS_COMPOSER;
                         input_sel_clear(&app);
                         app.palette_sel = 0;

@@ -1014,7 +1014,7 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                     .cornerRadius = CLAY_CORNER_RADIUS(7),
                     .border = { .color = accent, .width = { 1, 1, 1, 1, 0 } },
                 }) {
-                    const char *pt = app->palette_len > 0 ? app->palette_buf : "Type to filter commands, extensions, widgets...";
+                    const char *pt = app->palette_len > 0 ? app->palette_buf : "Switch sessions or filter commands...";
                     CLAY_TEXT(str_arena_cstr(&app->sarena, pt),
                               CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 14, .textColor = app->palette_len > 0 ? text_hi : text_dim }));
                 }
