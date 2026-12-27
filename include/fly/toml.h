@@ -3,6 +3,8 @@
 
 #include "fly/base.h"
 
+#include <stdio.h>
+
 /*
  * Minimal pure-C23 TOML config parser for ~/.fly/config.toml, .fly/config.toml,
  * and ~/.fly/models.toml. Supports comments, [sections], [[array_tables]],
@@ -64,5 +66,12 @@ void fly_toml_destroy(fly_toml_doc_t *doc);
 [[nodiscard]] int64_t               fly_toml_get_int(const fly_toml_doc_t *doc, const char *dotted_key, int64_t fallback);
 [[nodiscard]] double                fly_toml_get_float(const fly_toml_doc_t *doc, const char *dotted_key, double fallback);
 [[nodiscard]] bool                  fly_toml_get_bool(const fly_toml_doc_t *doc, const char *dotted_key, bool fallback);
+
+/* Write all entries in `doc` except those rejected by `skip_key` (top-level keys first, then grouped [section] headers). */
+void fly_toml_write_filtered(
+    const fly_toml_doc_t *doc,
+    FILE                 *fp,
+    bool                (*skip_key)(const char *dotted_key)
+);
 
 #endif /* FLY_TOML_H */

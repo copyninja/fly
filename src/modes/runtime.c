@@ -368,6 +368,7 @@ static fly_status_t tool_lsp_diagnostics_exec(const fly_tool_exec_ctx_t *ctx, fl
     if (!lsp_open_arg_file(rt, ctx->args, abs_path, nullptr, &srv)) {
         return fly_tool_result_set_text(out, "Provide valid 'path' and ensure an LSP server is configured in [lsp] commands.", true);
     }
+    fly_lsp_poll_notifications(srv, 150u);
     const char *diag = fly_lsp_last_diagnostics(srv);
     if (!diag || !diag[0]) {
         return fly_tool_result_set_text(out, "No diagnostics published yet for this server.", false);

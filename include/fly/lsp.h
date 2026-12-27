@@ -41,6 +41,7 @@ typedef struct fly_lsp_server fly_lsp_server_t;
 );
 const char *fly_lsp_server_name(const fly_lsp_server_t *srv);
 const char *fly_lsp_server_info(const fly_lsp_server_t *srv);
+void        fly_lsp_poll_notifications(fly_lsp_server_t *srv, uint32_t wait_ms);
 const char *fly_lsp_last_diagnostics(const fly_lsp_server_t *srv);
 void        fly_lsp_server_close(fly_lsp_server_t *srv);
 

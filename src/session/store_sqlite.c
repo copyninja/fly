@@ -1543,6 +1543,48 @@ fly_status_t fly_store_memory_list(
     return FLY_OK;
 }
 
+static bool is_fts5_keyword(const char *tok, size_t len) {
+    if (len == 2 && memcmp(tok, "OR", 2) == 0) return true;
+    if (len == 3 && (memcmp(tok, "AND", 3) == 0 || memcmp(tok, "NOT", 3) == 0)) return true;
+    if (len == 4 && memcmp(tok, "NEAR", 4) == 0) return true;
+    return false;
+}
+
+static bool fts5_sanitize_query(const char *raw, fly_buf_t *out) {
+    if (!raw || !out) return false;
+    const char *p = raw;
+    size_t emitted = 0;
+    while (*p != '\0') {
+        while (*p != '\0' && isspace((unsigned char)*p)) p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        bool has_alnum = false;
+        bool needs_quote = false;
+        while (*p != '\0' && !isspace((unsigned char)*p)) {
+            unsigned char c = (unsigned char)*p;
+            if (isalnum(c) || c >= 0x80u) has_alnum = true;
+            else if (c != '_') needs_quote = true;
+            p++;
+        }
+        size_t len = (size_t)(p - start);
+        if (!has_alnum) continue;
+        if (is_fts5_keyword(start, len)) needs_quote = true;
+        if (emitted > 0) (void)fly_buf_append_ch(out, ' ');
+        if (needs_quote) {
+            (void)fly_buf_append_ch(out, '"');
+            for (size_t i = 0; i < len; i++) {
+                if (start[i] == '"') (void)fly_buf_append_cstr(out, "\"\"");
+                else (void)fly_buf_append_ch(out, start[i]);
+            }
+            (void)fly_buf_append_ch(out, '"');
+        } else {
+            (void)fly_buf_append(out, start, len);
+        }
+        emitted++;
+    }
+    return emitted > 0;
+}
+
 fly_status_t fly_store_memory_search(
     fly_store_t          *store,
     const char           *query,
@@ -1554,23 +1596,34 @@ fly_status_t fly_store_memory_search(
     *out_items = nullptr;
     *out_count = 0;
     if (limit == 0) limit = 16;
+
+    fly_buf_t safe_q;
+    fly_buf_init(&safe_q);
+    if (!fts5_sanitize_query(query, &safe_q)) {
+        fly_buf_free(&safe_q);
+        return FLY_OK;
+    }
+
     sqlite3_stmt *st = nullptr;
     const char *sql =
         "SELECT m.id, m.scope, m.key, m.content, m.updated_at_ms "
         "FROM memories_fts f JOIN memories m ON m.id = f.mem_id "
         "WHERE memories_fts MATCH ?1 ORDER BY bm25(memories_fts) LIMIT ?2;";
-    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
-    sqlite3_bind_text(st, 1, query, -1, SQLITE_STATIC);
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) {
+        fly_buf_free(&safe_q);
+        return FLY_ERR_IO;
+    }
+    sqlite3_bind_text(st, 1, safe_q.data, -1, SQLITE_STATIC);
     sqlite3_bind_int64(st, 2, (sqlite3_int64)limit);
     size_t cap = 8, count = 0;
     fly_memory_record_t *arr = calloc(cap, sizeof(*arr));
-    if (!arr) { sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+    if (!arr) { sqlite3_finalize(st); fly_buf_free(&safe_q); return FLY_ERR_NO_MEMORY; }
     int rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         if (count == cap) {
             cap *= 2;
             fly_memory_record_t *na = realloc(arr, cap * sizeof(*arr));
-            if (!na) { fly_memory_record_array_free(arr, count); sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+            if (!na) { fly_memory_record_array_free(arr, count); sqlite3_finalize(st); fly_buf_free(&safe_q); return FLY_ERR_NO_MEMORY; }
             arr = na;
         }
         fly_memory_record_t *m = &arr[count++];
@@ -1585,6 +1638,7 @@ fly_status_t fly_store_memory_search(
         m->updated_at_ms = (uint64_t)sqlite3_column_int64(st, 4);
     }
     sqlite3_finalize(st);
+    fly_buf_free(&safe_q);
     if (rc != SQLITE_DONE) { fly_memory_record_array_free(arr, count); return FLY_ERR_IO; }
     *out_items = arr;
     *out_count = count;

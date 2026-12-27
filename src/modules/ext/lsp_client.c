@@ -97,7 +97,7 @@ static char *lsp_call(fly_lsp_server_t *srv, const char *method, const char *par
     for (int tries = 0; tries < 24; tries++) {
         char *msg = lsp_recv(srv);
         if (!msg) return nullptr;
-        if (strstr(msg, "\"publishDiagnostics\"") != nullptr) {
+        if (strstr(msg, "publishDiagnostics\"") != nullptr) {
             free(srv->last_diag);
             srv->last_diag = msg;
             continue;
@@ -233,6 +233,23 @@ fly_status_t fly_lsp_references(fly_lsp_server_t *srv, const char *file_path, ui
 
 const char *fly_lsp_server_name(const fly_lsp_server_t *srv) { return srv ? srv->name : ""; }
 const char *fly_lsp_server_info(const fly_lsp_server_t *srv) { return srv ? srv->info : ""; }
+void fly_lsp_poll_notifications(fly_lsp_server_t *srv, uint32_t wait_ms) {
+    if (!srv) return;
+    for (int i = 0; i < 8; i++) {
+        struct pollfd pfd = { .fd = srv->from_child, .events = POLLIN };
+        int pr = poll(&pfd, 1, i == 0 ? (int)wait_ms : 20);
+        if (pr <= 0) break;
+        char *msg = lsp_recv(srv);
+        if (!msg) break;
+        if (strstr(msg, "publishDiagnostics\"") != nullptr) {
+            free(srv->last_diag);
+            srv->last_diag = msg;
+        } else {
+            free(msg);
+        }
+    }
+}
+
 const char *fly_lsp_last_diagnostics(const fly_lsp_server_t *srv) { return (srv && srv->last_diag) ? srv->last_diag : ""; }
 
 void fly_lsp_server_close(fly_lsp_server_t *srv) {

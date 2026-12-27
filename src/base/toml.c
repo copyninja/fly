@@ -38,6 +38,22 @@ static const char *skip_ws(const char *p, const char *end) {
     return p;
 }
 
+static const char *skip_ws_nl_comments(const char *p, const char *end, size_t *io_line_no) {
+    while (p < end) {
+        if (*p == ' ' || *p == '\t' || *p == '\r') {
+            ++p;
+        } else if (*p == '\n') {
+            ++p;
+            if (io_line_no) ++(*io_line_no);
+        } else if (*p == '#') {
+            while (p < end && *p != '\n') ++p;
+        } else {
+            break;
+        }
+    }
+    return p;
+}
+
 static fly_status_t parse_basic_str(fly_arena_t *arena, const char **io_p, const char *end, fly_str_t *out) {
     const char *p = *io_p;
     if (p >= end || *p != '"') return FLY_ERR_PARSE;
@@ -108,7 +124,7 @@ static fly_status_t parse_value(fly_arena_t *arena, const char **io_p, const cha
         fly_toml_val_t *items = nullptr;
         size_t len = 0, cap = 0;
         for (;;) {
-            p = skip_ws(p, end);
+            p = skip_ws_nl_comments(p, end, nullptr);
             if (p >= end) return FLY_ERR_PARSE;
             if (*p == ']') { ++p; break; }
             fly_toml_val_t elem = {};
@@ -123,7 +139,7 @@ static fly_status_t parse_value(fly_arena_t *arena, const char **io_p, const cha
                 cap = nc;
             }
             items[len++] = elem;
-            p = skip_ws(p, end);
+            p = skip_ws_nl_comments(p, end, nullptr);
             if (p < end && *p == ',') { ++p; continue; }
             if (p < end && *p == ']') { ++p; break; }
             return FLY_ERR_PARSE;
@@ -254,20 +270,80 @@ fly_status_t fly_toml_parse(
             snprintf(full_key, sizeof(full_key), "%.*s", (int)(ke - lp), lp);
         }
 
-        const char *vp = eq + 1;
+        const char *vp = skip_ws(eq + 1, le);
+        const char *val_end = le;
+        const char *next_p = p;
+        if (vp < le && *vp == '[') {
+            /* Allow multiline arrays spanning across lines with comments. */
+            const char *scan = vp;
+            int depth = 0;
+            bool in_bstr = false, in_lstr = false, in_cmt = false;
+            while (scan < all_end) {
+                char c = *scan;
+                if (in_cmt) {
+                    if (c == '\n') in_cmt = false;
+                } else if (in_bstr) {
+                    if (c == '\\' && scan + 1 < all_end) scan++;
+                    else if (c == '"') in_bstr = false;
+                } else if (in_lstr) {
+                    if (c == '\'') in_lstr = false;
+                } else {
+                    if (c == '#') in_cmt = true;
+                    else if (c == '"') in_bstr = true;
+                    else if (c == '\'') in_lstr = true;
+                    else if (c == '[') depth++;
+                    else if (c == ']') {
+                        depth--;
+                        if (depth == 0) {
+                            val_end = scan + 1;
+                            const char *nl = memchr(val_end, '\n', (size_t)(all_end - val_end));
+                            if (nl != nullptr) {
+                                /* Ensure nothing invalid trails on the closing line. */
+                                const char *tr = skip_ws(val_end, nl);
+                                while (tr < nl && (*tr == '\r')) tr++;
+                                if (tr < nl && *tr != '#') {
+                                    set_err(err_buf, err_size, line_no, "trailing characters after array");
+                                    fly_toml_destroy(doc);
+                                    return FLY_ERR_PARSE;
+                                }
+                                next_p = nl + 1;
+                            } else {
+                                const char *tr = skip_ws(val_end, all_end);
+                                while (tr < all_end && (*tr == '\r')) tr++;
+                                if (tr < all_end && *tr != '#') {
+                                    set_err(err_buf, err_size, line_no, "trailing characters after array");
+                                    fly_toml_destroy(doc);
+                                    return FLY_ERR_PARSE;
+                                }
+                                next_p = all_end;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (c == '\n') ++line_no;
+                scan++;
+            }
+            if (depth != 0) {
+                set_err(err_buf, err_size, line_no, "unterminated array");
+                fly_toml_destroy(doc);
+                return FLY_ERR_PARSE;
+            }
+        }
         fly_toml_val_t val = {};
-        fly_status_t st = parse_value(&doc->arena, &vp, le, &val);
+        fly_status_t st = parse_value(&doc->arena, &vp, val_end, &val);
         if (st != FLY_OK) {
             set_err(err_buf, err_size, line_no, "invalid value");
             fly_toml_destroy(doc);
             return st;
         }
-        vp = skip_ws(vp, le);
-        if (vp < le && *vp != '#') {
+        vp = skip_ws(vp, val_end);
+        if (vp < val_end && *vp != '#') {
             set_err(err_buf, err_size, line_no, "trailing characters after value");
             fly_toml_destroy(doc);
             return FLY_ERR_PARSE;
         }
+        p = next_p;
         st = doc_set(doc, full_key, val);
         if (st != FLY_OK) {
             fly_toml_destroy(doc);
@@ -340,4 +416,90 @@ double fly_toml_get_float(const fly_toml_doc_t *doc, const char *dotted_key, dou
 bool fly_toml_get_bool(const fly_toml_doc_t *doc, const char *dotted_key, bool fallback) {
     const fly_toml_val_t *v = fly_toml_get(doc, dotted_key);
     return (v != nullptr && v->kind == FLY_TOML_BOOL) ? v->as.boolean : fallback;
+}
+
+static void write_toml_string_escaped(FILE *fp, const char *s, size_t len) {
+    fputc('"', fp);
+    for (size_t i = 0; i < len; ++i) {
+        char c = s[i];
+        switch (c) {
+            case '\\': fputs("\\\\", fp); break;
+            case '"':  fputs("\\\"", fp); break;
+            case '\n': fputs("\\n", fp);  break;
+            case '\r': fputs("\\r", fp);  break;
+            case '\t': fputs("\\t", fp);  break;
+            default:   fputc(c, fp);      break;
+        }
+    }
+    fputc('"', fp);
+}
+
+static void write_toml_val(FILE *fp, const fly_toml_val_t *v) {
+    switch (v->kind) {
+        case FLY_TOML_STRING:
+            write_toml_string_escaped(fp, v->as.string.ptr, v->as.string.len);
+            break;
+        case FLY_TOML_INT:
+            fprintf(fp, "%lld", (long long)v->as.integer);
+            break;
+        case FLY_TOML_FLOAT:
+            fprintf(fp, "%.10g", v->as.floating);
+            break;
+        case FLY_TOML_BOOL:
+            fputs(v->as.boolean ? "true" : "false", fp);
+            break;
+        case FLY_TOML_ARRAY:
+            fputc('[', fp);
+            for (size_t i = 0; i < v->as.array.len; ++i) {
+                if (i > 0) fputs(", ", fp);
+                write_toml_val(fp, &v->as.array.items[i]);
+            }
+            fputc(']', fp);
+            break;
+    }
+}
+
+void fly_toml_write_filtered(
+    const fly_toml_doc_t *doc,
+    FILE                 *fp,
+    bool                (*skip_key)(const char *dotted_key)
+) {
+    if (doc == nullptr || fp == nullptr) return;
+
+    /* 1. Top-level keys (no dot) MUST precede all [section] headers. */
+    for (size_t i = 0; i < doc->len; ++i) {
+        const char *k = doc->entries[i].key;
+        if (!k || strchr(k, '.') != nullptr) continue;
+        if (skip_key && skip_key(k)) continue;
+        fprintf(fp, "%s = ", k);
+        write_toml_val(fp, &doc->entries[i].val);
+        fputc('\n', fp);
+    }
+
+    /* 2. Dotted keys grouped by section prefix (everything before last '.'). */
+    bool *done = doc->len > 0 ? calloc(doc->len, sizeof(bool)) : nullptr;
+    if (doc->len > 0 && done == nullptr) return;
+    for (size_t i = 0; i < doc->len; ++i) {
+        if (done[i]) continue;
+        const char *k = doc->entries[i].key;
+        if (!k) { done[i] = true; continue; }
+        const char *dot = strrchr(k, '.');
+        if (dot == nullptr) { done[i] = true; continue; }
+        if (skip_key && skip_key(k)) { done[i] = true; continue; }
+        size_t slen = (size_t)(dot - k);
+        fprintf(fp, "\n[%.*s]\n", (int)slen, k);
+        for (size_t j = i; j < doc->len; ++j) {
+            if (done[j]) continue;
+            const char *kj = doc->entries[j].key;
+            if (!kj) { done[j] = true; continue; }
+            const char *dj = strrchr(kj, '.');
+            if (dj == nullptr || (size_t)(dj - kj) != slen || memcmp(kj, k, slen) != 0) continue;
+            if (skip_key && skip_key(kj)) { done[j] = true; continue; }
+            fprintf(fp, "%s = ", dj + 1);
+            write_toml_val(fp, &doc->entries[j].val);
+            fputc('\n', fp);
+            done[j] = true;
+        }
+    }
+    free(done);
 }

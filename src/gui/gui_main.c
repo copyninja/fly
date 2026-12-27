@@ -350,6 +350,8 @@ static bool str_contains_ci(const char *hay, const char *needle);
 int find_at_mention_start(const char *buf, size_t caret, char *out_query, size_t qcap);
 static void input_sel_clear(gui_app_t *app);
 
+static bool persist_skip_managed_key(const char *k);
+
 int fly_gui_self_test(void) {
     printf("[GUI G1] Self-test: HarfBuzz + FreeType + Clay v0.14 + Cluster Wrap\n");
     fly_text_engine_t te;
@@ -535,8 +537,57 @@ int fly_gui_self_test(void) {
             m_ok = (fly_store_memory_set(estore, "global", "build_cmd", "FLY_CC=ftlc make build-only") == FLY_OK) &&
                    (fly_store_memory_search(estore, "ftlc", 5, &mlist, &mcnt) == FLY_OK && mcnt == 1 && strcmp(mlist[0].key, "build_cmd") == 0);
             fly_memory_record_array_free(mlist, mcnt);
+            /* Hardened FTS5 search: hyphens, colons, reserved keywords, punctuation must not error. */
+            m_ok = m_ok && (fly_store_memory_set(estore, "global", "model_hint", "prefer claude-sonnet foo:bar") == FLY_OK);
+            mlist = nullptr; mcnt = 0;
+            m_ok = m_ok && (fly_store_memory_search(estore, "claude-sonnet", 5, &mlist, &mcnt) == FLY_OK && mcnt == 1);
+            fly_memory_record_array_free(mlist, mcnt);
+            mlist = nullptr; mcnt = 0;
+            m_ok = m_ok && (fly_store_memory_search(estore, "foo:bar NOT !!!", 5, &mlist, &mcnt) == FLY_OK);
+            fly_memory_record_array_free(mlist, mcnt);
+            m_ok = m_ok && (fly_store_memory_del(estore, "global", "model_hint") == FLY_OK);
             m_ok = m_ok && (fly_store_memory_del(estore, "global", "build_cmd") == FLY_OK);
             fly_store_close(estore);
+        }
+        /* TOML multiline array parse + filtered round-trip preservation check. */
+        bool t_ok = false;
+        {
+            const char *sample =
+                "daily_budget_usd = 2.5\n"
+                "tool_mode = \"ask\"\n"
+                "[mcp]\n"
+                "commands = [\n"
+                "    \"demo=python3 m.py\", # comment\n"
+                "]\n"
+                "[lsp]\n"
+                "commands = [\"c=clangd\"]\n"
+                "[web.search]\n"
+                "provider = \"brave\"\n";
+            fly_toml_doc_t td = {};
+            char terr[128] = { 0 };
+            if (fly_toml_parse(&td, sample, strlen(sample), terr, sizeof(terr)) == FLY_OK) {
+                FILE *tf = tmpfile();
+                if (tf) {
+                    fly_toml_write_filtered(&td, tf, persist_skip_managed_key);
+                    long sz = ftell(tf);
+                    if (sz > 0) {
+                        rewind(tf);
+                        char *buf = calloc((size_t)sz + 1u, 1u);
+                        if (buf && fread(buf, 1, (size_t)sz, tf) == (size_t)sz) {
+                            t_ok = (strstr(buf, "daily_budget_usd = 2.5") != nullptr) &&
+                                   (strstr(buf, "[lsp]") != nullptr) &&
+                                   (strstr(buf, "c=clangd") != nullptr) &&
+                                   (strstr(buf, "[web.search]") != nullptr) &&
+                                   (strstr(buf, "[mcp]") == nullptr);
+                        }
+                        free(buf);
+                    }
+                    fclose(tf);
+                }
+                const fly_toml_val_t *mc = fly_toml_get(&td, "mcp.commands");
+                t_ok = t_ok && (mc != nullptr && mc->kind == FLY_TOML_ARRAY && mc->as.array.len == 1);
+                fly_toml_destroy(&td);
+            }
         }
         char greason[128] = { 0 };
         bool b_deny = !fly_guardrails_check_tool(nullptr, "bash", "{\"command\":\"rm -rf /\"}", greason, sizeof(greason));
@@ -545,9 +596,9 @@ int fly_gui_self_test(void) {
         char secret_buf[] = "token=sk-1234567890abcdef1234 ok";
         size_t red = fly_guardrails_redact_secrets(secret_buf, strlen(secret_buf));
         g_ok = b_deny && b_allow && p_deny && (red == 1) && (strstr(secret_buf, "1234567890") == nullptr);
-        eco_ok = p_ok && m_ok && g_ok;
+        eco_ok = p_ok && m_ok && t_ok && g_ok;
     }
-    printf("  ecosystem   plan/memory FTS5/guardrails %s\n", eco_ok ? "ok" : "FAILED");
+    printf("  ecosystem   plan/memory FTS5/TOML/guardrails %s\n", eco_ok ? "ok" : "FAILED");
     if (!eco_ok) failed++;
 
     fly_doc_hit_t *dhits = nullptr;
@@ -3746,6 +3797,23 @@ static void write_toml_escaped(FILE *fp, const char *key, const char *val) {
     fputs("\"\n", fp);
 }
 
+static bool persist_skip_managed_key(const char *k) {
+    if (!k) return true;
+    static const char *const k_exact[] = {
+        "default_provider", "default_model", "base_url", "thinking_level",
+        "theme", "style", "syntax_theme", "active_profile", "mcp.commands",
+    };
+    for (size_t i = 0; i < sizeof(k_exact) / sizeof(k_exact[0]); i++) {
+        if (strcmp(k, k_exact[i]) == 0) return true;
+    }
+    if (strncmp(k, "providers.", 10) == 0) return true;
+    return false;
+}
+
+static bool persist_skip_managed_or_toplevel(const char *k) {
+    return persist_skip_managed_key(k) || strchr(k, '.') == nullptr;
+}
+
 static bool persist_config_toml(const fly_runtime_t *rt, const char *prov, const char *model, const char *base_url) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) return false;
@@ -3765,8 +3833,17 @@ static bool persist_config_toml(const fly_runtime_t *rt, const char *prov, const
     if (g_theme_save_str[0]) write_toml_escaped(fp, "theme", g_theme_save_str);
     if (g_style_save_str[0]) write_toml_escaped(fp, "style", g_style_save_str);
     if (g_syntax_save_str[0]) write_toml_escaped(fp, "syntax_theme", g_syntax_save_str);
+    /* Preserve unmanaged top-level keys first, then emit profiles/MCP/other sections cleanly. */
+    for (size_t i = 0; i < rt->config.len; i++) {
+        const char *k = rt->config.entries[i].key;
+        if (!k || strchr(k, '.') != nullptr || persist_skip_managed_key(k)) continue;
+        fly_toml_doc_t single = { .entries = &rt->config.entries[i], .len = 1, .cap = 1 };
+        fly_toml_write_filtered(&single, fp, nullptr);
+    }
     fly_runtime_profiles_write_toml(rt, fp);
     fly_runtime_mcp_write_toml(rt, fp);
+    /* Preserve all other sections ([lsp], [guardrails], [web.search], [web.fetch], [stdio_tools], etc.). */
+    fly_toml_write_filtered(&rt->config, fp, persist_skip_managed_or_toplevel);
     if (fclose(fp) != 0) {
         remove(tmp_path);
         return false;
