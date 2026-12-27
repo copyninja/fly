@@ -226,6 +226,19 @@ const fly_shaped_line_t *fly_text_shape(fly_text_engine_t *te, const char *utf8,
 
     float pen_x = 0.0f;
     bool has_indic = false;
+    bool has_tab = (memchr(utf8, '\t', len) != nullptr);
+    float tab_stop_w = 0.0f;
+    uint32_t tab_space_gid = 0;
+    if (has_tab) {
+        FT_Face bf = te->fonts.faces[base_face].ft_face;
+        tab_space_gid = FT_Get_Char_Index(bf, ' ');
+        float sp_adv = (float)font_size * 0.5f;
+        if (tab_space_gid != 0 && FT_Load_Glyph(bf, tab_space_gid, FT_LOAD_DEFAULT) == 0 && bf->glyph->advance.x > 0) {
+            sp_adv = (float)bf->glyph->advance.x / 64.0f * inv_scale;
+        }
+        tab_stop_w = sp_adv * 4.0f;
+        if (tab_stop_w < 8.0f) tab_stop_w = 8.0f;
+    }
 
     for (size_t r = 0; r < run_count; r++) {
         const run_span_t *run = &runs[r];
@@ -278,6 +291,22 @@ const fly_shaped_line_t *fly_text_shape(fly_text_engine_t *te, const char *utf8,
         }
 
         for (unsigned int i = 0; i < n; i++) {
+            uint32_t cl = info[i].cluster;
+            if (has_tab && cl < len && utf8[cl] == '\t') {
+                float next_x = (floorf(pen_x / tab_stop_w + 1e-4f) + 1.0f) * tab_stop_w;
+                float x_adv = next_x - pen_x;
+                glyphs[glyph_count++] = (fly_shaped_glyph_t){
+                    .face_idx = base_face,
+                    .glyph_id = tab_space_gid,
+                    .px_size = px_size,
+                    .cluster_byte = cl,
+                    .pen_x = pen_x,
+                    .pen_y = 0.0f,
+                    .advance_x = x_adv,
+                };
+                pen_x = next_x;
+                continue;
+            }
             float x_off = (float)pos[i].x_offset / 64.0f * inv_scale;
             float y_off = (float)pos[i].y_offset / 64.0f * inv_scale;
             float x_adv = (float)pos[i].x_advance / 64.0f * inv_scale;
@@ -285,7 +314,7 @@ const fly_shaped_line_t *fly_text_shape(fly_text_engine_t *te, const char *utf8,
                 .face_idx = run->face_idx,
                 .glyph_id = info[i].codepoint,
                 .px_size = px_size,
-                .cluster_byte = info[i].cluster,
+                .cluster_byte = cl,
                 .pen_x = pen_x + x_off,
                 .pen_y = -y_off, /* FreeType/HarfBuzz Y-up -> screen Y-down */
                 .advance_x = x_adv,
