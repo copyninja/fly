@@ -753,6 +753,15 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 24, .textColor = text_hi }));
             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
             CLAY({
+                .id = CLAY_ID("CfgTestBtn"),
+                .layout = { .padding = { 14, 14, 7, 7 } },
+                .backgroundColor = app->model_test_running ? card_hi : (Clay_Hovered() ? card_hi : card),
+                .cornerRadius = CLAY_CORNER_RADIUS(8),
+            }) {
+                CLAY_TEXT(str_arena_cstr(&app->sarena, app->model_test_running ? "Testing..." : "Test"),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 14, .textColor = app->model_test_running ? text_dim : green }));
+            }
+            CLAY({
                 .id = CLAY_ID("CfgCancel"),
                 .layout = { .padding = { 14, 14, 7, 7 } },
                 .backgroundColor = Clay_Hovered() ? card_hi : card,
@@ -795,6 +804,25 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
                         }
                     }
                 }
+            }
+        }
+
+        if (app->cfg_tab == 0 && (app->model_test_running || app->model_test_msg[0] != '\0')) {
+            Clay_Color tc = app->model_test_running ? text_dim : (app->model_test_ok ? green : red);
+            Clay_Color tbg = app->model_test_running ? card : (app->model_test_ok ? accent_bg : err_bg);
+            CLAY({
+                .layout = {
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                    .padding = { 14, 14, 10, 10 },
+                },
+                .backgroundColor = tbg,
+                .cornerRadius = CLAY_CORNER_RADIUS(9),
+            }) {
+                emit_wrapped_text(app,
+                                  app->model_test_running ? "Sending test prompt (Reply with OK)..." : app->model_test_msg,
+                                  app->model_test_running ? strlen("Sending test prompt (Reply with OK)...") : strlen(app->model_test_msg),
+                                  FLY_FONT_MONO, 12, stream_inner_w - 28.0f, tc);
             }
         }
 

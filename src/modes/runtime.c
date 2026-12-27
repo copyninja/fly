@@ -2436,6 +2436,125 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
     return FLY_OK;
 }
 
+typedef struct probe_acc {
+    fly_buf_t text;
+    char      err[256];
+} probe_acc_t;
+
+static int probe_sink_cb(const fly_assistant_event_t *ev, void *sink_ctx) {
+    probe_acc_t *pa = (probe_acc_t *)sink_ctx;
+    if (!ev || !pa) return 0;
+    if (ev->kind == FLY_AEV_TEXT_DELTA && ev->delta != nullptr && pa->text.len < 200u) {
+        size_t dl = strlen(ev->delta);
+        if (dl > 200u - pa->text.len) dl = 200u - pa->text.len;
+        (void)fly_buf_append(&pa->text, ev->delta, dl);
+    } else if (ev->kind == FLY_AEV_ERROR) {
+        if (ev->delta && ev->delta[0]) {
+            snprintf(pa->err, sizeof(pa->err), "%s", ev->delta);
+        } else if (ev->final_msg && ev->final_msg->error_message && ev->final_msg->error_message[0]) {
+            snprintf(pa->err, sizeof(pa->err), "%s", ev->final_msg->error_message);
+        }
+    } else if (ev->kind == FLY_AEV_DONE && ev->final_msg &&
+               ev->final_msg->error_message && ev->final_msg->error_message[0] && !pa->err[0]) {
+        snprintf(pa->err, sizeof(pa->err), "%s", ev->final_msg->error_message);
+    }
+    return 0;
+}
+
+fly_status_t fly_runtime_probe_model(
+    const char *provider,
+    const char *model_id,
+    const char *base_url,
+    const char *api_key,
+    uint32_t   *out_latency_ms,
+    char       *out_detail,
+    size_t      detail_cap
+) {
+    if (out_latency_ms) *out_latency_ms = 0;
+    if (out_detail && detail_cap > 0) out_detail[0] = '\0';
+    if (!provider || !provider[0] || !model_id || !model_id[0]) {
+        if (out_detail) snprintf(out_detail, detail_cap, "Select a provider and model ID first");
+        return FLY_ERR_INVALID_ARG;
+    }
+
+    const char *api = nullptr;
+    fly_stream_fn sfn = select_stream_fn(provider, &api);
+    if (!sfn) {
+        if (out_detail) snprintf(out_detail, detail_cap, "Unsupported provider: %s", provider);
+        return FLY_ERR_INVALID_ARG;
+    }
+
+    fly_tls_ctx_t *tls = nullptr;
+    bool need_tls = (base_url && strncmp(base_url, "https://", 8) == 0) ||
+                    (!base_url || !base_url[0]);
+    if (need_tls && fly_tls_ctx_create(&tls) == FLY_OK) {
+        size_t certs = 0;
+        (void)fly_tls_load_system_ca(tls, &certs);
+    }
+
+    fly_model_t model = {
+        .id = model_id,
+        .name = model_id,
+        .api = api,
+        .provider = provider,
+        .base_url = base_url ? base_url : "",
+        .reasoning = false,
+        .context_window = 32768u,
+        .max_tokens = 32u,
+    };
+    fly_message_t msg = {};
+    fly_content_block_t ub = { .kind = FLY_CONTENT_TEXT, .as.text.text = (char *)"Reply with OK" };
+    msg.role = FLY_ROLE_USER;
+    msg.content = &ub;
+    msg.content_len = 1;
+    fly_transcript_t tr = { .messages = &msg, .messages_len = 1 };
+    fly_stream_opts_t sopts = {
+        .api_key = (api_key && api_key[0]) ? api_key : nullptr,
+        .session_id = "probe",
+        .thinking_level = FLY_THINKING_OFF,
+        .max_retry_delay_ms = 500u,
+    };
+    fly_provider_runtime_t prt = {
+        .tls_ctx = tls,
+        .max_retries = 0u,
+        .base_delay_ms = 500u,
+        .max_delay_ms = 500u,
+    };
+
+    probe_acc_t acc = {};
+    fly_buf_init(&acc.text);
+    FLY_LOGI("test", "probe provider=%s model=%s url=%s auth=%s",
+             provider, model_id, (base_url && base_url[0]) ? base_url : "(default)",
+             (api_key && api_key[0]) ? "yes" : "no");
+    uint64_t t0 = fly_monotonic_ms();
+    fly_status_t st = sfn(&model, &tr, &sopts, nullptr, probe_sink_cb, &acc, &prt);
+    uint32_t lat = (uint32_t)(fly_monotonic_ms() - t0);
+    if (out_latency_ms) *out_latency_ms = lat;
+
+    if (tls) fly_tls_ctx_destroy(tls);
+
+    if (st == FLY_OK && !acc.err[0]) {
+        const char *txt = (acc.text.data && acc.text.len > 0) ? acc.text.data : "(empty reply)";
+        /* Flatten newlines for compact status display. */
+        char clean[200];
+        size_t ci = 0;
+        for (size_t i = 0; txt[i] && ci + 1 < sizeof(clean); i++) {
+            clean[ci++] = (txt[i] == '\n' || txt[i] == '\r') ? ' ' : txt[i];
+        }
+        clean[ci] = '\0';
+        if (out_detail) snprintf(out_detail, detail_cap, "%s", clean);
+        FLY_LOGI("test", "OK %ums reply=\"%.120s\"", lat, clean);
+        fly_buf_free(&acc.text);
+        return FLY_OK;
+    }
+
+    const char *emsg = acc.err[0] ? acc.err : fly_status_str(st);
+    if (out_detail) snprintf(out_detail, detail_cap, "%s", emsg);
+    FLY_LOGE("test", "FAIL %ums err=%.180s", lat, emsg);
+    fly_buf_free(&acc.text);
+    return (st == FLY_OK) ? FLY_ERR_IO : st;
+}
+
 fly_status_t fly_runtime_summarize_title(
     const fly_runtime_t *rt,
     const char          *provider,

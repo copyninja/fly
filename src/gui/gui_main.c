@@ -1526,6 +1526,70 @@ static void start_models_fetch(gui_app_t *app, const char *provider, const char 
     }
 }
 
+typedef struct async_model_test_job {
+    gui_app_t *app;
+    char       provider[64];
+    char       model[256];
+    char       base_url[512];
+    char      *api_key;
+} async_model_test_job_t;
+
+static void *model_test_worker_main(void *arg) {
+    async_model_test_job_t *job = (async_model_test_job_t *)arg;
+    gui_app_t *app = job->app;
+    uint32_t lat = 0;
+    char detail[200] = { 0 };
+    fly_status_t st = fly_runtime_probe_model(job->provider, job->model, job->base_url, job->api_key,
+                                              &lat, detail, sizeof(detail));
+    char msg[256];
+    if (st == FLY_OK) {
+        snprintf(msg, sizeof(msg), "OK · %ums — \"%.140s\"", lat, detail);
+    } else {
+        snprintf(msg, sizeof(msg), "Failed · %ums — %.180s", lat, detail[0] ? detail : fly_status_str(st));
+    }
+    free(job->api_key);
+    free(job);
+    ui_ev_push(&app->evq, UI_EV_MODEL_TEST_DONE, st == FLY_OK ? "ok" : "err", msg, st != FLY_OK);
+    return nullptr;
+}
+
+static void start_cfg_model_test(gui_app_t *app) {
+    if (!app || app->model_test_running) return;
+    static const char *const k_provs[3] = { "anthropic", "openai-completions", "openai-responses" };
+    const char *prov = k_provs[app->cfg_provider_idx % 3];
+    char *stored_key = nullptr;
+    const char *key = nullptr;
+    if (app->cfg_key_len > 0) {
+        key = app->cfg_key;
+    } else if (app->cfg_name_len > 0 && app->rt->store &&
+               fly_store_auth_get(app->rt->store, app->cfg_name, &stored_key) == FLY_OK && stored_key && stored_key[0]) {
+        key = stored_key;
+    } else if (app->rt->api_key && app->rt->api_key[0]) {
+        key = app->rt->api_key;
+    }
+    async_model_test_job_t *job = calloc(1, sizeof(*job));
+    if (!job) { free(stored_key); return; }
+    job->app = app;
+    snprintf(job->provider, sizeof(job->provider), "%s", prov);
+    snprintf(job->model, sizeof(job->model), "%s", app->cfg_model);
+    snprintf(job->base_url, sizeof(job->base_url), "%s", app->cfg_url);
+    job->api_key = (key && key[0]) ? strdup(key) : nullptr;
+    free(stored_key);
+
+    app->cfg_tab = 0;
+    app->model_test_running = true;
+    app->model_test_ok = false;
+    snprintf(app->model_test_msg, sizeof(app->model_test_msg), "Testing %s...", app->cfg_model);
+    if (pthread_create(&app->model_test_worker, nullptr, model_test_worker_main, job) == 0) {
+        app->model_test_active = true;
+    } else {
+        free(job->api_key);
+        free(job);
+        app->model_test_running = false;
+        snprintf(app->model_test_msg, sizeof(app->model_test_msg), "Failed to spawn test worker");
+    }
+}
+
 static void start_cfg_models_fetch(gui_app_t *app) {
     static const char *const k_provs[3] = { "anthropic", "openai-completions", "openai-responses" };
     const char *prov = k_provs[app->cfg_provider_idx % 3];
@@ -2649,6 +2713,16 @@ static void drain_agent_events(gui_app_t *app) {
                     const char *base = e->text ? strrchr(e->text, '/') : nullptr;
                     snprintf(app->status_msg, sizeof(app->status_msg), "Saved %s", base ? (base + 1) : (e->text ? e->text : "file"));
                 }
+                break;
+            case UI_EV_MODEL_TEST_DONE:
+                if (app->model_test_active) {
+                    pthread_join(app->model_test_worker, nullptr);
+                    app->model_test_active = false;
+                }
+                app->model_test_running = false;
+                app->model_test_ok = !e->is_error;
+                snprintf(app->model_test_msg, sizeof(app->model_test_msg), "%s", e->text ? e->text : (e->is_error ? "Failed" : "OK"));
+                snprintf(app->status_msg, sizeof(app->status_msg), "%s", e->is_error ? "Model test failed" : "Model test OK");
                 break;
             case UI_EV_MENU_ACTION:
 #ifdef __APPLE__
@@ -8703,6 +8777,11 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 break;
                             }
                         }
+                        if (!hit_syn && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgTestBtn")))) {
+                            start_cfg_model_test(&app);
+                            dirty = true;
+                            break;
+                        }
                         if (!hit_syn && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgSave")))) { input_sel_clear(&app); save_config_modal(&app); }
                         else if (!hit_syn && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgCancel")))) {
                             app.show_config = false;
@@ -9774,8 +9853,13 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             input_sel_clear(&app);
                         } else if (app.is_streaming) {
                             fly_agent_abort(&app.rt->agent);
-                        } else {
-                            running = false;
+                        } else if (app.show_drawer) {
+                            app.show_drawer = false;
+                            app.show_config = false;
+                        } else if (app.show_favorites) {
+                            app.show_favorites = false;
+                        } else if (app.selected_block_id != 0) {
+                            app.selected_block_id = 0;
                         }
                     } else if (handle_edit_key(&app, key, mod)) {
                         /* handled */

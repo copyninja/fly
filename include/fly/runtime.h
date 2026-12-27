@@ -180,6 +180,17 @@ typedef struct fly_image_attachment {
     size_t        *out_count
 );
 
+/* Fast single-shot connectivity probe (0 retries) verifying the selected model actually responds. */
+[[nodiscard]] fly_status_t fly_runtime_probe_model(
+    const char *provider,
+    const char *model_id,
+    const char *base_url,
+    const char *api_key,
+    uint32_t   *out_latency_ms,
+    char       *out_detail,
+    size_t      detail_cap
+);
+
 /* Multi-harness skill discovery across .fly, .claude, .codex, .opencode, .agents. */
 typedef struct fly_skill_entry {
     char harness[24];

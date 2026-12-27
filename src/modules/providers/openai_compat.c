@@ -364,18 +364,21 @@ fly_status_t fly_provider_openai_completions_stream(
     fly_prov_build_url(model->base_url, "https://api.openai.com/v1", "/chat/completions", url, sizeof(url));
 
     char auth_hdr[512];
-    snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", (opts != nullptr && opts->api_key != nullptr) ? opts->api_key : "");
-    fly_http_header_t headers[3] = {
-        { "Content-Type", "application/json" },
-        { "Accept", "text/event-stream" },
-        { "Authorization", auth_hdr },
-    };
+    const char *akey = (opts != nullptr && opts->api_key != nullptr) ? opts->api_key : "";
+    fly_http_header_t headers[3];
+    size_t nh = 0;
+    headers[nh++] = (fly_http_header_t){ "Content-Type", "application/json" };
+    headers[nh++] = (fly_http_header_t){ "Accept", "text/event-stream" };
+    if (akey[0] != '\0') {
+        snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", akey);
+        headers[nh++] = (fly_http_header_t){ "Authorization", auth_hdr };
+    }
 
     fly_http_request_t req = {
         .method = "POST",
         .url = url,
         .headers = headers,
-        .headers_len = 3,
+        .headers_len = nh,
         .body = body.data,
         .body_len = body.len,
     };

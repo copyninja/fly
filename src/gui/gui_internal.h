@@ -99,6 +99,7 @@ typedef enum : uint8_t {
     UI_EV_SAVE_DONE,
     UI_EV_GIT_OP_DONE,
     UI_EV_MENU_ACTION,
+    UI_EV_MODEL_TEST_DONE,
 } ui_ev_kind_t;
 
 typedef struct ui_ev {
@@ -305,6 +306,11 @@ typedef struct gui_app {
     int                   cfg_tab;         /* 0=Models, 1=Visuals, 2=Tools & Safety, 3=MCP */
     int                   log_filter;      /* 0=All, 1=Warn+, 2=Error */
     uint64_t              last_log_seq;
+    pthread_t             model_test_worker;
+    bool                  model_test_active;
+    bool                  model_test_running;
+    bool                  model_test_ok;
+    char                  model_test_msg[256];
     int                   cfg_pick_sel;
     /* Non-blocking background /v1/models fetch worker */
     pthread_t             models_worker;
