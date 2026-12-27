@@ -5813,25 +5813,27 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
     };
     int n = 0;
     const char *q = app->palette_buf;
+    bool session_mode = (strncasecmp(q, "session:", 8) == 0);
 
-    /* Include recent/matching SQLite sessions right inside Cmd+K so sidebar stays hidden by default. */
-    size_t sess_limit = q[0] ? 10u : 6u;
-    size_t sess_added = 0;
-    for (size_t i = 0; i < app->session_count && sess_added < sess_limit && n < max_items; i++) {
-        const fly_session_record_t *sr = &app->sessions[i];
-        char sdisp[96];
-        if (sr->name[0]) snprintf(sdisp, sizeof(sdisp), "%s", sr->name);
-        else snprintf(sdisp, sizeof(sdisp), "session %.12s", sr->id);
-        if (q[0] && !str_contains_ci(sdisp, q) && !str_contains_ci(sr->id, q) && !str_contains_ci(sr->cwd, q)) {
-            continue;
+    if (session_mode) {
+        const char *sq = q + 8;
+        while (*sq == ' ') sq++;
+        for (size_t i = 0; i < app->session_count && n < max_items; i++) {
+            const fly_session_record_t *sr = &app->sessions[i];
+            char sdisp[96];
+            if (sr->name[0]) snprintf(sdisp, sizeof(sdisp), "%s", sr->name);
+            else snprintf(sdisp, sizeof(sdisp), "session %.12s", sr->id);
+            if (sq[0] && !str_contains_ci(sdisp, sq) && !str_contains_ci(sr->id, sq) && !str_contains_ci(sr->cwd, sq)) {
+                continue;
+            }
+            bool is_cur = (strcmp(sr->id, app->rt->session.id) == 0);
+            palette_item_t it = {};
+            snprintf(it.label, sizeof(it.label), "%s", sdisp);
+            snprintf(it.hint, sizeof(it.hint), "%s", is_cur ? "current" : "session");
+            snprintf(it.cmd, sizeof(it.cmd), "@sess:%s", sr->id);
+            out[n++] = it;
         }
-        bool is_cur = (strcmp(sr->id, app->rt->session.id) == 0);
-        palette_item_t it = {};
-        snprintf(it.label, sizeof(it.label), "%s", sdisp);
-        snprintf(it.hint, sizeof(it.hint), "%s", is_cur ? "current" : "session");
-        snprintf(it.cmd, sizeof(it.cmd), "@sess:%s", sr->id);
-        out[n++] = it;
-        sess_added++;
+        return n;
     }
 
     for (size_t i = 0; i < sizeof(k_base) / sizeof(k_base[0]) && n < max_items; i++) {
