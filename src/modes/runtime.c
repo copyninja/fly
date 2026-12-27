@@ -2324,7 +2324,7 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
     if (rt->base_url_buf[0] != '\0') {
         size_t bl = strlen(rt->base_url_buf);
         while (bl > 0 && rt->base_url_buf[bl - 1] == '/') bl--;
-        if (bl >= 3 && strcmp(rt->base_url_buf + bl - 3, "/v1") == 0) {
+        if (bl >= 3 && memcmp(rt->base_url_buf + bl - 3, "/v1", 3) == 0) {
             snprintf(url, sizeof(url), "%.*s/models", (int)bl, rt->base_url_buf);
         } else {
             snprintf(url, sizeof(url), "%.*s/v1/models", (int)bl, rt->base_url_buf);
@@ -2378,7 +2378,15 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
         fly_buf_free(&body);
         return FLY_ERR_PARSE;
     }
-    const fly_json_t *arr = (root->kind == FLY_JSON_OBJECT) ? fly_json_obj_get(root, "data") : root;
+    const fly_json_t *arr = nullptr;
+    if (root->kind == FLY_JSON_OBJECT) {
+        arr = fly_json_obj_get(root, "data");
+        if (arr == nullptr || arr->kind != FLY_JSON_ARRAY) {
+            arr = fly_json_obj_get(root, "models");
+        }
+    } else {
+        arr = root;
+    }
     if (arr == nullptr || arr->kind != FLY_JSON_ARRAY) {
         fly_arena_destroy(&pa);
         fly_buf_free(&body);
@@ -2388,12 +2396,21 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
     char **list = calloc(max_n > 0 ? max_n : 1u, sizeof(char *));
     size_t n = 0;
     if (list != nullptr) {
-        for (size_t i = 0; i < arr->as.array.len && n < max_n; i++) {
-            const fly_json_t *it = arr->as.array.items[i];
-            if (!it || it->kind != FLY_JSON_OBJECT) continue;
-            const fly_json_t *idv = fly_json_obj_get(it, "id");
-            if (idv && idv->kind == FLY_JSON_STRING && idv->as.string.len > 0) {
-                list[n++] = fly_heap_strndup(idv->as.string.ptr, idv->as.string.len);
+        /* Two passes so loaded models (e.g. Unsloth Studio "loaded": true) appear first. */
+        for (int pass = 0; pass < 2; pass++) {
+            for (size_t i = 0; i < arr->as.array.len && n < max_n; i++) {
+                const fly_json_t *it = arr->as.array.items[i];
+                if (!it || it->kind != FLY_JSON_OBJECT) continue;
+                const fly_json_t *lv = fly_json_obj_get(it, "loaded");
+                bool is_loaded = (lv != nullptr && lv->kind == FLY_JSON_BOOL && lv->as.boolean);
+                if ((pass == 0) != is_loaded) continue;
+                const fly_json_t *idv = fly_json_obj_get(it, "id");
+                if (!idv || idv->kind != FLY_JSON_STRING || idv->as.string.len == 0) {
+                    idv = fly_json_obj_get(it, "name");
+                }
+                if (idv && idv->kind == FLY_JSON_STRING && idv->as.string.len > 0) {
+                    list[n++] = fly_heap_strndup(idv->as.string.ptr, idv->as.string.len);
+                }
             }
         }
     }

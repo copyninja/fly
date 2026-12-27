@@ -1455,8 +1455,14 @@ static void *models_worker_main(void *arg) {
         free(app->pending_models_list);
         app->pending_models_list = ok ? list : nullptr;
         app->pending_models_count = ok ? n : 0;
-        if (ok) snprintf(app->pending_models_msg, sizeof(app->pending_models_msg), "Loaded %zu models from %s", n, job->provider);
-        else snprintf(app->pending_models_msg, sizeof(app->pending_models_msg), "No live /v1/models response (saved profiles ready)");
+        if (ok) {
+            snprintf(app->pending_models_msg, sizeof(app->pending_models_msg), "Loaded %zu models from %s", n, job->provider);
+        } else if ((strstr(job->base_url, ":8888") != nullptr || str_contains_ci(job->base_url, "unsloth")) &&
+                   (!job->api_key || !job->api_key[0])) {
+            snprintf(app->pending_models_msg, sizeof(app->pending_models_msg), "Paste sk-unsloth-... API key to fetch models");
+        } else {
+            snprintf(app->pending_models_msg, sizeof(app->pending_models_msg), "No live /v1/models response (saved profiles ready)");
+        }
         pthread_mutex_unlock(&app->models_mu);
     } else if (ok) {
         for (size_t i = 0; i < n; i++) free(list[i]);
@@ -7732,6 +7738,9 @@ static bool handle_edit_key(gui_app_t *app, SDL_Keycode key, SDL_Keymod mod) {
             insert_utf8_at_caret(f.buf, f.len, f.caret, f.cap, clip);
             SDL_free(clip);
             on_field_mutated(app);
+            if (app->show_config && app->focus == FOCUS_CFG_KEY && app->cfg_key_len > 0 && app->cfg_url_len > 0) {
+                start_cfg_models_fetch(app);
+            }
         }
         return true;
     }
