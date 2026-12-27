@@ -2414,7 +2414,20 @@ static void handle_menu_action(gui_app_t *app, fly_menu_action_t action) {
             app->palette_sel = 0;
             break;
         case FLY_MENU_TOGGLE_SIDEBAR:   app->show_sidebar = !app->show_sidebar; break;
-        case FLY_MENU_TOGGLE_DRAWER:    app->show_drawer = !app->show_drawer; break;
+        case FLY_MENU_TOGGLE_DRAWER:
+            app->show_drawer = !app->show_drawer;
+            if (!app->show_drawer) app->drawer_max = false;
+            break;
+        case FLY_MENU_MAXIMIZE_DRAWER:
+            if (!app->show_drawer) {
+                app->show_drawer = true;
+                app->drawer_max = true;
+            } else {
+                app->drawer_max = !app->drawer_max;
+            }
+            snprintf(app->status_msg, sizeof(app->status_msg),
+                     app->drawer_max ? "Drawer maximized (Cmd+Option+Shift+B to restore)" : "Drawer restored");
+            break;
         case FLY_MENU_CHANGES:          submit_prompt(app, "/changes"); break;
         case FLY_MENU_FAVORITES:        submit_prompt(app, "/favorites"); break;
         case FLY_MENU_TREE:             submit_prompt(app, "/tree"); break;
@@ -5149,6 +5162,7 @@ void emit_widget_node(gui_app_t *app, uint32_t blk_id, fly_widget_node_t *wn, fl
 
 static void draw_caret_overlay(gui_app_t *app) {
     if (!app->window_focused) return;
+    if (app->show_drawer && app->drawer_max && app->focus == FOCUS_COMPOSER) return;
 
     Clay_ElementId box_id = CLAY_ID("ComposerBox");
     const char *text = app->input_buf;
@@ -6166,7 +6180,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
     }
 
     float sidebar_w = app->show_sidebar ? app->sidebar_w : 0.0f;
-    float drawer_w  = app->show_drawer ? app->drawer_w : 0.0f;
+    float drawer_w  = app->show_drawer ? (app->drawer_max ? ((float)app->win_w - sidebar_w) : app->drawer_w) : 0.0f;
     float pane_w    = (float)app->win_w - sidebar_w - drawer_w;
     float side_pad  = 16.0f;
     float stream_inner_w = pane_w - side_pad * 2.0f - 28.0f;
@@ -6552,8 +6566,8 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                 }
             }
 
-            /* Right Pane: Stream + Composer */
-            CLAY({
+            /* Right Pane: Stream + Composer (hidden while right drawer is maximized) */
+            if (!(app->show_drawer && app->drawer_max)) CLAY({
                 .id = CLAY_ID("MainPane"),
                 .layout = {
                     .layoutDirection = CLAY_TOP_TO_BOTTOM,
@@ -9561,6 +9575,29 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     bool shift = (mod & SDL_KMOD_SHIFT) != 0;
                     caret_reset(&app);
 
+                    /* Cmd+B toggles left sidebar; Cmd+Option+B toggles right drawer; Cmd+Option+Shift+B maximizes right drawer. */
+                    if (cmd && !ctrl && key == SDLK_B) {
+                        bool alt = (mod & SDL_KMOD_ALT) != 0;
+                        if (alt && shift) {
+                            if (!app.show_drawer) {
+                                app.show_drawer = true;
+                                app.drawer_max = true;
+                            } else {
+                                app.drawer_max = !app.drawer_max;
+                            }
+                            snprintf(app.status_msg, sizeof(app.status_msg),
+                                     app.drawer_max ? "Drawer maximized (Cmd+Option+Shift+B to restore)" : "Drawer restored");
+                        } else if (alt) {
+                            app.show_drawer = !app.show_drawer;
+                            if (!app.show_drawer) app.drawer_max = false;
+                            snprintf(app.status_msg, sizeof(app.status_msg),
+                                     app.show_drawer ? "Drawer shown" : "Drawer hidden");
+                        } else if (!shift) {
+                            app.show_sidebar = !app.show_sidebar;
+                        }
+                        dirty = true;
+                        break;
+                    }
                     /* Cmd+K toggles Command Palette (Ctrl+K stays kill-to-end-of-line). */
                     if (cmd && !ctrl && key == SDLK_K) {
                         app.show_palette = !app.show_palette;
@@ -9889,6 +9926,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             fly_agent_abort(&app.rt->agent);
                         } else if (app.show_drawer) {
                             app.show_drawer = false;
+                            app.drawer_max = false;
                             app.show_config = false;
                         } else if (app.show_favorites) {
                             app.show_favorites = false;

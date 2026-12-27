@@ -384,6 +384,7 @@ typedef struct gui_app {
     SDL_Cursor            *cur_active;
     float                  sidebar_w;
     float                  drawer_w;
+    bool                   drawer_max;
     int                    drag_split_idx; /* -1=none, 0=sidebar, 1=drawer */
     int                    hover_split_idx;
     bool                   show_ctx_menu;

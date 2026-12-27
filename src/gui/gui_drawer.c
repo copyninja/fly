@@ -13,12 +13,15 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
     (void)accent; (void)accent_bg; (void)green; (void)amber; (void)red; (void)text_hi; (void)text_dim;
             /* --- G4: Pinned Split Artifact Drawer (+ Interactive Tour Panel) --- */
             if (app->show_drawer) {
-                float d_inner_w = (app->drawer_w > 60.0f) ? (app->drawer_w - 36.0f) : 220.0f;
+                float sidebar_w = app->show_sidebar ? app->sidebar_w : 0.0f;
+                float eff_w = app->drawer_max ? ((float)app->win_w - sidebar_w) : app->drawer_w;
+                if (eff_w < 260.0f) eff_w = 260.0f;
+                float d_inner_w = (eff_w > 60.0f) ? (eff_w - 36.0f) : 220.0f;
                 CLAY({
                     .id = CLAY_ID("ArtifactDrawer"),
                     .layout = {
                         .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                        .sizing = { CLAY_SIZING_FIXED(app->drawer_w), CLAY_SIZING_FIXED(body_h) },
+                        .sizing = { CLAY_SIZING_FIXED(eff_w), CLAY_SIZING_FIXED(body_h) },
                         .padding = { 14, 14, 12, 12 },
                         .childGap = 10,
                     },

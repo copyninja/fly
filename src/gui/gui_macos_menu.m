@@ -18,6 +18,9 @@ static bool is_sdl_handled_shortcut(fly_menu_action_t action) {
         case FLY_MENU_FIND_IN_SESSION:
         case FLY_MENU_SEARCH_SESSIONS:
         case FLY_MENU_COMMAND_PALETTE:
+        case FLY_MENU_TOGGLE_SIDEBAR:
+        case FLY_MENU_TOGGLE_DRAWER:
+        case FLY_MENU_MAXIMIZE_DRAWER:
         case FLY_MENU_MAXIMIZE_PANE:
         case FLY_MENU_PANE_1:
         case FLY_MENU_PANE_2:
@@ -139,8 +142,9 @@ void fly_macos_menu_install(fly_menu_callback_t cb, void *ctx) {
         NSMenu *viewMenu = add_submenu(mainMenu, @"View");
         add_action(viewMenu, @"Command Palette…", @"k", cmd, FLY_MENU_COMMAND_PALETTE);
         [viewMenu addItem:[NSMenuItem separatorItem]];
-        add_action(viewMenu, @"Toggle Sidebar", @"", 0, FLY_MENU_TOGGLE_SIDEBAR);
-        add_action(viewMenu, @"Toggle Artifact Drawer", @"", 0, FLY_MENU_TOGGLE_DRAWER);
+        add_action(viewMenu, @"Toggle Sidebar", @"b", cmd, FLY_MENU_TOGGLE_SIDEBAR);
+        add_action(viewMenu, @"Toggle Artifact Drawer", @"b", cmd | opt, FLY_MENU_TOGGLE_DRAWER);
+        add_action(viewMenu, @"Maximize / Restore Drawer", @"b", cmd | opt | shift, FLY_MENU_MAXIMIZE_DRAWER);
         add_action(viewMenu, @"Workspace Changes", @"", 0, FLY_MENU_CHANGES);
         add_action(viewMenu, @"Favorites", @"", 0, FLY_MENU_FAVORITES);
         add_action(viewMenu, @"Session Branch Tree", @"", 0, FLY_MENU_TREE);
