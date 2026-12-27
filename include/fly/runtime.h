@@ -3,6 +3,8 @@
 
 #include "fly/agent.h"
 #include "fly/api.h"
+#include "fly/guardrails.h"
+#include "fly/lsp.h"
 #include "fly/providers.h"
 #include "fly/mcp.h"
 #include "fly/stdio_tools.h"
@@ -37,6 +39,7 @@ typedef struct fly_runtime_opts {
     const char *thinking;      /* off|minimal|low|medium|high|xhigh|max */
     const char *tools_csv;     /* nullptr = default 4 tools */
     bool        no_tools;
+    int         subagent_depth;
     const char *prompt_text;
     fly_host_ext_state_t *ext_state; /* borrowed from fly_registry_t */
     fly_api_t            *api;       /* borrowed from fly_registry_t */
@@ -83,6 +86,9 @@ typedef struct fly_runtime {
     size_t                  mcp_servers_len;
     char                  **mcp_commands;
     size_t                  mcp_commands_len;
+    fly_lsp_server_t      **lsp_servers;
+    size_t                  lsp_servers_len;
+    int                     subagent_depth;
     fly_host_ext_state_t   *ext_state;
     fly_agent_t             agent;
     fly_agent_event_fn      event_hook;
@@ -172,6 +178,20 @@ typedef struct fly_image_attachment {
     fly_runtime_t *rt,
     char        ***out_models,
     size_t        *out_count
+);
+
+/* Multi-harness skill discovery across .fly, .claude, .codex, .opencode, .agents. */
+typedef struct fly_skill_entry {
+    char harness[24];
+    char scope[16];
+    char name[128];
+    char path[1408];
+} fly_skill_entry_t;
+
+size_t fly_runtime_discover_skills(
+    const fly_runtime_t *rt,
+    fly_skill_entry_t   *out,
+    size_t               max_out
 );
 
 /* Granular permission check helper (config.toml: tool_allow / tool_deny CSV glob patterns). */

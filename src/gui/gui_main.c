@@ -512,6 +512,44 @@ int fly_gui_self_test(void) {
     printf("  favorites   SQLite add/rev-chrono/find/remove %s\n", fav_ok ? "ok" : "FAILED");
     if (!fav_ok) failed++;
 
+    bool eco_ok = false;
+    {
+        fly_store_t *estore = nullptr;
+        bool p_ok = false, m_ok = false, g_ok = false;
+        if (fly_store_open(":memory:", &estore) == FLY_OK && estore) {
+            fly_session_record_t es = {};
+            if (fly_store_session_create(estore, "/tmp", "eco-s1", nullptr, &es) == FLY_OK) {
+                fly_plan_item_t items[2] = {
+                    { .title = "Wire LSP", .status = "done", .position = 0 },
+                    { .title = "Run tests", .status = "in_progress", .position = 1 },
+                };
+                fly_plan_item_t *plist = nullptr;
+                size_t pcnt = 0;
+                p_ok = (fly_store_plan_replace(estore, es.id, items, 2) == FLY_OK) &&
+                       (fly_store_plan_list(estore, es.id, &plist, &pcnt) == FLY_OK && pcnt == 2 && strcmp(plist[0].title, "Wire LSP") == 0);
+                free(plist);
+                p_ok = p_ok && (fly_store_plan_clear(estore, es.id) == FLY_OK);
+            }
+            fly_memory_record_t *mlist = nullptr;
+            size_t mcnt = 0;
+            m_ok = (fly_store_memory_set(estore, "global", "build_cmd", "FLY_CC=ftlc make build-only") == FLY_OK) &&
+                   (fly_store_memory_search(estore, "ftlc", 5, &mlist, &mcnt) == FLY_OK && mcnt == 1 && strcmp(mlist[0].key, "build_cmd") == 0);
+            fly_memory_record_array_free(mlist, mcnt);
+            m_ok = m_ok && (fly_store_memory_del(estore, "global", "build_cmd") == FLY_OK);
+            fly_store_close(estore);
+        }
+        char greason[128] = { 0 };
+        bool b_deny = !fly_guardrails_check_tool(nullptr, "bash", "{\"command\":\"rm -rf /\"}", greason, sizeof(greason));
+        bool b_allow = fly_guardrails_check_tool(nullptr, "bash", "{\"command\":\"ls -la\"}", greason, sizeof(greason));
+        bool p_deny = !fly_guardrails_check_tool(nullptr, "write", "{\"path\":\".env\"}", greason, sizeof(greason));
+        char secret_buf[] = "token=sk-1234567890abcdef1234 ok";
+        size_t red = fly_guardrails_redact_secrets(secret_buf, strlen(secret_buf));
+        g_ok = b_deny && b_allow && p_deny && (red == 1) && (strstr(secret_buf, "1234567890") == nullptr);
+        eco_ok = p_ok && m_ok && g_ok;
+    }
+    printf("  ecosystem   plan/memory FTS5/guardrails %s\n", eco_ok ? "ok" : "FAILED");
+    if (!eco_ok) failed++;
+
     fly_doc_hit_t *dhits = nullptr;
     size_t dcnt = 0;
     bool docs_ok = (fly_docs_count() >= 5) &&
@@ -2731,7 +2769,11 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             "| `/changes` | Git staging, unstaged/staged diff, hunk revert & commit panel |\n"
             "| `/stats` | Token/cost breakdown + native model usage bar chart |\n"
             "| `/mcp [resources\\|prompts\\|reload]` | Inspect or reload JSON-RPC 2.0 MCP servers |\n"
-            "| `/skills` / `/trust [allow\\|deny]` | List `SKILL.md` skills / set project trust |\n"
+            "| `/plan [clear]` | View or clear persistent session task checklist |\n"
+            "| `/memory [search\\|set\\|del]` | Cross-session SQLite FTS5 memory store |\n"
+            "| `/lsp` | Show connected LSP servers & diagnostics status |\n"
+            "| `/guardrails` | Inspect active bash/path/secret guardrail rules |\n"
+            "| `/skills` / `/trust [allow\\|deny]` | Multi-harness `SKILL.md` skills / project trust |\n"
             "| `/docs [search <q>]` | Search embedded documentation offline |\n"
             "| `/viz` `/widget` `/charts` `/graph` `/table` | Insert native GPU charts, DAG, widgets & tables |\n"
             "| `/svg` `/image` `/md` `/indic` `/diff` | Insert SVG, SQLite image, Markdown, Indic & diff demos |\n\n"
@@ -3196,35 +3238,147 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
     if (strcmp(raw, "/skills") == 0) {
         fly_buf_t sb;
         fly_buf_init(&sb);
-        const char *home = getenv("HOME");
-        char roots[2][1152];
-        size_t nr = 0;
-        if (home && home[0]) snprintf(roots[nr++], sizeof(roots[0]), "%s/.fly/skills", home);
-        if (app->rt->cwd[0] && strcmp(app->rt->cwd, "/") != 0) {
-            snprintf(roots[nr++], sizeof(roots[0]), "%s/.fly/skills", app->rt->cwd);
+        fly_skill_entry_t *skills = calloc(128, sizeof(*skills));
+        size_t found = skills ? fly_runtime_discover_skills(app->rt, skills, 128) : 0;
+        for (size_t i = 0; i < found; i++) {
+            (void)fly_buf_append_fmt(&sb, "- **%s** `[%s/%s]` — `%s`\n",
+                                     skills[i].name, skills[i].harness, skills[i].scope, skills[i].path);
         }
-        size_t found = 0;
-        for (size_t r = 0; r < nr; r++) {
-            DIR *dp = opendir(roots[r]);
-            if (!dp) continue;
-            struct dirent *de;
-            while ((de = readdir(dp)) != nullptr) {
-                if (de->d_name[0] == '.') continue;
-                char sp[1408];
-                snprintf(sp, sizeof(sp), "%s/%s/SKILL.md", roots[r], de->d_name);
-                struct stat sst;
-                if (stat(sp, &sst) == 0 && S_ISREG(sst.st_mode)) {
-                    (void)fly_buf_append_fmt(&sb, "- **%s** — `%s`\n", de->d_name, sp);
-                    found++;
-                }
-            }
-            closedir(dp);
-        }
+        free(skills);
         if (found == 0) {
-            (void)fly_buf_append_cstr(&sb, "No `SKILL.md` skills found.\n\nPlace skills under `~/.fly/skills/<name>/SKILL.md` or `<project>/.fly/skills/<name>/SKILL.md`.");
+            (void)fly_buf_append_cstr(&sb,
+                "No `SKILL.md` skills found.\n\n"
+                "Scanned `~/.{fly,claude,codex,opencode,agents}/skills/` and `<project>/.{fly,claude,codex,opencode,agents}/skills/`.");
         }
         fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Skills", sb.data ? sb.data : "", false);
         fly_buf_free(&sb);
+        app->auto_scroll = true;
+        return;
+    }
+    if (strcmp(raw, "/plan") == 0 || strncmp(raw, "/plan ", 6) == 0) {
+        const char *arg = (raw[5] == ' ') ? raw + 6 : "";
+        while (*arg == ' ') arg++;
+        fly_buf_t pb;
+        fly_buf_init(&pb);
+        if (strcmp(arg, "clear") == 0) {
+            if (app->rt->store) (void)fly_store_plan_clear(app->rt->store, app->rt->session.id);
+            fly_runtime_rebuild_system_prompt(app->rt);
+            (void)fly_buf_append_cstr(&pb, "Active session plan cleared.");
+        } else {
+            fly_plan_item_t *list = nullptr;
+            size_t count = 0;
+            if (app->rt->store) (void)fly_store_plan_list(app->rt->store, app->rt->session.id, &list, &count);
+            if (count == 0) {
+                (void)fly_buf_append_cstr(&pb, "No active plan items for this session.\n\nThe agent can maintain one via the `plan` tool.");
+            } else {
+                (void)fly_buf_append_cstr(&pb, "## Active Plan\n\n");
+                for (size_t i = 0; i < count; i++) {
+                    const char *mark = strcmp(list[i].status, "done") == 0 ? "[x]"
+                                     : strcmp(list[i].status, "in_progress") == 0 ? "[-]" : "[ ]";
+                    (void)fly_buf_append_fmt(&pb, "- %s **%s** (`%s`)\n", mark, list[i].title, list[i].status);
+                }
+            }
+            free(list);
+        }
+        fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Plan", pb.data ? pb.data : "", false);
+        fly_buf_free(&pb);
+        app->auto_scroll = true;
+        return;
+    }
+    if (strcmp(raw, "/memory") == 0 || strncmp(raw, "/memory ", 8) == 0) {
+        const char *arg = (raw[7] == ' ') ? raw + 8 : "";
+        while (*arg == ' ') arg++;
+        fly_buf_t mb;
+        fly_buf_init(&mb);
+        const char *scope = (app->rt->cwd[0] && strcmp(app->rt->cwd, "/") != 0) ? app->rt->cwd : "global";
+        if (strncmp(arg, "set ", 4) == 0 && app->rt->store) {
+            const char *rest = arg + 4;
+            while (*rest == ' ') rest++;
+            const char *sp = strchr(rest, ' ');
+            if (sp && sp > rest) {
+                char key[128];
+                size_t kl = (size_t)(sp - rest);
+                if (kl >= sizeof(key)) kl = sizeof(key) - 1;
+                memcpy(key, rest, kl);
+                key[kl] = '\0';
+                const char *val = sp + 1;
+                while (*val == ' ') val++;
+                char *vcopy = fly_heap_strdup(val);
+                if (vcopy && fly_toml_get_bool(&app->rt->config, "guardrails.redact_secrets", true)) {
+                    (void)fly_guardrails_redact_secrets(vcopy, strlen(vcopy));
+                }
+                if (vcopy && val[0] && fly_store_memory_set(app->rt->store, scope, key, vcopy) == FLY_OK) {
+                    fly_runtime_rebuild_system_prompt(app->rt);
+                    (void)fly_buf_append_fmt(&mb, "Saved memory **%s**.", key);
+                } else {
+                    (void)fly_buf_append_cstr(&mb, "Usage: `/memory set <key> <value>`");
+                }
+                free(vcopy);
+            } else {
+                (void)fly_buf_append_cstr(&mb, "Usage: `/memory set <key> <value>`");
+            }
+        } else if (strncmp(arg, "del ", 4) == 0 && app->rt->store) {
+            const char *key = arg + 4;
+            while (*key == ' ') key++;
+            (void)fly_store_memory_del(app->rt->store, scope, key);
+            (void)fly_store_memory_del(app->rt->store, "global", key);
+            fly_runtime_rebuild_system_prompt(app->rt);
+            (void)fly_buf_append_fmt(&mb, "Deleted memory **%s**.", key);
+        } else {
+            fly_memory_record_t *list = nullptr;
+            size_t count = 0;
+            if (app->rt->store) {
+                if (strncmp(arg, "search ", 7) == 0) {
+                    const char *q = arg + 7;
+                    while (*q == ' ') q++;
+                    (void)fly_store_memory_search(app->rt->store, q, 24, &list, &count);
+                } else {
+                    (void)fly_store_memory_list(app->rt->store, scope, 24, &list, &count);
+                }
+            }
+            if (count == 0) {
+                (void)fly_buf_append_cstr(&mb, "No matching memories.\n\nUse `/memory set <key> <value>`, `/memory search <query>`, or `/memory del <key>`.");
+            } else {
+                (void)fly_buf_append_cstr(&mb, "## Memories\n\n");
+                for (size_t i = 0; i < count; i++) {
+                    (void)fly_buf_append_fmt(&mb, "- **%s** (`%s`): %s\n",
+                                             list[i].key,
+                                             strcmp(list[i].scope, "global") == 0 ? "global" : "project",
+                                             list[i].content ? list[i].content : "");
+                }
+            }
+            fly_memory_record_array_free(list, count);
+        }
+        fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Memory", mb.data ? mb.data : "", false);
+        fly_buf_free(&mb);
+        app->auto_scroll = true;
+        return;
+    }
+    if (strcmp(raw, "/lsp") == 0) {
+        fly_buf_t lb;
+        fly_buf_init(&lb);
+        if (app->rt->lsp_servers_len == 0) {
+            (void)fly_buf_append_cstr(&lb,
+                "No LSP servers connected.\n\nConfigure `[lsp]` in `~/.fly/config.toml`:\n```toml\n[lsp]\ncommands = [\"c=clangd\", \"py=pyright-langserver --stdio\"]\n```");
+        } else {
+            (void)fly_buf_append_cstr(&lb, "## Connected LSP Servers\n\n");
+            for (size_t i = 0; i < app->rt->lsp_servers_len; i++) {
+                (void)fly_buf_append_fmt(&lb, "- **%s** — `%s`\n",
+                                         fly_lsp_server_name(app->rt->lsp_servers[i]),
+                                         fly_lsp_server_info(app->rt->lsp_servers[i]));
+            }
+        }
+        fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "LSP", lb.data ? lb.data : "", false);
+        fly_buf_free(&lb);
+        app->auto_scroll = true;
+        return;
+    }
+    if (strcmp(raw, "/guardrails") == 0) {
+        fly_buf_t gb;
+        fly_buf_init(&gb);
+        fly_guardrails_describe(&app->rt->config, &gb);
+        fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Guardrails", gb.data ? gb.data : "", false);
+        fly_buf_free(&gb);
         app->auto_scroll = true;
         return;
     }
@@ -5214,7 +5368,11 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/providers",       "/providers",                     "List all saved provider profiles",           "model",   false },
         { "/provider",        "/provider <name>",               "Switch to a saved provider profile",         "model",   true  },
         { "/models",          "/models",                        "Fetch live /v1/models list from provider",   "model",   false },
-        { "/skills",          "/skills",                        "List discovered SKILL.md skills",            "ext",     false },
+        { "/skills",          "/skills",                        "List multi-harness SKILL.md skills",         "ext",     false },
+        { "/plan",            "/plan [clear]",                  "View or clear session task checklist",       "plan",    false },
+        { "/memory",          "/memory [search|set|del]",       "Cross-session SQLite FTS5 memory store",     "memory",  false },
+        { "/lsp",             "/lsp",                           "Show connected LSP servers & status",        "code",    false },
+        { "/guardrails",      "/guardrails",                    "Show active bash/path/secret guardrails",    "safety",  false },
         { "/changes",        "/changes",                       "Git staging, hunks & commit panel",          "git",     false },
         { "/tree",           "/tree",                          "Visual DAG of session branches & forks",     "session", false },
         { "/find",           "/find",                          "Find text inside active session (Cmd+Shift+F)", "session", false },
@@ -5322,6 +5480,10 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Show Connected MCP Servers",      "/mcp",     "/mcp" },
         { "Reload MCP Servers",              "/mcp reload", "/mcp reload" },
         { "Project Trust Status",            "/trust",   "/trust" },
+        { "Active Session Plan",             "/plan",    "/plan" },
+        { "Cross-Session Memory",            "/memory",  "/memory" },
+        { "Connected LSP Servers",           "/lsp",     "/lsp" },
+        { "Active Guardrails Rules",         "/guardrails", "/guardrails" },
         { "Delete Current Session",          "/delete-session", "/delete-session" },
         { "Toggle 2x2 Session Split",        "/split",   "/split" },
         { "Clear Visible Blocks",            "/clear",   "/clear" },

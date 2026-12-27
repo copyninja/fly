@@ -2,8 +2,8 @@
 
 All persistent user data lives under `~/.fly/`:
 
-- `~/.fly/config.toml` — default provider/model, named `[providers.<name>]` profiles, `aux_*`, `theme`, `style`, `syntax_theme`, `daily_budget_usd`, `tool_mode`/`tool_allow`/`tool_deny`, `[mcp]`, `[web.search]`, `[web.fetch]`, and optional `[stdio_tools]`
-- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, and `favorites`
+- `~/.fly/config.toml` — default provider/model, named `[providers.<name>]` profiles, `aux_*`, `theme`, `style`, `syntax_theme`, `daily_budget_usd`, `tool_mode`/`tool_allow`/`tool_deny`, `[guardrails]`, `[lsp]`, `[mcp]`, `[web.search]`, `[web.fetch]`, and optional `[stdio_tools]`
+- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `plan_items`, `memories`, and `memories_fts`
 - `~/.fly/last_export_dir` — remembered folder for `/export` (defaults to launch directory, then `$HOME`)
 - `~/.fly/last_cwd` — remembered workspace folder when `fly.app` is launched from Finder (`cwd = "/"`)
 
@@ -44,6 +44,17 @@ tool_deny        = ""                   # optional CSV globs always blocked (e.g
 # [mcp]
 # commands = ["demo=python3 my_mcp_server.py"]
 
+# Optional LSP servers (JSON-RPC 2.0 Content-Length over stdio; prefix "lang=command")
+# [lsp]
+# commands = ["c=clangd", "py=pyright-langserver --stdio"]
+
+# Configurable guardrails (destructive bash block, protected write/edit paths, secret redaction)
+# [guardrails]
+# enabled         = true
+# redact_secrets  = true
+# deny_bash       = ["rm -rf /", "mkfs.", "dd if=", "chmod -R 777 /"]
+# protected_paths = [".env", ".ssh/", "id_rsa", "id_ed25519", ".aws/credentials", ".netrc"]
+
 # Optional web search backend (used by built-in web_search tool)
 [web.search]
 provider      = "brave"                 # brave | tavily | exa | searxng | duckduckgo | custom
@@ -73,6 +84,10 @@ commands = []
 - `web_search` — pluggable search (`brave`, `tavily`, `exa`, `searxng`, `custom`, or zero-key `duckduckgo` fallback)
 - `web_fetch` — direct Mbed TLS fetch with HTML-to-text stripping, or `jina` / `firecrawl` / `custom`
 - `fly_docs` — searches and reads the documentation embedded directly inside the `fly` binary (`list` | `search` | `read`)
+- `plan` — persists a structured per-session task checklist in SQLite (`set` | `list` | `clear`) and injects active items into the system prompt
+- `memory` — persists cross-session project/global memories in SQLite with FTS5 search (`remember` | `recall` | `list` | `forget`) and injects top entries into the system prompt
+- `subagent` — spawns an isolated child `fly` runtime (`readonly`, `provider`, `model`, `cwd`, linked via `parent_session_id`, depth capped `< 2`) returning a compact summary
+- `lsp_diagnostics`, `lsp_definition`, `lsp_references` — exposed automatically when `[lsp] commands` servers are connected
 - `render_widget` (GUI only) — renders safe declarative `fly-ui` interactive widgets inline
 - `render_chart` (GUI only) — renders native GPU charts (`bar`, `line`, `scatter`, `sparkline`, `flamegraph`) inline with HarfBuzz/Indic labels and hover tooltips (also parsed from ```` ```fly-chart ```` fences and exported as vector SVG in `/export html`)
 

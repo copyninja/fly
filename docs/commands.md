@@ -54,7 +54,11 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/tree` — render a visual pan/zoom DAG of recent sessions and forks from SQLite (click any node to switch to that session)
 - `/find` — open Find-in-Session bar (`Cmd+Shift+F`) to highlight and jump between matching blocks in the active conversation
 - `/queue <prompt>` — queue a follow-up prompt to run automatically after the current streaming turn finishes (also click `Queue` next to `Stop`)
-- `/skills` — discover `SKILL.md` skills in `~/.fly/skills/` and `.fly/skills/`
+- `/skills` — discover `SKILL.md` skills across `~/.{fly,claude,codex,opencode,agents}/skills/` and `<project>/.{fly,claude,codex,opencode,agents}/skills/`
+- `/plan [clear]` — view or clear the persistent per-session SQLite task checklist (`plan_items`)
+- `/memory [search <q> | set <key> <val> | del <key>]` — list, FTS5-search, save, or delete cross-session persistent memories (`memories` / `memories_fts`)
+- `/lsp` — list connected LSP servers configured under `[lsp] commands`
+- `/guardrails` — inspect active `[guardrails]` bash deny patterns, protected paths, and secret redaction status
 - `/mcp [resources|read <server> <uri>|prompts|reload]` — list connected MCP (JSON-RPC 2.0 over stdio) servers & tools, inspect resources/prompts, or reload configured `[mcp]` servers (also editable in `/config`)
 - `/trust [allow|deny]` — view or set SQLite project trust decision for the active workspace
 - `/delete-session` — delete the current session from SQLite and switch to the latest remaining one

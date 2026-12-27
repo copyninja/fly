@@ -7,6 +7,7 @@
 
 #include <fnmatch.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,6 +113,25 @@ static fly_status_t rt_before_tool_call(
             out->reason = fly_heap_strdup("Blocked by tool_deny rule in ~/.fly/config.toml.");
             return FLY_OK;
         }
+    }
+    /* Extension hooks run before built-in default guardrails so extensions (e.g. guard_rm) can return custom blocks. */
+    if (rt->ext_state != nullptr) {
+        fly_tool_call_event_t ev = { .tool_call = tc, .args = args };
+        fly_status_t st = fly_host_dispatch(rt->ext_state, FLY_EV_TOOL_CALL, &ev);
+        out->block = ev.block;
+        out->reason = ev.reason;
+        out->terminate = ev.terminate;
+        if (st != FLY_OK || out->block || out->terminate) return st;
+    }
+    if (tc != nullptr && tc->name != nullptr) {
+        const char *aj = (tc->args_json != nullptr) ? tc->args_json : "{}";
+        /* Configurable [guardrails] rules (destructive bash, protected paths). */
+        char gr_reason[256] = { 0 };
+        if (!fly_guardrails_check_tool(&rt->config, tc->name, aj, gr_reason, sizeof(gr_reason))) {
+            out->block = true;
+            out->reason = fly_heap_strdup(gr_reason[0] ? gr_reason : "Blocked by [guardrails].");
+            return FLY_OK;
+        }
         if (is_mutating_tool(tc->name)) {
             const char *allow_csv = fly_toml_get_str(&rt->config, "tool_allow", "");
             bool explicitly_allowed = (allow_csv[0] != '\0' && fly_runtime_tool_pattern_match(allow_csv, tc->name, aj));
@@ -129,13 +149,7 @@ static fly_status_t rt_before_tool_call(
             }
         }
     }
-    if (rt->ext_state == nullptr) return FLY_OK;
-    fly_tool_call_event_t ev = { .tool_call = tc, .args = args };
-    fly_status_t st = fly_host_dispatch(rt->ext_state, FLY_EV_TOOL_CALL, &ev);
-    out->block = ev.block;
-    out->reason = ev.reason;
-    out->terminate = ev.terminate;
-    return st;
+    return FLY_OK;
 }
 
 static fly_status_t rt_after_tool_call(
@@ -187,8 +201,14 @@ static void rt_persist_message(fly_runtime_t *rt, const fly_message_t *msg) {
             has_tool_call = true;
         }
     }
-    if (txt.len > 0) e.text_body = fly_buf_detach(&txt);
-    else fly_buf_free(&txt);
+    if (txt.len > 0) {
+        if (fly_toml_get_bool(&rt->config, "guardrails.redact_secrets", true)) {
+            (void)fly_guardrails_redact_secrets(txt.data, txt.len);
+        }
+        e.text_body = fly_buf_detach(&txt);
+    } else {
+        fly_buf_free(&txt);
+    }
 
     /* Persist structured tool_call blocks as JSON strictly in e.payload so replay keeps full tool memory. */
     if (msg->role == FLY_ROLE_ASSISTANT && has_tool_call) {
@@ -287,9 +307,455 @@ static bool csv_contains(const char *csv, const char *name) {
     return false;
 }
 
+static char *read_capped_file(const char *path, size_t max_bytes, size_t *out_len);
+
+static const char *lsp_lang_for_path(const char *path) {
+    if (!path) return "plaintext";
+    const char *dot = strrchr(path, '.');
+    if (!dot) return "plaintext";
+    if (strcmp(dot, ".c") == 0 || strcmp(dot, ".h") == 0) return "c";
+    if (strcmp(dot, ".cc") == 0 || strcmp(dot, ".cpp") == 0 || strcmp(dot, ".cxx") == 0 ||
+        strcmp(dot, ".hpp") == 0 || strcmp(dot, ".hh") == 0) return "cpp";
+    if (strcmp(dot, ".rs") == 0) return "rust";
+    if (strcmp(dot, ".go") == 0) return "go";
+    if (strcmp(dot, ".py") == 0) return "python";
+    if (strcmp(dot, ".ts") == 0 || strcmp(dot, ".tsx") == 0) return "typescript";
+    if (strcmp(dot, ".js") == 0 || strcmp(dot, ".jsx") == 0) return "javascript";
+    return "plaintext";
+}
+
+static fly_lsp_server_t *lsp_pick_server(const fly_runtime_t *rt, const char *lang) {
+    if (!rt || rt->lsp_servers_len == 0) return nullptr;
+    for (size_t i = 0; i < rt->lsp_servers_len; i++) {
+        const char *nm = fly_lsp_server_name(rt->lsp_servers[i]);
+        if (nm && lang && strcmp(nm, lang) == 0) return rt->lsp_servers[i];
+        if (nm && strcmp(lang, "cpp") == 0 && strcmp(nm, "c") == 0) return rt->lsp_servers[i];
+        if (nm && strcmp(lang, "typescript") == 0 && strcmp(nm, "javascript") == 0) return rt->lsp_servers[i];
+    }
+    return rt->lsp_servers[0];
+}
+
+static bool lsp_open_arg_file(const fly_runtime_t *rt, const fly_json_t *args,
+                              char out_abs[1152], const char **out_lang, fly_lsp_server_t **out_srv) {
+    const fly_json_t *jp = fly_json_obj_get(args, "path");
+    if (!jp || jp->kind != FLY_JSON_STRING || jp->as.string.len == 0) return false;
+    char rel[1024];
+    size_t n = jp->as.string.len < sizeof(rel) - 1 ? jp->as.string.len : sizeof(rel) - 1;
+    memcpy(rel, jp->as.string.ptr, n);
+    rel[n] = '\0';
+    if (rel[0] == '/') snprintf(out_abs, 1152, "%s", rel);
+    else snprintf(out_abs, 1152, "%s/%s", rt->cwd, rel);
+    char resolved[1152];
+    if (realpath(out_abs, resolved) != nullptr) snprintf(out_abs, 1152, "%s", resolved);
+    const char *lang = lsp_lang_for_path(out_abs);
+    fly_lsp_server_t *srv = lsp_pick_server(rt, lang);
+    if (!srv) return false;
+    size_t flen = 0;
+    char *text = read_capped_file(out_abs, 256u * 1024u, &flen);
+    if (text) {
+        (void)fly_lsp_did_open(srv, out_abs, lang, text);
+        free(text);
+    }
+    if (out_lang) *out_lang = lang;
+    if (out_srv) *out_srv = srv;
+    return true;
+}
+
+static fly_status_t tool_lsp_diagnostics_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx->tool_ctx;
+    char abs_path[1152];
+    fly_lsp_server_t *srv = nullptr;
+    if (!lsp_open_arg_file(rt, ctx->args, abs_path, nullptr, &srv)) {
+        return fly_tool_result_set_text(out, "Provide valid 'path' and ensure an LSP server is configured in [lsp] commands.", true);
+    }
+    const char *diag = fly_lsp_last_diagnostics(srv);
+    if (!diag || !diag[0]) {
+        return fly_tool_result_set_text(out, "No diagnostics published yet for this server.", false);
+    }
+    return fly_tool_result_set_text(out, diag, false);
+}
+
+static fly_status_t tool_lsp_pos_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out, bool want_refs) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx->tool_ctx;
+    char abs_path[1152];
+    fly_lsp_server_t *srv = nullptr;
+    if (!lsp_open_arg_file(rt, ctx->args, abs_path, nullptr, &srv)) {
+        return fly_tool_result_set_text(out, "Provide valid 'path' and ensure an LSP server is configured in [lsp] commands.", true);
+    }
+    const fly_json_t *jl = fly_json_obj_get(ctx->args, "line");
+    const fly_json_t *jc = fly_json_obj_get(ctx->args, "character");
+    uint32_t line = (jl && jl->kind == FLY_JSON_NUMBER && jl->as.number >= 0) ? (uint32_t)jl->as.number : 0u;
+    uint32_t ch = (jc && jc->kind == FLY_JSON_NUMBER && jc->as.number >= 0) ? (uint32_t)jc->as.number : 0u;
+    fly_buf_t b;
+    fly_buf_init(&b);
+    fly_status_t st = want_refs
+        ? fly_lsp_references(srv, abs_path, line, ch, &b)
+        : fly_lsp_definition(srv, abs_path, line, ch, &b);
+    if (st != FLY_OK) {
+        fly_buf_free(&b);
+        return fly_tool_result_set_text(out, "LSP request failed or timed out.", true);
+    }
+    st = fly_tool_result_set_text(out, b.data ? b.data : "{}", false);
+    fly_buf_free(&b);
+    return st;
+}
+
+static fly_status_t tool_lsp_definition_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
+    return tool_lsp_pos_exec(ctx, out, false);
+}
+
+static fly_status_t tool_lsp_references_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
+    return tool_lsp_pos_exec(ctx, out, true);
+}
+
+static fly_status_t tool_plan_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx->tool_ctx;
+    if (!rt || !rt->store || !rt->session.id[0]) {
+        return fly_tool_result_set_text(out, "Session store unavailable.", true);
+    }
+    const fly_json_t *ja = fly_json_obj_get(ctx->args, "action");
+    char action[24] = "list";
+    if (ja && ja->kind == FLY_JSON_STRING && ja->as.string.len > 0) {
+        size_t n = ja->as.string.len < sizeof(action) - 1 ? ja->as.string.len : sizeof(action) - 1;
+        memcpy(action, ja->as.string.ptr, n);
+        action[n] = '\0';
+    }
+    if (strcmp(action, "clear") == 0) {
+        (void)fly_store_plan_clear(rt->store, rt->session.id);
+        fly_runtime_rebuild_system_prompt(rt);
+        return fly_tool_result_set_text(out, "Plan cleared.", false);
+    }
+    if (strcmp(action, "set") == 0) {
+        const fly_json_t *jitems = fly_json_obj_get(ctx->args, "items");
+        fly_plan_item_t items[32];
+        size_t n = 0;
+        if (jitems && jitems->kind == FLY_JSON_ARRAY) {
+            for (size_t i = 0; i < jitems->as.array.len && n < 32; i++) {
+                const fly_json_t *it = jitems->as.array.items[i];
+                if (!it) continue;
+                memset(&items[n], 0, sizeof(items[n]));
+                items[n].position = (int32_t)n;
+                snprintf(items[n].status, sizeof(items[n].status), "pending");
+                if (it->kind == FLY_JSON_STRING) {
+                    snprintf(items[n].title, sizeof(items[n].title), "%.*s", (int)it->as.string.len, it->as.string.ptr);
+                } else if (it->kind == FLY_JSON_OBJECT) {
+                    const fly_json_t *jt = fly_json_obj_get(it, "title");
+                    const fly_json_t *js = fly_json_obj_get(it, "status");
+                    if (!jt || jt->kind != FLY_JSON_STRING || jt->as.string.len == 0) continue;
+                    snprintf(items[n].title, sizeof(items[n].title), "%.*s", (int)jt->as.string.len, jt->as.string.ptr);
+                    if (js && js->kind == FLY_JSON_STRING && js->as.string.len > 0) {
+                        snprintf(items[n].status, sizeof(items[n].status), "%.*s", (int)js->as.string.len, js->as.string.ptr);
+                    }
+                } else {
+                    continue;
+                }
+                if (items[n].title[0]) n++;
+            }
+        }
+        fly_status_t st = fly_store_plan_replace(rt->store, rt->session.id, items, n);
+        if (st != FLY_OK) return fly_tool_result_set_text(out, "Failed to persist plan.", true);
+        fly_runtime_rebuild_system_prompt(rt);
+        return fly_tool_result_set_text(out, "Plan updated.", false);
+    }
+    fly_plan_item_t *list = nullptr;
+    size_t count = 0;
+    (void)fly_store_plan_list(rt->store, rt->session.id, &list, &count);
+    fly_buf_t b;
+    fly_buf_init(&b);
+    if (count == 0) {
+        (void)fly_buf_append_cstr(&b, "No active plan items.");
+    } else {
+        for (size_t i = 0; i < count; i++) {
+            (void)fly_buf_append_fmt(&b, "%zu. [%s] %s\n", i + 1, list[i].status, list[i].title);
+        }
+    }
+    free(list);
+    fly_status_t st = fly_tool_result_set_text(out, b.data ? b.data : "", false);
+    fly_buf_free(&b);
+    return st;
+}
+
+static fly_status_t tool_memory_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx->tool_ctx;
+    if (!rt || !rt->store) return fly_tool_result_set_text(out, "Memory store unavailable.", true);
+    const fly_json_t *ja = fly_json_obj_get(ctx->args, "action");
+    const fly_json_t *jk = fly_json_obj_get(ctx->args, "key");
+    const fly_json_t *jc = fly_json_obj_get(ctx->args, "content");
+    const fly_json_t *js = fly_json_obj_get(ctx->args, "scope");
+    const fly_json_t *jq = fly_json_obj_get(ctx->args, "query");
+    char action[24] = "list";
+    if (ja && ja->kind == FLY_JSON_STRING && ja->as.string.len > 0) {
+        size_t n = ja->as.string.len < sizeof(action) - 1 ? ja->as.string.len : sizeof(action) - 1;
+        memcpy(action, ja->as.string.ptr, n);
+        action[n] = '\0';
+    }
+    const char *scope = rt->cwd[0] ? rt->cwd : "global";
+    if (js && js->kind == FLY_JSON_STRING && js->as.string.len == 6 &&
+        memcmp(js->as.string.ptr, "global", 6) == 0) {
+        scope = "global";
+    }
+    if (strcmp(action, "remember") == 0 || strcmp(action, "set") == 0) {
+        if (!jk || jk->kind != FLY_JSON_STRING || jk->as.string.len == 0 ||
+            !jc || jc->kind != FLY_JSON_STRING || jc->as.string.len == 0) {
+            return fly_tool_result_set_text(out, "action='remember' requires 'key' and 'content'.", true);
+        }
+        char *key = fly_heap_strndup(jk->as.string.ptr, jk->as.string.len);
+        char *content = fly_heap_strndup(jc->as.string.ptr, jc->as.string.len);
+        if (content && fly_toml_get_bool(&rt->config, "guardrails.redact_secrets", true)) {
+            (void)fly_guardrails_redact_secrets(content, strlen(content));
+        }
+        fly_status_t st = (key && content) ? fly_store_memory_set(rt->store, scope, key, content) : FLY_ERR_NO_MEMORY;
+        free(key);
+        free(content);
+        if (st != FLY_OK) return fly_tool_result_set_text(out, "Failed to save memory.", true);
+        fly_runtime_rebuild_system_prompt(rt);
+        return fly_tool_result_set_text(out, "Memory saved.", false);
+    }
+    if (strcmp(action, "forget") == 0 || strcmp(action, "del") == 0) {
+        if (!jk || jk->kind != FLY_JSON_STRING || jk->as.string.len == 0) {
+            return fly_tool_result_set_text(out, "action='forget' requires 'key'.", true);
+        }
+        char *key = fly_heap_strndup(jk->as.string.ptr, jk->as.string.len);
+        (void)fly_store_memory_del(rt->store, scope, key ? key : "");
+        free(key);
+        fly_runtime_rebuild_system_prompt(rt);
+        return fly_tool_result_set_text(out, "Memory removed.", false);
+    }
+    fly_memory_record_t *list = nullptr;
+    size_t count = 0;
+    if (strcmp(action, "recall") == 0 || strcmp(action, "search") == 0) {
+        if (!jq || jq->kind != FLY_JSON_STRING || jq->as.string.len == 0) {
+            return fly_tool_result_set_text(out, "action='recall' requires 'query'.", true);
+        }
+        char *q = fly_heap_strndup(jq->as.string.ptr, jq->as.string.len);
+        (void)fly_store_memory_search(rt->store, q ? q : "", 12, &list, &count);
+        free(q);
+    } else {
+        (void)fly_store_memory_list(rt->store, scope, 24, &list, &count);
+    }
+    fly_buf_t b;
+    fly_buf_init(&b);
+    if (count == 0) {
+        (void)fly_buf_append_cstr(&b, "No matching memories.");
+    } else {
+        for (size_t i = 0; i < count; i++) {
+            (void)fly_buf_append_fmt(&b, "- [%s] **%s**: %s\n",
+                                     strcmp(list[i].scope, "global") == 0 ? "global" : "project",
+                                     list[i].key,
+                                     list[i].content ? list[i].content : "");
+        }
+    }
+    fly_memory_record_array_free(list, count);
+    fly_status_t st = fly_tool_result_set_text(out, b.data ? b.data : "", false);
+    fly_buf_free(&b);
+    return st;
+}
+
+static fly_status_t tool_subagent_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx->tool_ctx;
+    if (!rt) return fly_tool_result_set_text(out, "Runtime unavailable.", true);
+    if (rt->subagent_depth >= 2) {
+        return fly_tool_result_set_text(out, "Subagent recursion depth limit reached (max 2).", true);
+    }
+    const fly_json_t *jt = fly_json_obj_get(ctx->args, "task");
+    if (!jt || jt->kind != FLY_JSON_STRING || jt->as.string.len == 0) {
+        return fly_tool_result_set_text(out, "subagent requires non-empty 'task'.", true);
+    }
+    const fly_json_t *jr = fly_json_obj_get(ctx->args, "readonly");
+    const fly_json_t *jp = fly_json_obj_get(ctx->args, "provider");
+    const fly_json_t *jm = fly_json_obj_get(ctx->args, "model");
+    const fly_json_t *jc = fly_json_obj_get(ctx->args, "cwd");
+    bool readonly = (jr && jr->kind == FLY_JSON_BOOL && jr->as.boolean);
+
+    char *task = fly_heap_strndup(jt->as.string.ptr, jt->as.string.len);
+    char *prov = (jp && jp->kind == FLY_JSON_STRING && jp->as.string.len > 0) ? fly_heap_strndup(jp->as.string.ptr, jp->as.string.len) : nullptr;
+    char *mod  = (jm && jm->kind == FLY_JSON_STRING && jm->as.string.len > 0) ? fly_heap_strndup(jm->as.string.ptr, jm->as.string.len) : nullptr;
+    char *cwd  = (jc && jc->kind == FLY_JSON_STRING && jc->as.string.len > 0) ? fly_heap_strndup(jc->as.string.ptr, jc->as.string.len) : nullptr;
+
+    fly_runtime_opts_t sopts = {
+        .mode = FLY_MODE_PRINT,
+        .db_path = rt->db_path,
+        .no_session = (strcmp(rt->db_path, ":memory:") == 0),
+        .cwd = cwd ? cwd : rt->cwd,
+        .fork_from_id = rt->session.id[0] ? rt->session.id : nullptr,
+        .session_name = "Subagent",
+        .provider = prov ? prov : rt->provider_buf,
+        .model_id = mod ? mod : rt->model_buf,
+        .base_url = (!prov && rt->base_url_buf[0]) ? rt->base_url_buf : nullptr,
+        .api_key = (!prov && rt->api_key) ? rt->api_key : nullptr,
+        .subagent_depth = rt->subagent_depth + 1,
+        .no_tools = false,
+    };
+
+    fly_runtime_t sub;
+    fly_status_t st = fly_runtime_init(&sub, &sopts);
+    if (st == FLY_OK) {
+        if (readonly) (void)fly_runtime_set_tool_mode(&sub, "readonly");
+        st = fly_runtime_run_prompt(&sub, task);
+    }
+    char *res = nullptr;
+    if (st == FLY_OK && sub.last_assistant_text && sub.last_assistant_text[0]) {
+        res = fly_heap_strdup(sub.last_assistant_text);
+        if (res && fly_toml_get_bool(&rt->config, "guardrails.redact_secrets", true)) {
+            (void)fly_guardrails_redact_secrets(res, strlen(res));
+        }
+    }
+    fly_runtime_destroy(&sub);
+    free(task);
+    free(prov);
+    free(mod);
+    free(cwd);
+
+    if (st != FLY_OK) {
+        return fly_tool_result_set_text(out, "Subagent execution failed.", true);
+    }
+    fly_status_t os = fly_tool_result_set_text(out, (res && res[0]) ? res : "(subagent completed with empty response)", false);
+    free(res);
+    return os;
+}
+
+static void rt_install_tools(fly_runtime_t *rt) {
+    if (!rt || rt->opts.no_tools) return;
+    fly_agent_tool_t all[16];
+    size_t base_n = 0;
+    all[base_n++] = fly_tool_read_make(&rt->tool_env);
+    all[base_n++] = fly_tool_bash_make(&rt->tool_env);
+    all[base_n++] = fly_tool_edit_make(&rt->tool_env);
+    all[base_n++] = fly_tool_write_make(&rt->tool_env);
+    all[base_n++] = fly_tool_glob_make(&rt->tool_env);
+    all[base_n++] = fly_tool_grep_make(&rt->tool_env);
+    all[base_n++] = fly_tool_ls_make(&rt->tool_env);
+    all[base_n++] = fly_tool_web_search_make(&rt->tool_env);
+    all[base_n++] = fly_tool_web_fetch_make(&rt->tool_env);
+    all[base_n++] = fly_tool_docs_make(&rt->tool_env);
+    all[base_n++] = (fly_agent_tool_t){
+        .name = "plan",
+        .label = "Plan",
+        .description = "Manage a persistent per-session task checklist stored in SQLite (set/list/clear).",
+        .parameters_json =
+            "{\"type\":\"object\",\"properties\":{"
+            "\"action\":{\"type\":\"string\",\"description\":\"set | list | clear\"},"
+            "\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{"
+            "\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}}}}}}",
+        .execute = tool_plan_exec,
+        .tool_ctx = rt,
+    };
+    all[base_n++] = (fly_agent_tool_t){
+        .name = "memory",
+        .label = "Memory",
+        .description = "Store or recall persistent cross-session memories in SQLite with FTS5 search.",
+        .parameters_json =
+            "{\"type\":\"object\",\"properties\":{"
+            "\"action\":{\"type\":\"string\",\"description\":\"remember | recall | list | forget\"},"
+            "\"scope\":{\"type\":\"string\",\"description\":\"project | global\"},"
+            "\"key\":{\"type\":\"string\"},"
+            "\"content\":{\"type\":\"string\"},"
+            "\"query\":{\"type\":\"string\"}}}",
+        .execute = tool_memory_exec,
+        .tool_ctx = rt,
+    };
+    if (rt->subagent_depth < 2) {
+        all[base_n++] = (fly_agent_tool_t){
+            .name = "subagent",
+            .label = "Subagent",
+            .description = "Delegate a focused subtask to an isolated child fly agent and return its compact summary.",
+            .parameters_json =
+                "{\"type\":\"object\",\"properties\":{"
+                "\"task\":{\"type\":\"string\",\"description\":\"Self-contained subtask instructions\"},"
+                "\"readonly\":{\"type\":\"boolean\",\"description\":\"Block mutating tools in child\"},"
+                "\"provider\":{\"type\":\"string\"},"
+                "\"model\":{\"type\":\"string\"},"
+                "\"cwd\":{\"type\":\"string\"}},\"required\":[\"task\"]}",
+            .execute = tool_subagent_exec,
+            .tool_ctx = rt,
+        };
+    }
+    if (rt->lsp_servers_len > 0) {
+        all[base_n++] = (fly_agent_tool_t){
+            .name = "lsp_diagnostics",
+            .label = "LSP Diagnostics",
+            .description = "Open a file in the configured LSP server and return cached diagnostics JSON.",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+            .execute = tool_lsp_diagnostics_exec,
+            .tool_ctx = rt,
+        };
+        all[base_n++] = (fly_agent_tool_t){
+            .name = "lsp_definition",
+            .label = "LSP Definition",
+            .description = "Query go-to-definition from the configured LSP server (0-based line/character).",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"number\"},\"character\":{\"type\":\"number\"}},\"required\":[\"path\",\"line\",\"character\"]}",
+            .execute = tool_lsp_definition_exec,
+            .tool_ctx = rt,
+        };
+        all[base_n++] = (fly_agent_tool_t){
+            .name = "lsp_references",
+            .label = "LSP References",
+            .description = "Query symbol references from the configured LSP server (0-based line/character).",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"number\"},\"character\":{\"type\":\"number\"}},\"required\":[\"path\",\"line\",\"character\"]}",
+            .execute = tool_lsp_references_exec,
+            .tool_ctx = rt,
+        };
+    }
+    size_t ext_n = fly_host_tool_count(rt->ext_state);
+    fly_agent_tool_t *chosen = calloc(base_n + ext_n, sizeof(fly_agent_tool_t));
+    size_t n = 0;
+    if (chosen != nullptr) {
+        for (size_t i = 0; i < base_n; ++i) {
+            if (rt->opts.tools_csv == nullptr || csv_contains(rt->opts.tools_csv, all[i].name)) {
+                chosen[n++] = all[i];
+            }
+        }
+        for (size_t i = 0; i < ext_n; ++i) {
+            const fly_agent_tool_t *et = fly_host_tool_at(rt->ext_state, i);
+            if (et != nullptr && (rt->opts.tools_csv == nullptr || csv_contains(rt->opts.tools_csv, et->name))) {
+                chosen[n++] = *et;
+            }
+        }
+        (void)fly_agent_set_tools(&rt->agent, chosen, n);
+        free(chosen);
+    }
+}
+
+size_t fly_runtime_discover_skills(const fly_runtime_t *rt, fly_skill_entry_t *out, size_t max_out) {
+    if (!rt || !out || max_out == 0) return 0;
+    static const char *const k_harnesses[] = { "fly", "claude", "codex", "opencode", "agents" };
+    const char *home = getenv("HOME");
+    struct { const char *base; const char *scope; } roots[2];
+    size_t nr = 0;
+    if (home && home[0]) { roots[nr].base = home; roots[nr].scope = "user"; nr++; }
+    if (rt->cwd[0] && strcmp(rt->cwd, "/") != 0) { roots[nr].base = rt->cwd; roots[nr].scope = "project"; nr++; }
+
+    size_t found = 0;
+    for (size_t ri = 0; ri < nr && found < max_out; ri++) {
+        for (size_t hi = 0; hi < sizeof(k_harnesses) / sizeof(k_harnesses[0]) && found < max_out; hi++) {
+            char dir_path[1200];
+            snprintf(dir_path, sizeof(dir_path), "%s/.%s/skills", roots[ri].base, k_harnesses[hi]);
+            DIR *dp = opendir(dir_path);
+            if (!dp) continue;
+            struct dirent *de;
+            while ((de = readdir(dp)) != nullptr && found < max_out) {
+                if (de->d_name[0] == '.') continue;
+                char sp[1408];
+                snprintf(sp, sizeof(sp), "%s/%s/SKILL.md", dir_path, de->d_name);
+                struct stat sst;
+                if (stat(sp, &sst) == 0 && S_ISREG(sst.st_mode)) {
+                    fly_skill_entry_t *e = &out[found++];
+                    snprintf(e->harness, sizeof(e->harness), "%s", k_harnesses[hi]);
+                    snprintf(e->scope, sizeof(e->scope), "%s", roots[ri].scope);
+                    snprintf(e->name, sizeof(e->name), "%s", de->d_name);
+                    snprintf(e->path, sizeof(e->path), "%s", sp);
+                }
+            }
+            closedir(dp);
+        }
+    }
+    return found;
+}
+
 fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts) {
     memset(rt, 0, sizeof(*rt));
     rt->opts = *opts;
+    rt->subagent_depth = opts->subagent_depth;
 
     if (opts->cwd != nullptr && opts->cwd[0] != '\0') {
         snprintf(rt->cwd, sizeof(rt->cwd), "%s", opts->cwd);
@@ -491,38 +957,40 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
     else if (strcmp(tmode, "readonly") == 0) rt->tool_mode = 2;
     else rt->tool_mode = 0;
 
-    if (!opts->no_tools) {
-        fly_agent_tool_t all[10] = {
-            fly_tool_read_make(&rt->tool_env),
-            fly_tool_bash_make(&rt->tool_env),
-            fly_tool_edit_make(&rt->tool_env),
-            fly_tool_write_make(&rt->tool_env),
-            fly_tool_glob_make(&rt->tool_env),
-            fly_tool_grep_make(&rt->tool_env),
-            fly_tool_ls_make(&rt->tool_env),
-            fly_tool_web_search_make(&rt->tool_env),
-            fly_tool_web_fetch_make(&rt->tool_env),
-            fly_tool_docs_make(&rt->tool_env),
-        };
-        size_t ext_n = fly_host_tool_count(rt->ext_state);
-        fly_agent_tool_t *chosen = calloc(10 + ext_n, sizeof(fly_agent_tool_t));
-        size_t n = 0;
-        if (chosen != nullptr) {
-            for (size_t i = 0; i < 10; ++i) {
-                if (opts->tools_csv == nullptr || csv_contains(opts->tools_csv, all[i].name)) {
-                    chosen[n++] = all[i];
+    /* Spawn optional LSP servers from [lsp] commands = ["lang=cmd", ...]. */
+    if (!project_denied && rt->subagent_depth == 0) {
+        const fly_toml_val_t *lcmds = fly_toml_get(&rt->config, "lsp.commands");
+        if (lcmds != nullptr && lcmds->kind == FLY_TOML_ARRAY) {
+            char root_uri[1100];
+            snprintf(root_uri, sizeof(root_uri), "file://%s", rt->cwd[0] ? rt->cwd : "/");
+            for (size_t i = 0; i < lcmds->as.array.len; ++i) {
+                if (lcmds->as.array.items[i].kind != FLY_TOML_STRING) continue;
+                const char *entry = lcmds->as.array.items[i].as.string.ptr;
+                if (!entry || !entry[0]) continue;
+                char lang[64] = "lsp";
+                const char *cmd = entry;
+                const char *eq = strchr(entry, '=');
+                const char *sp = strchr(entry, ' ');
+                if (eq && (!sp || eq < sp) && (size_t)(eq - entry) < sizeof(lang)) {
+                    memcpy(lang, entry, (size_t)(eq - entry));
+                    lang[eq - entry] = '\0';
+                    cmd = eq + 1;
+                }
+                fly_lsp_server_t *lsrv = nullptr;
+                if (fly_lsp_server_spawn(lang, cmd, root_uri, 5000u, &lsrv) == FLY_OK) {
+                    fly_lsp_server_t **g = realloc(rt->lsp_servers, (rt->lsp_servers_len + 1u) * sizeof(fly_lsp_server_t *));
+                    if (g) {
+                        rt->lsp_servers = g;
+                        rt->lsp_servers[rt->lsp_servers_len++] = lsrv;
+                    } else {
+                        fly_lsp_server_close(lsrv);
+                    }
                 }
             }
-            for (size_t i = 0; i < ext_n; ++i) {
-                const fly_agent_tool_t *et = fly_host_tool_at(rt->ext_state, i);
-                if (et != nullptr && (opts->tools_csv == nullptr || csv_contains(opts->tools_csv, et->name))) {
-                    chosen[n++] = *et;
-                }
-            }
-            (void)fly_agent_set_tools(&rt->agent, chosen, n);
-            free(chosen);
         }
     }
+
+    rt_install_tools(rt);
 
     if (rt->ext_state != nullptr) {
         (void)fly_host_dispatch(rt->ext_state, FLY_EV_SESSION_START, rt);
@@ -555,6 +1023,12 @@ void fly_runtime_destroy(fly_runtime_t *rt) {
     free(rt->mcp_commands);
     rt->mcp_commands = nullptr;
     rt->mcp_commands_len = 0;
+    for (size_t i = 0; i < rt->lsp_servers_len; ++i) {
+        fly_lsp_server_close(rt->lsp_servers[i]);
+    }
+    free(rt->lsp_servers);
+    rt->lsp_servers = nullptr;
+    rt->lsp_servers_len = 0;
     fly_agent_destroy(&rt->agent);
     fly_mutation_queue_destroy(rt->mutation_queue);
     rt->mutation_queue = nullptr;
@@ -890,38 +1364,7 @@ fly_status_t fly_runtime_mcp_reload(fly_runtime_t *rt, size_t *out_connected) {
     }
 
     /* Rebuild agent tool list to expose newly registered tools. */
-    if (!rt->opts.no_tools) {
-        fly_agent_tool_t all[10] = {
-            fly_tool_read_make(&rt->tool_env),
-            fly_tool_bash_make(&rt->tool_env),
-            fly_tool_edit_make(&rt->tool_env),
-            fly_tool_write_make(&rt->tool_env),
-            fly_tool_glob_make(&rt->tool_env),
-            fly_tool_grep_make(&rt->tool_env),
-            fly_tool_ls_make(&rt->tool_env),
-            fly_tool_web_search_make(&rt->tool_env),
-            fly_tool_web_fetch_make(&rt->tool_env),
-            fly_tool_docs_make(&rt->tool_env),
-        };
-        size_t ext_n = fly_host_tool_count(rt->ext_state);
-        fly_agent_tool_t *chosen = calloc(10 + ext_n, sizeof(fly_agent_tool_t));
-        size_t n = 0;
-        if (chosen != nullptr) {
-            for (size_t i = 0; i < 10; ++i) {
-                if (rt->opts.tools_csv == nullptr || csv_contains(rt->opts.tools_csv, all[i].name)) {
-                    chosen[n++] = all[i];
-                }
-            }
-            for (size_t i = 0; i < ext_n; ++i) {
-                const fly_agent_tool_t *et = fly_host_tool_at(rt->ext_state, i);
-                if (et != nullptr && (rt->opts.tools_csv == nullptr || csv_contains(rt->opts.tools_csv, et->name))) {
-                    chosen[n++] = *et;
-                }
-            }
-            (void)fly_agent_set_tools(&rt->agent, chosen, n);
-            free(chosen);
-        }
-    }
+    rt_install_tools(rt);
     if (out_connected) *out_connected = rt->mcp_servers_len;
     return FLY_OK;
 }
@@ -1036,9 +1479,17 @@ void fly_runtime_rebuild_system_prompt(fly_runtime_t *rt) {
         fly_buf_t proj;
         fly_buf_init(&proj);
         size_t total_proj = 0;
-        static const char *const k_names[2] = { "AGENTS.md", "CLAUDE.md" };
+        static const char *const k_names[] = {
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".fly/AGENTS.md",
+            ".claude/AGENTS.md",
+            ".codex/AGENTS.md",
+            ".opencode/AGENTS.md",
+            ".agents/AGENTS.md",
+        };
         for (int i = ndirs - 1; i >= 0 && total_proj < 20480u; i--) {
-            for (int k = 0; k < 2 && total_proj < 20480u; k++) {
+            for (size_t k = 0; k < sizeof(k_names) / sizeof(k_names[0]) && total_proj < 20480u; k++) {
                 char fpath[1152];
                 snprintf(fpath, sizeof(fpath), "%s/%s", dirs[i], k_names[k]);
                 size_t flen = 0;
@@ -1061,6 +1512,38 @@ void fly_runtime_rebuild_system_prompt(fly_runtime_t *rt) {
             (void)fly_buf_append_cstr(&out, "\n</project_context>");
         }
         fly_buf_free(&proj);
+    }
+
+    /* Inject concise active plan items and persistent memories if present. */
+    if (rt->store != nullptr && rt->session.id[0] != '\0') {
+        fly_plan_item_t *plist = nullptr;
+        size_t pcnt = 0;
+        if (fly_store_plan_list(rt->store, rt->session.id, &plist, &pcnt) == FLY_OK && pcnt > 0) {
+            (void)fly_buf_append_cstr(&out, "\n\n<active_plan>\n");
+            for (size_t i = 0; i < pcnt; i++) {
+                (void)fly_buf_append_fmt(&out, "%zu. [%s] %s\n", i + 1, plist[i].status, plist[i].title);
+            }
+            (void)fly_buf_append_cstr(&out, "</active_plan>");
+        }
+        free(plist);
+    }
+    if (rt->store != nullptr) {
+        fly_memory_record_t *mlist = nullptr;
+        size_t mcnt = 0;
+        const char *mscope = real_cwd ? rt->cwd : "global";
+        if (fly_store_memory_list(rt->store, mscope, 12, &mlist, &mcnt) == FLY_OK && mcnt > 0) {
+            (void)fly_buf_append_cstr(&out, "\n\n<memory>\n");
+            size_t mbytes = 0;
+            for (size_t i = 0; i < mcnt && mbytes < 4096u; i++) {
+                const char *mc = mlist[i].content ? mlist[i].content : "";
+                size_t ml = strlen(mc);
+                if (ml > 512u) ml = 512u;
+                (void)fly_buf_append_fmt(&out, "- **%s**: %.*s\n", mlist[i].key, (int)ml, mc);
+                mbytes += ml + strlen(mlist[i].key) + 8u;
+            }
+            (void)fly_buf_append_cstr(&out, "</memory>");
+        }
+        fly_memory_record_array_free(mlist, mcnt);
     }
 
     free(rt->system_prompt_buf);

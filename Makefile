@@ -62,6 +62,10 @@ TOOL_HELPERS := \
 	src/modules/tools/truncate.c \
 	src/modules/tools/mutation_queue.c
 
+EXT_CORE_SRCS := \
+	src/modules/tools/guardrails.c \
+	src/modules/ext/lsp_client.c
+
 AI_NET_SRCS := \
 	src/ai/sse.c \
 	src/ai/http.c \
@@ -82,6 +86,7 @@ CORE_SRCS := \
 	$(AI_NET_SRCS) \
 	$(SESSION_SRCS) \
 	$(TOOL_HELPERS) \
+	$(EXT_CORE_SRCS) \
 	$(MODE_SRCS) \
 	src/core/docs.c \
 	src/core/api_host.c \

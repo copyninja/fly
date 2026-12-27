@@ -224,7 +224,30 @@ static const char *SCHEMA_SQL =
     "  full_text TEXT NOT NULL,"
     "  created_at_ms INTEGER NOT NULL"
     ");"
-    "CREATE INDEX IF NOT EXISTS idx_favorites_created ON favorites(created_at_ms DESC, id DESC);";
+    "CREATE INDEX IF NOT EXISTS idx_favorites_created ON favorites(created_at_ms DESC, id DESC);"
+    "CREATE TABLE IF NOT EXISTS plan_items ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  session_id TEXT NOT NULL,"
+    "  title TEXT NOT NULL,"
+    "  status TEXT NOT NULL DEFAULT 'pending',"
+    "  position INTEGER NOT NULL DEFAULT 0,"
+    "  updated_at_ms INTEGER NOT NULL"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_plan_session ON plan_items(session_id, position);"
+    "CREATE TABLE IF NOT EXISTS memories ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  scope TEXT NOT NULL,"
+    "  key TEXT NOT NULL,"
+    "  content TEXT NOT NULL,"
+    "  updated_at_ms INTEGER NOT NULL,"
+    "  UNIQUE(scope, key)"
+    ");"
+    "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
+    "  mem_id UNINDEXED,"
+    "  scope UNINDEXED,"
+    "  key,"
+    "  content"
+    ");";
 
 fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store) {
     if (db_path == nullptr || out_store == nullptr) return FLY_ERR_INVALID_ARG;
@@ -1271,6 +1294,299 @@ fly_status_t fly_store_usage_daily(
         arr[count - 1u - i] = tmp;
     }
     *out_stats = arr;
+    *out_count = count;
+    return FLY_OK;
+}
+
+fly_status_t fly_store_plan_replace(
+    fly_store_t           *store,
+    const char            *session_id,
+    const fly_plan_item_t *items,
+    size_t                 count
+) {
+    if (store == nullptr || session_id == nullptr || session_id[0] == '\0') return FLY_ERR_INVALID_ARG;
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_stmt *del = nullptr;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM plan_items WHERE session_id = ?1;", -1, &del, nullptr) != SQLITE_OK) {
+        sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+    sqlite3_bind_text(del, 1, session_id, -1, SQLITE_STATIC);
+    (void)sqlite3_step(del);
+    sqlite3_finalize(del);
+
+    uint64_t now = fly_now_ms();
+    sqlite3_stmt *ins = nullptr;
+    if (sqlite3_prepare_v2(store->db,
+                           "INSERT INTO plan_items (session_id, title, status, position, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5);",
+                           -1, &ins, nullptr) != SQLITE_OK) {
+        sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+    for (size_t i = 0; i < count; i++) {
+        sqlite3_reset(ins);
+        sqlite3_bind_text(ins, 1, session_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(ins, 2, items[i].title, -1, SQLITE_STATIC);
+        sqlite3_bind_text(ins, 3, items[i].status[0] ? items[i].status : "pending", -1, SQLITE_STATIC);
+        sqlite3_bind_int(ins, 4, (int)i);
+        sqlite3_bind_int64(ins, 5, (sqlite3_int64)now);
+        if (sqlite3_step(ins) != SQLITE_DONE) {
+            sqlite3_finalize(ins);
+            sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+            return FLY_ERR_IO;
+        }
+    }
+    sqlite3_finalize(ins);
+    return sqlite3_exec(store->db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_plan_list(
+    fly_store_t      *store,
+    const char       *session_id,
+    fly_plan_item_t **out_items,
+    size_t           *out_count
+) {
+    if (store == nullptr || session_id == nullptr || out_items == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_items = nullptr;
+    *out_count = 0;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db,
+                           "SELECT id, title, status, position FROM plan_items WHERE session_id = ?1 ORDER BY position ASC, id ASC;",
+                           -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, session_id, -1, SQLITE_STATIC);
+    size_t cap = 8, count = 0;
+    fly_plan_item_t *arr = calloc(cap, sizeof(*arr));
+    if (!arr) { sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (count == cap) {
+            cap *= 2;
+            fly_plan_item_t *na = realloc(arr, cap * sizeof(*arr));
+            if (!na) { free(arr); sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+            arr = na;
+        }
+        fly_plan_item_t *p = &arr[count++];
+        memset(p, 0, sizeof(*p));
+        p->id = sqlite3_column_int64(st, 0);
+        const unsigned char *t = sqlite3_column_text(st, 1);
+        const unsigned char *s = sqlite3_column_text(st, 2);
+        snprintf(p->title, sizeof(p->title), "%s", t ? (const char *)t : "");
+        snprintf(p->status, sizeof(p->status), "%s", s ? (const char *)s : "pending");
+        p->position = sqlite3_column_int(st, 3);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) { free(arr); return FLY_ERR_IO; }
+    *out_items = arr;
+    *out_count = count;
+    return FLY_OK;
+}
+
+fly_status_t fly_store_plan_clear(fly_store_t *store, const char *session_id) {
+    if (store == nullptr || session_id == nullptr) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM plan_items WHERE session_id = ?1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, session_id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+void fly_memory_record_array_free(fly_memory_record_t *items, size_t count) {
+    if (!items) return;
+    for (size_t i = 0; i < count; i++) free(items[i].content);
+    free(items);
+}
+
+fly_status_t fly_store_memory_set(
+    fly_store_t *store,
+    const char  *scope,
+    const char  *key,
+    const char  *content
+) {
+    if (store == nullptr || key == nullptr || !key[0] || content == nullptr) return FLY_ERR_INVALID_ARG;
+    const char *sc = (scope && scope[0]) ? scope : "global";
+    uint64_t now = fly_now_ms();
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+
+    sqlite3_stmt *old = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT id FROM memories WHERE scope = ?1 AND key = ?2;", -1, &old, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(old, 1, sc, -1, SQLITE_STATIC);
+        sqlite3_bind_text(old, 2, key, -1, SQLITE_STATIC);
+        if (sqlite3_step(old) == SQLITE_ROW) {
+            int64_t oid = sqlite3_column_int64(old, 0);
+            sqlite3_stmt *df = nullptr;
+            if (sqlite3_prepare_v2(store->db, "DELETE FROM memories_fts WHERE mem_id = ?1;", -1, &df, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(df, 1, oid);
+                (void)sqlite3_step(df);
+                sqlite3_finalize(df);
+            }
+        }
+        sqlite3_finalize(old);
+    }
+
+    sqlite3_stmt *up = nullptr;
+    const char *sql =
+        "INSERT INTO memories (scope, key, content, updated_at_ms) VALUES (?1, ?2, ?3, ?4) "
+        "ON CONFLICT(scope, key) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &up, nullptr) != SQLITE_OK) {
+        sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+    sqlite3_bind_text(up, 1, sc, -1, SQLITE_STATIC);
+    sqlite3_bind_text(up, 2, key, -1, SQLITE_STATIC);
+    sqlite3_bind_text(up, 3, content, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(up, 4, (sqlite3_int64)now);
+    int rc = sqlite3_step(up);
+    sqlite3_finalize(up);
+    if (rc != SQLITE_DONE) {
+        sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+
+    int64_t mid = 0;
+    sqlite3_stmt *gid = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT id FROM memories WHERE scope = ?1 AND key = ?2;", -1, &gid, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(gid, 1, sc, -1, SQLITE_STATIC);
+        sqlite3_bind_text(gid, 2, key, -1, SQLITE_STATIC);
+        if (sqlite3_step(gid) == SQLITE_ROW) mid = sqlite3_column_int64(gid, 0);
+        sqlite3_finalize(gid);
+    }
+    if (mid > 0) {
+        sqlite3_stmt *fi = nullptr;
+        if (sqlite3_prepare_v2(store->db, "INSERT INTO memories_fts (mem_id, scope, key, content) VALUES (?1, ?2, ?3, ?4);", -1, &fi, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(fi, 1, mid);
+            sqlite3_bind_text(fi, 2, sc, -1, SQLITE_STATIC);
+            sqlite3_bind_text(fi, 3, key, -1, SQLITE_STATIC);
+            sqlite3_bind_text(fi, 4, content, -1, SQLITE_STATIC);
+            (void)sqlite3_step(fi);
+            sqlite3_finalize(fi);
+        }
+    }
+    return sqlite3_exec(store->db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_memory_del(fly_store_t *store, const char *scope, const char *key) {
+    if (store == nullptr || key == nullptr || !key[0]) return FLY_ERR_INVALID_ARG;
+    const char *sc = (scope && scope[0]) ? scope : "global";
+    sqlite3_stmt *old = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT id FROM memories WHERE scope = ?1 AND key = ?2;", -1, &old, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(old, 1, sc, -1, SQLITE_STATIC);
+        sqlite3_bind_text(old, 2, key, -1, SQLITE_STATIC);
+        if (sqlite3_step(old) == SQLITE_ROW) {
+            int64_t oid = sqlite3_column_int64(old, 0);
+            sqlite3_stmt *df = nullptr;
+            if (sqlite3_prepare_v2(store->db, "DELETE FROM memories_fts WHERE mem_id = ?1;", -1, &df, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(df, 1, oid);
+                (void)sqlite3_step(df);
+                sqlite3_finalize(df);
+            }
+        }
+        sqlite3_finalize(old);
+    }
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM memories WHERE scope = ?1 AND key = ?2;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, sc, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, key, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_memory_list(
+    fly_store_t          *store,
+    const char           *scope,
+    size_t                limit,
+    fly_memory_record_t **out_items,
+    size_t               *out_count
+) {
+    if (store == nullptr || out_items == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_items = nullptr;
+    *out_count = 0;
+    if (limit == 0) limit = 32;
+    sqlite3_stmt *st = nullptr;
+    const char *sql = (scope && scope[0])
+                          ? "SELECT id, scope, key, content, updated_at_ms FROM memories WHERE scope = ?1 OR scope = 'global' ORDER BY updated_at_ms DESC LIMIT ?2;"
+                          : "SELECT id, scope, key, content, updated_at_ms FROM memories ORDER BY updated_at_ms DESC LIMIT ?1;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    if (scope && scope[0]) {
+        sqlite3_bind_text(st, 1, scope, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 2, (sqlite3_int64)limit);
+    } else {
+        sqlite3_bind_int64(st, 1, (sqlite3_int64)limit);
+    }
+    size_t cap = 8, count = 0;
+    fly_memory_record_t *arr = calloc(cap, sizeof(*arr));
+    if (!arr) { sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (count == cap) {
+            cap *= 2;
+            fly_memory_record_t *na = realloc(arr, cap * sizeof(*arr));
+            if (!na) { fly_memory_record_array_free(arr, count); sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+            arr = na;
+        }
+        fly_memory_record_t *m = &arr[count++];
+        memset(m, 0, sizeof(*m));
+        m->id = sqlite3_column_int64(st, 0);
+        const unsigned char *sc = sqlite3_column_text(st, 1);
+        const unsigned char *k = sqlite3_column_text(st, 2);
+        const unsigned char *c = sqlite3_column_text(st, 3);
+        snprintf(m->scope, sizeof(m->scope), "%s", sc ? (const char *)sc : "global");
+        snprintf(m->key, sizeof(m->key), "%s", k ? (const char *)k : "");
+        m->content = fly_heap_strdup(c ? (const char *)c : "");
+        m->updated_at_ms = (uint64_t)sqlite3_column_int64(st, 4);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) { fly_memory_record_array_free(arr, count); return FLY_ERR_IO; }
+    *out_items = arr;
+    *out_count = count;
+    return FLY_OK;
+}
+
+fly_status_t fly_store_memory_search(
+    fly_store_t          *store,
+    const char           *query,
+    size_t                limit,
+    fly_memory_record_t **out_items,
+    size_t               *out_count
+) {
+    if (store == nullptr || query == nullptr || !query[0] || out_items == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_items = nullptr;
+    *out_count = 0;
+    if (limit == 0) limit = 16;
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "SELECT m.id, m.scope, m.key, m.content, m.updated_at_ms "
+        "FROM memories_fts f JOIN memories m ON m.id = f.mem_id "
+        "WHERE memories_fts MATCH ?1 ORDER BY bm25(memories_fts) LIMIT ?2;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, query, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)limit);
+    size_t cap = 8, count = 0;
+    fly_memory_record_t *arr = calloc(cap, sizeof(*arr));
+    if (!arr) { sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (count == cap) {
+            cap *= 2;
+            fly_memory_record_t *na = realloc(arr, cap * sizeof(*arr));
+            if (!na) { fly_memory_record_array_free(arr, count); sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+            arr = na;
+        }
+        fly_memory_record_t *m = &arr[count++];
+        memset(m, 0, sizeof(*m));
+        m->id = sqlite3_column_int64(st, 0);
+        const unsigned char *sc = sqlite3_column_text(st, 1);
+        const unsigned char *k = sqlite3_column_text(st, 2);
+        const unsigned char *c = sqlite3_column_text(st, 3);
+        snprintf(m->scope, sizeof(m->scope), "%s", sc ? (const char *)sc : "global");
+        snprintf(m->key, sizeof(m->key), "%s", k ? (const char *)k : "");
+        m->content = fly_heap_strdup(c ? (const char *)c : "");
+        m->updated_at_ms = (uint64_t)sqlite3_column_int64(st, 4);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) { fly_memory_record_array_free(arr, count); return FLY_ERR_IO; }
+    *out_items = arr;
     *out_count = count;
     return FLY_OK;
 }

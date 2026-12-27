@@ -216,6 +216,64 @@ typedef struct fly_usage_day_stat {
     size_t                *out_count
 );
 
+/* Structured per-session task planning checklist (taskplane). */
+typedef struct fly_plan_item {
+    int64_t id;
+    char    title[256];
+    char    status[24]; /* pending | in_progress | done | skipped | failed */
+    int32_t position;
+} fly_plan_item_t;
+
+[[nodiscard]] fly_status_t fly_store_plan_replace(
+    fly_store_t           *store,
+    const char            *session_id,
+    const fly_plan_item_t *items,
+    size_t                 count
+);
+[[nodiscard]] fly_status_t fly_store_plan_list(
+    fly_store_t      *store,
+    const char       *session_id,
+    fly_plan_item_t **out_items,
+    size_t           *out_count
+);
+[[nodiscard]] fly_status_t fly_store_plan_clear(fly_store_t *store, const char *session_id);
+
+/* Cross-session persistent memory with FTS5 search (pi-memory-md / omp memory). */
+typedef struct fly_memory_record {
+    int64_t  id;
+    char     scope[128]; /* "global" or workspace cwd */
+    char     key[128];
+    char    *content;
+    uint64_t updated_at_ms;
+} fly_memory_record_t;
+
+void fly_memory_record_array_free(fly_memory_record_t *items, size_t count);
+[[nodiscard]] fly_status_t fly_store_memory_set(
+    fly_store_t *store,
+    const char  *scope,
+    const char  *key,
+    const char  *content
+);
+[[nodiscard]] fly_status_t fly_store_memory_del(
+    fly_store_t *store,
+    const char  *scope,
+    const char  *key
+);
+[[nodiscard]] fly_status_t fly_store_memory_list(
+    fly_store_t          *store,
+    const char           *scope, /* nullptr = all scopes */
+    size_t                limit,
+    fly_memory_record_t **out_items,
+    size_t               *out_count
+);
+[[nodiscard]] fly_status_t fly_store_memory_search(
+    fly_store_t          *store,
+    const char           *query,
+    size_t                limit,
+    fly_memory_record_t **out_items,
+    size_t               *out_count
+);
+
 /* Explicit JSONL export for human inspection / interoperability. */
 [[nodiscard]] fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out);
 
