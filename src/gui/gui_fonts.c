@@ -108,9 +108,9 @@ bool fly_fonts_init(fly_font_set_t *fs) {
     char home_ui[512] = { 0 }, home_bold[512] = { 0 }, home_mono[512] = { 0 };
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        snprintf(home_ui, sizeof(home_ui), "%s/Library/Fonts/FiraSans-Regular.otf", home);
-        snprintf(home_bold, sizeof(home_bold), "%s/Library/Fonts/FiraSans-SemiBold.otf", home);
-        snprintf(home_mono, sizeof(home_mono), "%s/Library/Fonts/FiraCode-Retina.ttf", home);
+        snprintf(home_ui, sizeof(home_ui), "%s/Library/Fonts/FiraSans-Medium.otf", home);
+        snprintf(home_bold, sizeof(home_bold), "%s/Library/Fonts/FiraSans-Bold.otf", home);
+        snprintf(home_mono, sizeof(home_mono), "%s/Library/Fonts/FiraCode-SemiBold.ttf", home);
     }
     const char *const k_ui[] = {
         home_ui[0] ? home_ui : nullptr,
@@ -227,9 +227,9 @@ bool fly_fonts_init(fly_font_set_t *fs) {
     };
 #endif
 
-    fs->ui_face = load_first_existing_weight(fs, k_ui, sizeof(k_ui) / sizeof(k_ui[0]), 400);
-    fs->ui_bold_face = load_first_existing_weight(fs, k_ui_bold, sizeof(k_ui_bold) / sizeof(k_ui_bold[0]), 600);
-    fs->mono_face = load_first_existing_weight(fs, k_mono, sizeof(k_mono) / sizeof(k_mono[0]), 400);
+    fs->ui_face = load_first_existing_weight(fs, k_ui, sizeof(k_ui) / sizeof(k_ui[0]), 500);
+    fs->ui_bold_face = load_first_existing_weight(fs, k_ui_bold, sizeof(k_ui_bold) / sizeof(k_ui_bold[0]), 700);
+    fs->mono_face = load_first_existing_weight(fs, k_mono, sizeof(k_mono) / sizeof(k_mono[0]), 600);
     if (fs->ui_face < 0) {
         fprintf(stderr, "[fly-gui] Failed to locate primary UI font\n");
         return false;

@@ -254,12 +254,14 @@ GUI_HB_LIB    := $(GUI_DEP_DIR)/harfbuzz/libharfbuzz.a
 GUI_SDL_LIB   := $(GUI_DEP_DIR)/sdl3/libSDL3.a
 
 ifeq ($(UNAME_S),Darwin)
+GUI_MACOS_MENU_OBJ := $(BUILD_DIR)/gui_macos_menu.o
 GUI_LDFLAGS   := -lc++ -lm -pthread \
                  -framework Cocoa -framework Metal -framework QuartzCore -framework IOKit \
                  -framework CoreVideo -framework CoreGraphics -framework CoreFoundation \
                  -framework CoreMedia -framework Carbon -framework ForceFeedback \
                  -framework GameController -framework CoreHaptics -framework UniformTypeIdentifiers
 else
+GUI_MACOS_MENU_OBJ :=
 GUI_LDFLAGS   := -lstdc++ -lm -pthread -ldl -lrt
 endif
 
@@ -399,8 +401,11 @@ script-test: $(SCRIPT_LIB) build-only
 
 gui-deps: $(GUI_FT_LIB) $(GUI_HB_LIB) $(GUI_SDL_LIB) $(MINIZ_OBJ)
 
-gui: manifest mbedtls sqlite gui-deps $(SCRIPT_LIB) $(CORE_SRCS) $(GUI_SRCS)
-	$(GUI_CC) $(GUI_CFLAGS) $(CORE_SRCS) $$(cat "$(BUILD_DIR)/fly_module_sources.list") $(GUI_SRCS) \
+$(BUILD_DIR)/gui_macos_menu.o: src/gui/gui_macos_menu.m src/gui/gui_macos_menu.h | $(BUILD_DIR)
+	$(GUI_CC) -fobjc-arc -O2 -Wall -Wextra -Werror -I"$(SOURCE_ROOT)/src/gui" -c "src/gui/gui_macos_menu.m" -o "$(BUILD_DIR)/gui_macos_menu.o"
+
+gui: manifest mbedtls sqlite gui-deps $(SCRIPT_LIB) $(CORE_SRCS) $(GUI_SRCS) $(GUI_MACOS_MENU_OBJ)
+	$(GUI_CC) $(GUI_CFLAGS) $(CORE_SRCS) $$(cat "$(BUILD_DIR)/fly_module_sources.list") $(GUI_SRCS) $(GUI_MACOS_MENU_OBJ) \
 		"$(TLS_OBJ)" "$(MBEDTLS_LIB)" "$(STORE_OBJ)" "$(SQLITE_OBJ)" "$(SCRIPT_LIB)" \
 		"$(GUI_SDL_LIB)" "$(GUI_HB_LIB)" "$(GUI_FT_LIB)" $(GUI_LDFLAGS) -o "$(GUI_BIN)"
 

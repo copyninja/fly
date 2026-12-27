@@ -22,7 +22,6 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                         .childGap = 10,
                     },
                     .backgroundColor = sidebar_bg,
-                    .border = { .color = border, .width = { 1, 0, 0, 0, 0 } },
                     .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
                 }) {
                     if (app->drawer_mode == 1) {
@@ -112,7 +111,6 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 },
                                 .backgroundColor = active ? card : (Clay_Hovered() ? card : (Clay_Color){ 0, 0, 0, 0 }),
                                 .cornerRadius = CLAY_CORNER_RADIUS(8),
-                                .border = active ? (Clay_BorderElementConfig){ .color = (Clay_Color){ accent.r, accent.g, accent.b, 140 }, .width = { 1, 1, 1, 1, 0 } } : (Clay_BorderElementConfig){ 0 },
                             }) {
                                 CLAY({
                                     .layout = {

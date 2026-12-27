@@ -97,6 +97,7 @@ typedef enum : uint8_t {
     UI_EV_CHANGES_DONE,
     UI_EV_SAVE_DONE,
     UI_EV_GIT_OP_DONE,
+    UI_EV_MENU_ACTION,
 } ui_ev_kind_t;
 
 typedef struct ui_ev {

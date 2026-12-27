@@ -58,7 +58,7 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 | `src/gui/gui_docx.{h,c}` | Pure-C OOXML `.docx` exporter via vendored `miniz` |
 | `src/gui/gui_links.{h,c}` | Clickable URL & existing filepath scanner (`stat()`-verified, `:line[:col]` stripped, `SDL_OpenURL`) |
 | `src/gui/gui_icon.{h,c}` | Procedural SDF colorful dragonfly app icon (feeds `SDL_SetWindowIcon` and `.icns`) |
-| `src/gui/gui_main.c` | Workspace UI, `TopBar` + pinned `28px` `FooterBar`, `ComposerBox` (`FLY_FONT_MONO`, `14px`), macOS/readline editing, async workers (`models`, `changes`, `git_op`, `qworkers[4]`), `Save As`, drag selection, drag-and-drop |
+| `src/gui/gui_main.c` | Workspace UI, `TopBar` + pinned `32px` `FooterBar`, `ComposerBox` (`FLY_FONT_MONO`, `16px`), macOS/readline editing, async workers (`models`, `changes`, `git_op`, `qworkers[4]`), `Save As`, drag selection, drag-and-drop |
 | `tools/` | `gen_manifest.c`, `gen_docs.c` (pure-C23 build-time generators) |
 | `tests/` | `test_m0.sh`, `test_m1.c`–`test_m3.c`, `test_m4.py`, `test_m5.py`, `test_web.py`, `test_mcp.py`, `test_script_libs.c` |
 

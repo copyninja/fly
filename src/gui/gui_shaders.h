@@ -134,8 +134,8 @@ static const char FLY_MSL_TEXT[] =
     "                        sampler samp [[sampler(0)]]) {\n"
     "    float cov = atlas.sample(samp, in.uv).r;\n"
     "    if (cov <= 0.002) discard_fragment();\n"
-    "    /* Gamma-aware stem darkening for crisp light-on-dark Retina & Indic text. */\n"
-    "    float crisp = pow(clamp(cov, 0.0, 1.0), 0.72);\n"
+    "    /* Strong gamma-aware stem darkening for thick, crisp terminal-grade strokes. */\n"
+    "    float crisp = pow(clamp(cov, 0.0, 1.0), 0.54);\n"
     "    return float4(in.color.rgb, in.color.a * crisp);\n"
     "}\n";
 
