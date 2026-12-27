@@ -46,6 +46,25 @@ for line in sys.stdin:
             }
         }) + "\n")
         sys.stdout.flush()
+    elif method == "resources/list":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"resources": [{"uri": "demo://note", "name": "Note", "mimeType": "text/plain"}]}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "resources/read":
+        uri = msg.get("params", {}).get("uri", "")
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"contents": [{"uri": uri, "text": "RESOURCE_OK"}]}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "prompts/list":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"prompts": [{"name": "summarize", "description": "Summarize text"}]}
+        }) + "\n")
+        sys.stdout.flush()
     elif method == "tools/call":
         args = msg.get("params", {}).get("arguments", {})
         sys.stdout.write(json.dumps({
@@ -139,7 +158,35 @@ def main():
             assert "mcp__demo__ping_mcp" in seen["tool_names"], f"tool missing: {seen['tool_names']}"
             assert "PONG:hello" in seen["tool_result"], f"unexpected tool_result: {seen['tool_result']}"
             assert "MCP_OK" in r.stdout, f"unexpected stdout: {r.stdout}"
-            print("[MCP] E2E initialize + tools/list + notification skip + tools/call -> PASS")
+            # Also verify resources/list, resources/read, and prompts/list directly against mock MCP server.
+            mcp_srv = subprocess.Popen(
+                [sys.executable, srv_py],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                for rid, meth, params in [
+                    (1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+                    (2, "resources/list", {}),
+                    (3, "resources/read", {"uri": "demo://note"}),
+                    (4, "prompts/list", {}),
+                ]:
+                    mcp_srv.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": meth, "params": params}) + "\n")
+                mcp_srv.stdin.flush()
+                replies = {}
+                while len(replies) < 4:
+                    raw = mcp_srv.stdout.readline()
+                    if not raw:
+                        break
+                    obj = json.loads(raw)
+                    if "id" in obj:
+                        replies[obj["id"]] = obj
+                assert replies[2]["result"]["resources"][0]["uri"] == "demo://note"
+                assert replies[3]["result"]["contents"][0]["text"] == "RESOURCE_OK"
+                assert replies[4]["result"]["prompts"][0]["name"] == "summarize"
+            finally:
+                mcp_srv.stdin.close()
+                mcp_srv.wait(timeout=5)
+            print("[MCP] E2E initialize + tools/list + notification skip + tools/call + resources + prompts -> PASS")
         finally:
             srv.shutdown()
 

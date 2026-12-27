@@ -461,6 +461,33 @@ fly_status_t fly_store_session_set_cwd(fly_store_t *store, const char *session_i
     return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
 }
 
+fly_status_t fly_store_session_set_model(fly_store_t *store, const char *session_id, const char *provider, const char *model_id) {
+    if (store == nullptr || session_id == nullptr || session_id[0] == '\0') return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "UPDATE sessions SET model_provider = ?1, model_id = ?2, updated_at_ms = ?3 WHERE id = ?4;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, provider ? provider : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, model_id ? model_id : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)fly_now_ms());
+    sqlite3_bind_text(st, 4, session_id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_session_set_thinking(fly_store_t *store, const char *session_id, const char *thinking_level) {
+    if (store == nullptr || session_id == nullptr || session_id[0] == '\0') return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "UPDATE sessions SET thinking_level = ?1, updated_at_ms = ?2 WHERE id = ?3;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, thinking_level ? thinking_level : "medium", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)fly_now_ms());
+    sqlite3_bind_text(st, 3, session_id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
 fly_status_t fly_store_session_delete(fly_store_t *store, const char *session_id) {
     if (store == nullptr || session_id == nullptr || session_id[0] == '\0') return FLY_ERR_INVALID_ARG;
     sqlite3_stmt *st = nullptr;

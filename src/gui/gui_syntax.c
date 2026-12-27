@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 static bool is_ident_start(unsigned char c) { return isalpha(c) || c == '_'; }
@@ -427,6 +428,69 @@ bool fly_diff_apply_hunk(const char *file_path, const char *diff_text, size_t le
         return false;
     }
     return true;
+}
+
+static const fly_syntax_theme_t k_syntax_themes[] = {
+    /* 0: "auto" sentinel — resolved dynamically from (is_light, is_warm) */
+    { "auto", false, {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0} },
+    /* Dark high-contrast themes */
+    { "tokyo-night", false,
+      { 226, 232, 248 }, { 130, 178, 255 }, { 158, 224, 134 },
+      { 138, 152, 186 }, { 255, 184, 108 }, { 214, 158, 255 } },
+    { "github-dark", false,
+      { 240, 246, 252 }, { 255, 138, 128 }, { 165, 214, 255 },
+      { 156, 168, 182 }, { 121, 220, 168 }, { 210, 168, 255 } },
+    { "dracula", false,
+      { 248, 248, 242 }, { 255, 121, 198 }, { 241, 250, 140 },
+      { 154, 168, 208 }, { 189, 147, 249 }, { 139, 233, 253 } },
+    { "gruvbox-dark", false,
+      { 242, 229, 188 }, { 251, 73,  52  }, { 184, 187, 38  },
+      { 168, 153, 132 }, { 211, 134, 155 }, { 250, 189, 47  } },
+    { "catppuccin-mocha", false,
+      { 224, 230, 248 }, { 203, 166, 247 }, { 166, 227, 161 },
+      { 148, 156, 180 }, { 250, 179, 135 }, { 137, 220, 235 } },
+    /* Light high-contrast themes */
+    { "github-light", true,
+      { 26,  31,  36  }, { 182, 35,  36  }, { 10,  48,  105 },
+      { 87,  96,  106 }, { 5,   80,  174 }, { 130, 80,  223 } },
+    { "solarized-light", true,
+      { 36,  52,  58  }, { 108, 132, 0   }, { 28,  122, 118 },
+      { 92,  112, 118 }, { 186, 56,  42  }, { 158, 72,  16  } },
+    { "catppuccin-latte", true,
+      { 46,  48,  66  }, { 118, 48,  208 }, { 40,  128, 34  },
+      { 96,  100, 120 }, { 200, 82,  10  }, { 20,  102, 200 } },
+    { "gruvbox-light", true,
+      { 40,  40,  40  }, { 157, 0,   6   }, { 102, 108, 10  },
+      { 102, 92,  84  }, { 143, 63,  113 }, { 181, 104, 10  } },
+};
+
+int fly_syntax_theme_count(void) {
+    return (int)(sizeof(k_syntax_themes) / sizeof(k_syntax_themes[0]));
+}
+
+const char *fly_syntax_theme_name(int idx) {
+    if (idx < 0 || idx >= fly_syntax_theme_count()) return "auto";
+    return k_syntax_themes[idx].name;
+}
+
+int fly_syntax_theme_parse(const char *name) {
+    if (!name || !name[0]) return 0;
+    for (int i = 0; i < fly_syntax_theme_count(); i++) {
+        if (strcasecmp(name, k_syntax_themes[i].name) == 0) return i;
+    }
+    return 0;
+}
+
+void fly_syntax_resolve_theme(int idx, bool is_light, bool is_warm, fly_syntax_theme_t *out) {
+    if (!out) return;
+    int resolved = idx;
+    if (resolved <= 0 || resolved >= fly_syntax_theme_count()) {
+        if (!is_light && !is_warm) resolved = 1;       /* crisp dark  -> tokyo-night */
+        else if (!is_light && is_warm) resolved = 4;   /* warm dark   -> gruvbox-dark */
+        else if (is_light && !is_warm) resolved = 6;   /* crisp light -> github-light */
+        else resolved = 7;                             /* warm light  -> solarized-light */
+    }
+    *out = k_syntax_themes[resolved];
 }
 
 bool fly_syntax_self_test(void) {

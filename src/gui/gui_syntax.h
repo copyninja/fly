@@ -57,6 +57,27 @@ char *fly_diff_format_replace(const char *old_text, size_t old_len,
 bool fly_diff_apply_hunk(const char *file_path, const char *diff_text, size_t len,
                          int hunk_idx, bool reverse, char *err, size_t err_cap);
 
+/* High-contrast selectable syntax highlighting themes. */
+typedef struct fly_syntax_rgb {
+    uint8_t r, g, b;
+} fly_syntax_rgb_t;
+
+typedef struct fly_syntax_theme {
+    const char      *name;
+    bool             is_light;
+    fly_syntax_rgb_t plain;
+    fly_syntax_rgb_t keyword;
+    fly_syntax_rgb_t string;
+    fly_syntax_rgb_t comment;
+    fly_syntax_rgb_t number;
+    fly_syntax_rgb_t preproc;
+} fly_syntax_theme_t;
+
+int  fly_syntax_theme_count(void);
+const char *fly_syntax_theme_name(int idx);
+int  fly_syntax_theme_parse(const char *name); /* 0="auto" */
+void fly_syntax_resolve_theme(int idx, bool is_light, bool is_warm, fly_syntax_theme_t *out);
+
 bool fly_syntax_self_test(void);
 
 #endif /* FLY_GUI_SYNTAX_H */

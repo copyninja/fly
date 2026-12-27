@@ -746,6 +746,11 @@ fly_status_t fly_runtime_profile_use(fly_runtime_t *rt, const char *name) {
             rt->api_key = nullptr;
         }
     }
+    if (rt->store && rt->session.id[0]) {
+        (void)fly_store_session_set_model(rt->store, rt->session.id, rt->provider_buf, rt->model_buf);
+        snprintf(rt->session.model_provider, sizeof(rt->session.model_provider), "%s", rt->provider_buf);
+        snprintf(rt->session.model_id, sizeof(rt->session.model_id), "%s", rt->model_buf);
+    }
     return FLY_OK;
 }
 
@@ -934,6 +939,11 @@ fly_status_t fly_runtime_set_model(fly_runtime_t *rt, const char *provider, cons
     rt->agent.config.model.id = rt->model_buf;
     rt->agent.config.model.name = rt->model_buf;
     rt->agent.config.model.api = api;
+    if (rt->store && rt->session.id[0]) {
+        (void)fly_store_session_set_model(rt->store, rt->session.id, rt->provider_buf, rt->model_buf);
+        snprintf(rt->session.model_provider, sizeof(rt->session.model_provider), "%s", rt->provider_buf);
+        snprintf(rt->session.model_id, sizeof(rt->session.model_id), "%s", rt->model_buf);
+    }
     return FLY_OK;
 }
 
@@ -945,6 +955,10 @@ fly_status_t fly_runtime_set_thinking(fly_runtime_t *rt, const char *level_str) 
         return FLY_ERR_INVALID_ARG;
     }
     rt->agent.config.thinking_level = parse_thinking(level_str);
+    if (rt->store && rt->session.id[0]) {
+        (void)fly_store_session_set_thinking(rt->store, rt->session.id, level_str);
+        snprintf(rt->session.thinking_level, sizeof(rt->session.thinking_level), "%s", level_str);
+    }
     return FLY_OK;
 }
 
@@ -1225,6 +1239,11 @@ fly_status_t fly_runtime_new_session(fly_runtime_t *rt, const char *custom_id, c
     fly_session_record_t next = {};
     fly_status_t st = fly_store_session_create(rt->store, rt->cwd, custom_id, parent_id, &next);
     if (st != FLY_OK) return st;
+    if (rt->provider_buf[0] || rt->model_buf[0]) {
+        (void)fly_store_session_set_model(rt->store, next.id, rt->provider_buf, rt->model_buf);
+        snprintf(next.model_provider, sizeof(next.model_provider), "%s", rt->provider_buf);
+        snprintf(next.model_id, sizeof(next.model_id), "%s", rt->model_buf);
+    }
     rt->session = next;
     rt->last_entry_id[0] = '\0';
     memset(&rt->session_usage, 0, sizeof(rt->session_usage));
@@ -1247,6 +1266,32 @@ fly_status_t fly_runtime_switch_session(fly_runtime_t *rt, const char *session_i
             snprintf(rt->cwd, sizeof(rt->cwd), "%s", target.cwd);
             rt->tool_env.cwd = rt->cwd;
         }
+    }
+    /* Restore session-pinned model/provider (matching saved profile for base_url & key if present). */
+    if (target.model_provider[0] != '\0' || target.model_id[0] != '\0') {
+        bool matched_prof = false;
+        for (size_t pi = 0; pi < rt->profile_count; pi++) {
+            const fly_provider_profile_t *pp = &rt->profiles[pi];
+            if (target.model_provider[0] && target.model_id[0] &&
+                strcmp(pp->api, target.model_provider) == 0 && strcmp(pp->model, target.model_id) == 0) {
+                (void)fly_runtime_profile_use(rt, pp->name);
+                matched_prof = true;
+                break;
+            }
+        }
+        if (!matched_prof) {
+            if (target.model_provider[0]) snprintf(rt->provider_buf, sizeof(rt->provider_buf), "%s", target.model_provider);
+            if (target.model_id[0]) snprintf(rt->model_buf, sizeof(rt->model_buf), "%s", target.model_id);
+            const char *api = nullptr;
+            rt->agent.config.stream_fn = select_stream_fn(rt->provider_buf, &api);
+            rt->agent.config.model.provider = rt->provider_buf;
+            rt->agent.config.model.id = rt->model_buf;
+            rt->agent.config.model.name = rt->model_buf;
+            rt->agent.config.model.api = api;
+        }
+    }
+    if (target.thinking_level[0] != '\0') {
+        rt->agent.config.thinking_level = parse_thinking(target.thinking_level);
     }
     fly_agent_reset(&rt->agent);
     rt->agent.config.session_id = rt->session.id;

@@ -43,6 +43,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/title [custom name]` — summarize the session into a short title using the active LLM, or set a custom name (unnamed sessions also auto-title after 2 interactions)
 - `/theme [system|dark|light]` — follow OS appearance or lock dark/light mode (persisted in `~/.fly/config.toml`)
 - `/vibe [crisp|warm]` — switch between Crisp (Linear/Raycast cool slate) and Warm (Claude/Craft editorial) visual styles (persisted as `style` in `~/.fly/config.toml`)
+- `/syntax [name]` — choose a high-contrast syntax highlighting theme (`auto`, `tokyo-night`, `github-dark`, `dracula`, `gruvbox-dark`, `catppuccin-mocha`, `github-light`, `solarized-light`, `catppuccin-latte`, `gruvbox-light`; also selectable in `/config`)
 - `/clear` — clear visible blocks from the stream
 - `/model <provider> <model>` — switch active provider and model
 - `/providers` — list all saved named provider profiles
@@ -50,6 +51,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/models` — open the searchable Provider & Model Picker overlay (also click the top-bar `provider / model` pill) and fetch live `/v1/models` entries
 - `/changes` (or `/diff-ws`) — open the Workspace Changes git panel (Unstaged / Staged tabs, untracked files, Stage / Unstage / Stage All, per-hunk Revert, and Commit; refreshes asynchronously and auto-updates after `edit`/`write`/`bash`)
 - `/tree` — render a visual pan/zoom DAG of recent sessions and forks from SQLite
+- `/find` — open Find-in-Session bar (`Cmd+Shift+F`) to highlight and jump between matching blocks in the active conversation
 - `/stats` — display session token/cost stats (with local fallback pricing when omitted) plus a native bar chart of SQLite token usage by model
 - `/queue <prompt>` — queue a follow-up prompt to run automatically after the current streaming turn finishes (also click `Queue` next to `Stop`)
 - `/skills` — discover `SKILL.md` skills in `~/.fly/skills/` and `.fly/skills/`
@@ -66,6 +68,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `Cmd+K` — open Command Palette
 - `Cmd+1`–`Cmd+4` — switch to 2x2 session pane 1–4 (opens 2x2 grid if single view)
 - `Cmd+F` — open sidebar and focus SQLite FTS5 search
+- `Cmd+Shift+F` — open inline Find-in-Session bar (`Enter`/`Down` next, `Shift+Enter`/`Up` prev, `Esc` close)
 - `Cmd+N` — start a new SQLite session
 - `Cmd+A` — select all in active input (or select active block if prompt is empty)
 - `Cmd+C` / `Cmd+X` / `Cmd+V` — copy / cut / paste (exact selection slice supported in stream and inputs)

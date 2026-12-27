@@ -3,7 +3,7 @@
 All persistent user data lives under `~/.fly/`:
 
 - `~/.fly/config.toml` — provider, model, base URL, thinking level, web tool backends, and optional `stdio_tools`
-- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions`, `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, and `favorites`
+- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, and `favorites`
 - `~/.fly/last_export_dir` — remembered folder for `/export` (defaults to launch directory, then `$HOME`)
 - `~/.fly/last_cwd` — remembered workspace folder when `fly.app` is launched from Finder (`cwd = "/"`)
 
@@ -16,6 +16,7 @@ base_url         = ""                   # e.g. http://127.0.0.1:1235/v1 for LM S
 thinking_level   = "medium"             # off | minimal | low | medium | high | xhigh | max
 theme            = "system"             # system | dark | light
 style            = "crisp"              # crisp (Linear/Raycast) | warm (Claude/Craft editorial)
+syntax_theme     = "auto"               # auto | tokyo-night | github-dark | dracula | gruvbox-dark | catppuccin-mocha | github-light | solarized-light | catppuccin-latte | gruvbox-light
 reduced_motion   = false                # disable pulsing animations
 tool_mode        = "auto"               # auto | ask | readonly
 tool_allow       = ""                   # optional CSV globs (e.g. "bash:git status,web_*")

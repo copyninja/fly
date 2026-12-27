@@ -1,0 +1,490 @@
+#ifndef FLY_GUI_INTERNAL_H
+#define FLY_GUI_INTERNAL_H
+
+#include "fly/runtime.h"
+#include "fly/store.h"
+
+#include "gui_blocks.h"
+#include "gui_clay.h"
+#include "gui_find.h"
+#include "gui_git.h"
+#include "gui_gpu.h"
+#include "gui_svg.h"
+#include "gui_text.h"
+#include "gui_widgets.h"
+
+#include <SDL3/SDL.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef enum : uint32_t {
+    VIZ_PERF_CHART = 1,
+    VIZ_FLOW_GRAPH = 2,
+    VIZ_BLOCK_CHART = 3,
+    VIZ_BLOCK_GRAPH = 4,
+    VIZ_WIDGET_SPARK = 5,
+    VIZ_BLOB_IMAGE = 6,
+    VIZ_UI_ICON = 7,
+} fly_viz_kind_t;
+
+typedef struct fly_viz_tag {
+    fly_viz_kind_t kind;
+    void          *ptr;
+    fly_rgba_t     tint;
+} fly_viz_tag_t;
+
+typedef struct str_arena {
+    char  *buf;
+    size_t len;
+    size_t cap;
+} str_arena_t;
+
+static inline void str_arena_reset(str_arena_t *a) {
+    a->len = 0;
+}
+
+static inline void str_arena_free(str_arena_t *a) {
+    free(a->buf);
+    a->buf = nullptr;
+    a->len = 0;
+    a->cap = 0;
+}
+
+static inline Clay_String str_arena_put(str_arena_t *a, const char *s, size_t n) {
+    if (n == 0) return (Clay_String){ .isStaticallyAllocated = false, .length = 0, .chars = "" };
+    if (a->len + n + 1 > a->cap) {
+        size_t ncap = (a->cap == 0) ? 16384 : a->cap * 2;
+        while (ncap < a->len + n + 1) ncap *= 2;
+        char *nb = (char *)realloc(a->buf, ncap);
+        if (!nb) return (Clay_String){ .isStaticallyAllocated = false, .length = 0, .chars = "" };
+        a->buf = nb;
+        a->cap = ncap;
+    }
+    char *dst = a->buf + a->len;
+    memcpy(dst, s, n);
+    dst[n] = '\0';
+    a->len += n + 1;
+    return (Clay_String){ .isStaticallyAllocated = false, .length = (int32_t)n, .chars = dst };
+}
+
+static inline Clay_String str_arena_cstr(str_arena_t *a, const char *s) {
+    return str_arena_put(a, s ? s : "", s ? strlen(s) : 0);
+}
+
+/* ------------------------------------------------------------------------- */
+
+typedef enum : uint8_t {
+    UI_EV_TEXT_DELTA = 0,
+    UI_EV_THINKING_DELTA,
+    UI_EV_TOOL_START,
+    UI_EV_TOOL_UPDATE,
+    UI_EV_TOOL_END,
+    UI_EV_ERROR,
+    UI_EV_RUN_DONE,
+    UI_EV_WIDGET,
+    UI_EV_CHART,
+    UI_EV_EXPORT_DIR,
+    UI_EV_WORKSPACE_DIR,
+    UI_EV_SESSION_TITLE,
+    UI_EV_APPROVAL_REQ,
+    UI_EV_QUAD_TEXT,
+    UI_EV_QUAD_DONE,
+    UI_EV_MODELS_DONE,
+    UI_EV_CHANGES_DONE,
+} ui_ev_kind_t;
+
+typedef struct ui_ev {
+    ui_ev_kind_t kind;
+    bool         is_error;
+    char         name[128];
+    char        *text;
+} ui_ev_t;
+
+typedef struct ui_ev_queue {
+    pthread_mutex_t mu;
+    ui_ev_t        *items;
+    size_t          count;
+    size_t          cap;
+    uint32_t        sdl_ev_type;
+} ui_ev_queue_t;
+
+/* ------------------------------------------------------------------------- */
+/* Workspace state.                                                          */
+/* ------------------------------------------------------------------------- */
+
+typedef enum : uint8_t {
+    FOCUS_COMPOSER = 0,
+    FOCUS_SEARCH,
+    FOCUS_PALETTE,
+    FOCUS_MODELS,
+    FOCUS_CFG_MODEL,
+    FOCUS_CFG_AUX,
+    FOCUS_CFG_URL,
+    FOCUS_CFG_KEY,
+    FOCUS_CFG_NAME,
+    FOCUS_CFG_MCP,
+    FOCUS_EXP_DIR,
+    FOCUS_EXP_NAME,
+    FOCUS_RENAME,
+    FOCUS_GIT_COMMIT,
+    FOCUS_FIND,
+} focus_target_t;
+
+typedef struct history_vec {
+    char  **items;
+    size_t  count;
+    size_t  cap;
+    int     cursor;
+} history_vec_t;
+
+typedef struct scrollbar_info {
+    Clay_ElementId id;
+    bool           visible;
+    float          track_x, track_y, track_h;
+    float          thumb_y, thumb_h;
+    float          max_scroll;
+} scrollbar_info_t;
+
+typedef struct sel_line_rec {
+    uint32_t block_id;
+    size_t   line_start;
+    size_t   line_end;
+    uint16_t font_id;
+    uint16_t font_size;
+    float    x, y, w, h;
+} sel_line_rec_t;
+
+typedef struct link_hit {
+    bool is_url;
+    char target[1024];
+} link_hit_t;
+
+typedef struct gui_app {
+    fly_runtime_t        *rt;
+    fly_text_engine_t     te;
+    fly_gpu_t             gpu;
+    fly_clay_ctx_t        clay;
+    str_arena_t           sarena;
+    fly_block_stream_t    blocks;
+    ui_ev_queue_t         evq;
+
+    /* Streaming / worker thread */
+    pthread_t             worker;
+    bool                  worker_active;
+    bool                  is_streaming;
+    char                 *pending_prompt;
+    uint32_t              active_prose_id;
+    uint32_t              active_think_id;
+    uint32_t              active_tool_id;
+    char                  status_msg[160];
+
+    /* Background LLM session title summarization */
+    pthread_t             title_worker;
+    bool                  title_worker_active;
+    fly_cancel_t          title_cancel;
+    bool                  title_cancel_init;
+    char                  title_requested_sid[64];
+
+    /* Pending edit tool capture (for actionable unified diffs) */
+    char                  pending_edit_path[512];
+    char                 *pending_edit_old;
+    char                 *pending_edit_new;
+
+    /* Sidebar: SQLite sessions & FTS5 search (lazy paginated loading) */
+    bool                  show_sidebar;
+    fly_session_record_t *sessions;
+    size_t                session_count;
+    size_t                session_total;
+    size_t                session_limit;
+    fly_fts_hit_t        *fts_hits;
+    size_t                fts_count;
+    char                  search_buf[256];
+    size_t                search_len;
+    size_t                search_caret;
+
+    /* Composer (Indic-safe grapheme cluster caret + IME) */
+    char                  input_buf[4096];
+    size_t                input_len;
+    size_t                input_caret;
+    float                 composer_scroll_y;
+    char                  ime_preedit[256];
+    focus_target_t        focus;
+    history_vec_t         history;
+
+    /* Input field selection & kill-ring (Cmd+A, Shift+arrows, Ctrl+K/U/W/Y) */
+    bool                  input_sel_active;
+    size_t                input_sel_anchor;
+    focus_target_t        input_sel_focus;
+    char                  kill_buf[4096];
+    size_t                kill_len;
+
+    /* Scroll / layout / UI */
+    float                 stream_scroll_y;
+    bool                  auto_scroll;
+    scrollbar_info_t      scrollbars[3]; /* 0=Stream, 1=Sidebar, 2=ArtifactDrawer */
+    int                   drag_scroll_idx;
+    float                 drag_scroll_grab_y;
+    int                   win_w, win_h;
+    float                 dpi;
+    uint64_t              frames;
+    char                  thinking_label[32];
+    fly_widget_node_t    *dragging_slider;
+
+    /* Character-range mouse drag selection */
+    sel_line_rec_t       *sel_lines;
+    size_t                sel_line_count;
+    size_t                sel_line_cap;
+    bool                  sel_active;
+    bool                  sel_dragging;
+    uint32_t              sel_block_id;
+    size_t                sel_start_byte;
+    size_t                sel_end_byte;
+    float                 mouse_down_x;
+    float                 mouse_down_y;
+
+    /* Clickable markdown & inline-code links (URLs & existing file paths) */
+    link_hit_t            link_hits[256];
+    size_t                link_hit_count;
+
+    /* G4: Blinking SDF caret */
+    bool                  caret_visible;
+    uint64_t              caret_last_ms;
+    bool                  window_focused;
+
+    /* Streaming telemetry (elapsed + approx tok/s) & follow-up prompt queue */
+    uint64_t              stream_start_ms;
+    size_t                stream_chars;
+    char                 *prompt_queue[16];
+    size_t                prompt_queue_len;
+    char                 *q_prompt_queue[4][8];
+    size_t                q_queue_len[4];
+
+    /* G4: Pinned split Artifact Drawer (0=pinned block, 1=Tour, 2=Workspace git changes) */
+    bool                  show_drawer;
+    int                   drawer_mode;
+    uint32_t              pinned_block_id;
+    size_t                tour_active_idx;
+    uint32_t              tour_done_mask;
+    fly_git_changes_t     git_changes;
+    bool                  git_show_staged;
+    char                  git_commit_buf[256];
+    size_t                git_commit_len;
+    size_t                git_commit_caret;
+    int8_t                changes_hunk_state[64];
+    char                  changes_msg[160];
+    /* Non-blocking background git diff refresh worker */
+    pthread_t             changes_worker;
+    bool                  changes_worker_active;
+    bool                  changes_loading;
+    pthread_mutex_t       changes_mu;
+    bool                  changes_mu_init;
+    fly_git_changes_t     pending_git_changes;
+
+    /* Searchable Provider & Model Picker Overlay (TopBar pill & /models) */
+    bool                  show_models;
+    char                  models_filter[128];
+    size_t                models_filter_len;
+    size_t                models_filter_caret;
+    int                   models_sel;
+    char                **models_list;
+    size_t                models_count;
+    char                  models_msg[128];
+    /* Non-blocking background /v1/models fetch worker */
+    pthread_t             models_worker;
+    bool                  models_worker_active;
+    bool                  models_loading;
+    pthread_mutex_t       models_mu;
+    bool                  models_mu_init;
+    char                **pending_models_list;
+    size_t                pending_models_count;
+    char                  pending_models_msg[128];
+    /* True tree-branch Edit target (forks strictly before this user text on submit) */
+    char                  edit_fork_text[4096];
+
+    /* G4: Cmd+K Command Palette */
+    bool                  show_palette;
+    char                  palette_buf[256];
+    size_t                palette_len;
+    size_t                palette_caret;
+    int                   palette_sel;
+
+    /* Slash command autocomplete popup (triggered by leading '/' in ComposerBox) */
+    int                   slash_sel;
+    bool                  slash_dismissed;
+
+    /* #1 UX: Settings / Auth modal (/config) + selected block for Cmd+C */
+    bool                  show_config;
+    int                   cfg_provider_idx;
+    char                  cfg_name[64];
+    size_t                cfg_name_len;
+    size_t                cfg_name_caret;
+    char                  cfg_model[256];
+    size_t                cfg_model_len;
+    size_t                cfg_model_caret;
+    char                  cfg_aux[256];
+    size_t                cfg_aux_len;
+    size_t                cfg_aux_caret;
+    char                  cfg_url[512];
+    size_t                cfg_url_len;
+    size_t                cfg_url_caret;
+    char                  cfg_key[256];
+    size_t                cfg_key_len;
+    size_t                cfg_key_caret;
+    char                  cfg_mcp_cmd[512];
+    size_t                cfg_mcp_cmd_len;
+    size_t                cfg_mcp_cmd_caret;
+    uint32_t              selected_block_id;
+
+    /* Interactive /export modal (format, directory picker, rename file) */
+    SDL_Window           *window;
+    char                  launch_cwd[512];
+    bool                  show_export;
+    int                   exp_fmt_idx; /* 0=markdown, 1=html, 2=json */
+    char                  exp_dir[512];
+    size_t                exp_dir_len;
+    size_t                exp_dir_caret;
+    char                  exp_name[256];
+    size_t                exp_name_len;
+    size_t                exp_name_caret;
+
+    /* Favorites (/favorites reverse-chronological summary page) */
+    bool                   show_favorites;
+    fly_favorite_record_t *favorites;
+    size_t                 favorite_count;
+    uint32_t               scroll_to_block_id;
+
+    /* Native cursors, resizable splitters, right-click context menu & NanoSVG UI icons */
+    SDL_Cursor            *cur_arrow;
+    SDL_Cursor            *cur_ibeam;
+    SDL_Cursor            *cur_hand;
+    SDL_Cursor            *cur_ew;
+    SDL_Cursor            *cur_active;
+    float                  sidebar_w;
+    float                  drawer_w;
+    int                    drag_split_idx; /* -1=none, 0=sidebar, 1=drawer */
+    int                    hover_split_idx;
+    bool                   show_ctx_menu;
+    uint32_t               ctx_block_id;
+    float                  ctx_x;
+    float                  ctx_y;
+    /* Sidebar session context menu (Rename / Delete / Fork) + Rename modal */
+    bool                   show_sess_ctx;
+    char                   sess_ctx_id[64];
+    float                  sess_ctx_x;
+    float                  sess_ctx_y;
+    bool                   show_rename;
+    char                   rename_sid[64];
+    char                   rename_buf[256];
+    size_t                 rename_len;
+    size_t                 rename_caret;
+    /* 2x2 multi-session split grid (each quadrant supports an independent parallel worker!) */
+    bool                   grid_2x2;
+    int                    grid_active;
+    char                   grid_sids[4][64];
+    fly_block_stream_t     grid_blocks[4];
+    struct {
+        struct gui_app    *app;
+        int                slot;
+        pthread_t          thread;
+        bool               active;
+        bool               running;
+        bool               abort_req;
+        char               session_id[64];
+        char               db_path[1024];
+        char               cwd[1024];
+        char               provider[128];
+        char               model_id[256];
+        char               base_url[1024];
+        char              *api_key;
+        char              *prompt;
+        uint32_t           prose_blk_id;
+        pthread_mutex_t    mu;
+        bool               mu_init;
+        fly_runtime_t     *live_rt;
+    } qworkers[4];
+    SDL_GPUTexture        *ui_icons[FLY_ICON_COUNT];
+
+    /* Multimodal vision pending attachments (sent with next prompt) */
+    char                   pending_img_names[4][64];
+    char                   pending_img_mimes[4][32];
+    char                  *pending_img_b64[4];
+    size_t                 pending_img_count;
+    fly_image_attachment_t worker_imgs[4];
+    size_t                 worker_img_count;
+
+    /* Theme support: 0=system, 1=dark, 2=light */
+    int                    theme_mode;
+    int                    cfg_theme_mode;
+    int                    style_vibe;     /* 0=crisp (Linear/Raycast), 1=warm (Claude/Craft) */
+    int                    cfg_style_vibe;
+    int                    syntax_theme;   /* 0=auto, 1..9 popular high-contrast themes */
+    int                    cfg_syntax_theme;
+    bool                   theme_is_light;
+
+    /* Sprint 3: tool approval gate (auto/ask/readonly) & @file mention popup */
+    pthread_mutex_t        approval_mu;
+    pthread_cond_t         approval_cv;
+    bool                   approval_sync_init;
+    bool                   show_approval;
+    bool                   approval_decided;
+    bool                   approval_allow;
+    char                   approval_tool[64];
+    char                   approval_args[512];
+    int                    file_pop_sel;
+    bool                   file_pop_dismissed;
+    gui_find_state_t       find;
+} gui_app_t;
+
+
+
+typedef struct gui_theme {
+    Clay_Color bg, sidebar_bg, card, card_hi, user_bg, err_bg;
+    Clay_Color border, accent, accent_bg, green, amber, red, text_hi, text_dim;
+} gui_theme_t;
+
+typedef struct slash_item {
+    char cmd[64];
+    char usage[96];
+    char desc[128];
+    char badge[24];
+    bool needs_args;
+} slash_item_t;
+
+typedef struct palette_item {
+    char label[96];
+    char hint[64];
+    char cmd[128];
+} palette_item_t;
+
+typedef struct model_pick_item {
+    bool is_profile;
+    char label[256];
+    char hint[64];
+    char target[256];
+} model_pick_item_t;
+
+extern fly_viz_tag_t g_blk_viz_tags[64];
+extern size_t        g_blk_viz_tag_count;
+
+void emit_ui_icon(gui_app_t *app, fly_ui_icon_id_t id, float sz, Clay_Color c);
+void emit_wrapped_text(gui_app_t *app, const char *text, size_t len,
+                       uint16_t font_id, uint16_t font_size, float max_w, Clay_Color color);
+void emit_diff_lines(gui_app_t *app, const char *text, size_t len, float max_w);
+void emit_widget_node(gui_app_t *app, uint32_t blk_id, fly_widget_node_t *wn, float max_w);
+
+int  collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t *out, int max_items);
+int  collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items);
+int  collect_model_pick_items(const gui_app_t *app, model_pick_item_t *out, int max_items);
+int  collect_at_files(const gui_app_t *app, const char *query, char out[][128], int max_items);
+bool slash_menu_active(const gui_app_t *app);
+bool file_menu_active(const gui_app_t *app);
+int  find_at_mention_start(const char *buf, size_t caret, char *out_query, size_t qcap);
+
+void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h);
+void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner_w);
+
+#endif /* FLY_GUI_INTERNAL_H */

@@ -116,6 +116,8 @@ void                       fly_store_close(fly_store_t *store);
 [[nodiscard]] fly_status_t fly_store_session_set_leaf(fly_store_t *store, const char *session_id, const char *leaf_id);
 [[nodiscard]] fly_status_t fly_store_session_set_name(fly_store_t *store, const char *session_id, const char *name);
 [[nodiscard]] fly_status_t fly_store_session_set_cwd(fly_store_t *store, const char *session_id, const char *cwd);
+[[nodiscard]] fly_status_t fly_store_session_set_model(fly_store_t *store, const char *session_id, const char *provider, const char *model_id);
+[[nodiscard]] fly_status_t fly_store_session_set_thinking(fly_store_t *store, const char *session_id, const char *thinking_level);
 [[nodiscard]] fly_status_t fly_store_session_delete(fly_store_t *store, const char *session_id);
 
 /* Entries & tree projection (honors latest compaction + context_edit). */
