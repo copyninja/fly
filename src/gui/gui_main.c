@@ -8457,12 +8457,13 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             input_sel_clear(&app);
                         }
                     } else if (app.show_config) {
-                        static const struct { const char *name; int api; const char *url; const char *model; } k_pre[5] = {
+                        static const struct { const char *name; int api; const char *url; const char *model; } k_pre[6] = {
                             { "openai",     1, "https://api.openai.com/v1",                        "gpt-4o" },
                             { "openrouter", 1, "https://openrouter.ai/api/v1",                     "openai/gpt-4o-mini" },
                             { "ollama",     1, "http://127.0.0.1:11434/v1",                        "llama3.2" },
                             { "lmstudio",   1, "http://127.0.0.1:1235/v1",                         "local-model" },
                             { "gemini",     1, "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash" },
+                            { "unsloth",    1, "http://127.0.0.1:8888/v1",                         "local-model" },
                         };
                         for (size_t pi = 0; pi < app.rt->profile_count && pi < 6; pi++) {
                             if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgSaved"), (uint32_t)pi))) {
@@ -8502,7 +8503,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.cfg_name[0] = '\0'; app.cfg_name_len = 0; app.cfg_name_caret = 0;
                             snprintf(app.status_msg, sizeof(app.status_msg), "Deleted provider profile");
                         }
-                        for (int i = 0; i < 5; i++) {
+                        for (int i = 0; i < 6; i++) {
                             if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgPreset"), (uint32_t)i))) {
                                 snprintf(app.cfg_name, sizeof(app.cfg_name), "%s", k_pre[i].name);
                                 app.cfg_name_len = strlen(app.cfg_name); app.cfg_name_caret = app.cfg_name_len;

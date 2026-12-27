@@ -253,8 +253,8 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                 }
                 CLAY_TEXT(CLAY_STRING("Quick Presets"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
                 CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6 } }) {
-                    static const char *const k_presets[5] = { "OpenAI", "OpenRouter", "Ollama", "LM Studio", "Gemini" };
-                    for (int i = 0; i < 5; i++) {
+                    static const char *const k_presets[6] = { "OpenAI", "OpenRouter", "Ollama", "LM Studio", "Gemini", "Unsloth" };
+                    for (int i = 0; i < 6; i++) {
                         CLAY({
                             .id = CLAY_IDI("CfgPreset", (uint32_t)i),
                             .layout = { .padding = { 8, 8, 3, 3 } },
