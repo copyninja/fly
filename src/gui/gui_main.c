@@ -5,6 +5,7 @@
 #include "fly/runtime.h"
 #include "fly/store.h"
 
+#include "../core/rebuild.h"
 #include "gui_blocks.h"
 #include "gui_clay.h"
 #include "gui_docx.h"
@@ -28,6 +29,9 @@
 #include "gui_widgets.h"
 
 #include <SDL3/SDL.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <dirent.h>
 #include <math.h>
 #include <pthread.h>
@@ -1505,6 +1509,183 @@ int collect_cfg_model_matches(const gui_app_t *app, const char *q, char out[][25
     return n;
 }
 
+static bool get_reload_file_path(const char *name, char *out, size_t cap) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0] || !name || !out || cap < 32) return false;
+    int n = snprintf(out, cap, "%s/.fly/%s", home, name);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool get_current_exe_path(char *out, size_t cap) {
+    if (!out || cap < 16) return false;
+    out[0] = '\0';
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)cap;
+    if (_NSGetExecutablePath(out, &sz) == 0) {
+        char resolved[4096];
+        if (realpath(out, resolved) != nullptr) snprintf(out, cap, "%s", resolved);
+        return out[0] != '\0';
+    }
+#elif defined(__linux__)
+    ssize_t rl = readlink("/proc/self/exe", out, cap - 1);
+    if (rl > 0) { out[rl] = '\0'; return true; }
+#endif
+    return false;
+}
+
+static void write_toml_escaped(FILE *fp, const char *key, const char *val);
+
+static bool save_reload_state(const gui_app_t *app) {
+    char path[1080], tmp[1100];
+    if (!app || !get_reload_file_path("reload_state.toml", path, sizeof(path))) return false;
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char dir[1024];
+        snprintf(dir, sizeof(dir), "%s/.fly", home);
+        (void)mkdir(dir, 0700);
+    }
+    snprintf(tmp, sizeof(tmp), "%s.new", path);
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return false;
+    write_toml_escaped(fp, "session_id", app->rt ? app->rt->session.id : "");
+    write_toml_escaped(fp, "cwd", app->rt ? app->rt->cwd : "");
+    fprintf(fp, "grid_2x2 = %s\n", app->grid_2x2 ? "true" : "false");
+    fprintf(fp, "grid_active = %d\n", app->grid_active);
+    for (int s = 0; s < 4; s++) {
+        char k[32];
+        snprintf(k, sizeof(k), "grid_sid_%d", s);
+        write_toml_escaped(fp, k, app->grid_sids[s]);
+    }
+    fprintf(fp, "show_sidebar = %s\n", app->show_sidebar ? "true" : "false");
+    fprintf(fp, "show_drawer = %s\n", app->show_drawer ? "true" : "false");
+    fprintf(fp, "drawer_mode = %d\n", app->drawer_mode);
+    fprintf(fp, "drawer_max = %s\n", app->drawer_max ? "true" : "false");
+    fprintf(fp, "show_config = %s\n", app->show_config ? "true" : "false");
+    fprintf(fp, "cfg_tab = %d\n", app->cfg_tab);
+    write_toml_escaped(fp, "input_buf", app->input_buf);
+    fprintf(fp, "input_caret = %zu\n", app->input_caret);
+    fprintf(fp, "reloaded_ms = %lld\n", (long long)fly_now_ms());
+    if (fclose(fp) != 0) { (void)remove(tmp); return false; }
+    (void)chmod(tmp, 0600);
+    if (rename(tmp, path) != 0) { (void)remove(tmp); return false; }
+    return true;
+}
+
+static void open_session_in_ui(gui_app_t *app, const char *sid);
+static void grid_refresh_slot(gui_app_t *app, int slot);
+static bool any_quad_running(const gui_app_t *app);
+
+static bool restore_reload_state(gui_app_t *app) {
+    char path[1080];
+    if (!app || !get_reload_file_path("reload_state.toml", path, sizeof(path))) return false;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+
+    fly_toml_doc_t doc = { 0 };
+    char err[128] = { 0 };
+    fly_status_t pst = fly_toml_parse_file(&doc, path, err, sizeof(err));
+    (void)remove(path); /* Consume immediately so future normal launches start fresh. */
+    if (pst != FLY_OK) {
+        fly_toml_destroy(&doc);
+        return false;
+    }
+
+    const char *sid = fly_toml_get_str(&doc, "session_id", "");
+    if (sid && sid[0]) open_session_in_ui(app, sid);
+    app->grid_2x2 = fly_toml_get_bool(&doc, "grid_2x2", false);
+    int ga = (int)fly_toml_get_int(&doc, "grid_active", 0);
+    app->grid_active = (ga >= 0 && ga < 4) ? ga : 0;
+    for (int s = 0; s < 4; s++) {
+        char k[32];
+        snprintf(k, sizeof(k), "grid_sid_%d", s);
+        const char *gs = fly_toml_get_str(&doc, k, "");
+        snprintf(app->grid_sids[s], sizeof(app->grid_sids[s]), "%s", gs ? gs : "");
+        if (app->grid_2x2 && app->grid_sids[s][0]) grid_refresh_slot(app, s);
+    }
+    app->show_sidebar = fly_toml_get_bool(&doc, "show_sidebar", false);
+    app->show_drawer  = fly_toml_get_bool(&doc, "show_drawer", false);
+    app->drawer_mode  = (int)fly_toml_get_int(&doc, "drawer_mode", 0);
+    app->drawer_max   = fly_toml_get_bool(&doc, "drawer_max", false);
+    app->show_config  = fly_toml_get_bool(&doc, "show_config", false);
+    app->cfg_tab      = (int)fly_toml_get_int(&doc, "cfg_tab", 0);
+    const char *ib = fly_toml_get_str(&doc, "input_buf", "");
+    if (ib && ib[0]) {
+        snprintf(app->input_buf, sizeof(app->input_buf), "%s", ib);
+        app->input_len = strlen(app->input_buf);
+        size_t ic = (size_t)fly_toml_get_int(&doc, "input_caret", (int64_t)app->input_len);
+        app->input_caret = (ic <= app->input_len) ? ic : app->input_len;
+    }
+    fly_toml_destroy(&doc);
+    snprintf(app->status_msg, sizeof(app->status_msg), "Hot-reloaded cleanly");
+    FLY_LOGI("reload", "restored UI state session=%.12s grid=%d drawer=%d",
+             app->rt ? app->rt->session.id : "", app->grid_2x2 ? 1 : 0, app->show_drawer ? 1 : 0);
+    return true;
+}
+
+typedef struct async_reload_job {
+    gui_app_t *app;
+    char       exe_path[4096];
+    char       log_path[1080];
+} async_reload_job_t;
+
+static void *reload_worker_main(void *arg) {
+    async_reload_job_t *job = (async_reload_job_t *)arg;
+    gui_app_t *app = job->app;
+    uint64_t t0 = fly_monotonic_ms();
+    fly_rebuild_opts_t ro = {
+        .exe_path = job->exe_path[0] ? job->exe_path : nullptr,
+        .out_path = job->exe_path[0] ? job->exe_path : nullptr,
+        .log_path = job->log_path[0] ? job->log_path : nullptr,
+        .run_self_test = true,
+    };
+    FLY_LOGI("reload", "rebuilding %s (with --gui-self-test)", job->exe_path[0] ? job->exe_path : "default");
+    fly_status_t st = fly_rebuild_run(&ro);
+    uint32_t ms = (uint32_t)(fly_monotonic_ms() - t0);
+
+    char msg[1600] = { 0 };
+    if (st == FLY_OK) {
+        snprintf(msg, sizeof(msg), "Rebuilt & verified in %.1fs", (double)ms / 1000.0);
+        FLY_LOGI("reload", "%s", msg);
+    } else {
+        /* Read tail of reload.log so compiler/test errors surface straight in the stream. */
+        FILE *lf = job->log_path[0] ? fopen(job->log_path, "rb") : nullptr;
+        if (lf) {
+            if (fseek(lf, 0, SEEK_END) == 0) {
+                long sz = ftell(lf);
+                long off = (sz > 1200) ? (sz - 1200) : 0;
+                (void)fseek(lf, off, SEEK_SET);
+                size_t got = fread(msg, 1, sizeof(msg) - 1, lf);
+                msg[got] = '\0';
+            }
+            fclose(lf);
+        }
+        if (!msg[0]) snprintf(msg, sizeof(msg), "Rebuild failed (%s) — previous build still running", fly_status_str(st));
+        FLY_LOGE("reload", "failed after %.1fs: %s", (double)ms / 1000.0, fly_status_str(st));
+    }
+    free(job);
+    ui_ev_push(&app->evq, UI_EV_RELOAD_DONE, st == FLY_OK ? "ok" : "err", msg, st != FLY_OK);
+    return nullptr;
+}
+
+static void start_hot_reload(gui_app_t *app) {
+    if (!app || app->reload_running) return;
+    async_reload_job_t *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->app = app;
+    (void)get_current_exe_path(job->exe_path, sizeof(job->exe_path));
+    (void)get_reload_file_path("reload.log", job->log_path, sizeof(job->log_path));
+    app->reload_running = true;
+    app->reload_when_idle = false;
+    snprintf(app->status_msg, sizeof(app->status_msg), "Rebuilding fly...");
+    if (pthread_create(&app->reload_worker, nullptr, reload_worker_main, job) == 0) {
+        app->reload_worker_active = true;
+    } else {
+        free(job);
+        app->reload_running = false;
+        snprintf(app->status_msg, sizeof(app->status_msg), "Failed to spawn reload worker");
+    }
+}
+
 static void start_models_fetch(gui_app_t *app, const char *provider, const char *base_url, const char *api_key) {
     if (!app || app->models_loading) return;
     async_models_job_t *job = calloc(1, sizeof(*job));
@@ -2450,6 +2631,7 @@ static void handle_menu_action(gui_app_t *app, fly_menu_action_t action) {
         case FLY_MENU_VIBE_CRISP:       submit_prompt(app, "/vibe crisp"); break;
         case FLY_MENU_VIBE_WARM:        submit_prompt(app, "/vibe warm"); break;
         case FLY_MENU_DEBUG_LOGS:       submit_prompt(app, "/logs"); break;
+        case FLY_MENU_HOT_RELOAD:       submit_prompt(app, "/reload"); break;
         case FLY_MENU_MODELS:           submit_prompt(app, "/models"); break;
         case FLY_MENU_COMPACT:          submit_prompt(app, "/compact"); break;
         case FLY_MENU_TITLE:            submit_prompt(app, "/title"); break;
@@ -2737,6 +2919,28 @@ static void drain_agent_events(gui_app_t *app) {
                 snprintf(app->model_test_msg, sizeof(app->model_test_msg), "%s", e->text ? e->text : (e->is_error ? "Failed" : "OK"));
                 snprintf(app->status_msg, sizeof(app->status_msg), "%s", e->is_error ? "Model test failed" : "Model test OK");
                 break;
+            case UI_EV_RELOAD_DONE:
+                if (app->reload_worker_active) {
+                    pthread_join(app->reload_worker, nullptr);
+                    app->reload_worker_active = false;
+                }
+                app->reload_running = false;
+                if (e->is_error) {
+                    fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Hot Reload Failed",
+                                    e->text ? e->text : "Build failed — existing binary untouched", false);
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Reload failed — see error block / /logs");
+                    app->auto_scroll = true;
+                } else if (app->is_streaming || any_quad_running(app)) {
+                    app->reload_when_idle = true;
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Build ready — reloading when turn finishes");
+                } else {
+                    if (save_reload_state(app)) {
+                        app->pending_exec_restart = true;
+                    } else {
+                        snprintf(app->status_msg, sizeof(app->status_msg), "Rebuilt — restart app to apply");
+                    }
+                }
+                break;
             case UI_EV_MENU_ACTION:
 #ifdef __APPLE__
                 handle_menu_action(app, (fly_menu_action_t)strtoul(e->name, nullptr, 10));
@@ -2829,6 +3033,9 @@ static void drain_agent_events(gui_app_t *app) {
                         launch_single_prompt(app, next_p);
                         free(next_p);
                     }
+                } else if (app->reload_when_idle) {
+                    app->reload_when_idle = false;
+                    if (save_reload_state(app)) app->pending_exec_restart = true;
                 }
                 break;
         }
@@ -3759,6 +3966,10 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             app->focus = FOCUS_PALETTE;
             app->palette_sel = 0;
         }
+        return;
+    }
+    if (strcmp(raw, "/reload") == 0) {
+        start_hot_reload(app);
         return;
     }
     if (strcmp(raw, "/logs") == 0 || strcmp(raw, "/debug") == 0) {
@@ -5694,6 +5905,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/lsp",             "/lsp",                           "Show connected LSP servers & status",        "code",    false },
         { "/guardrails",      "/guardrails",                    "Show active bash/path/secret guardrails",    "safety",  false },
         { "/logs",            "/logs",                          "Open live slide-out Debug Logs drawer",      "debug",   false },
+        { "/reload",          "/reload",                        "Rebuild, self-test & hot-restart fly",       "dev",     false },
         { "/changes",        "/changes",                       "Git staging, hunks & commit panel",          "git",     false },
         { "/tree",           "/tree",                          "Visual DAG of session branches & forks",     "session", false },
         { "/sessions",       "/sessions [bar]",                "Switch sessions via Cmd+K (or toggle bar)",  "session", false },
@@ -5807,6 +6019,7 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Connected LSP Servers",           "/lsp",     "/lsp" },
         { "Active Guardrails Rules",         "/guardrails", "/guardrails" },
         { "Open Debug Logs Drawer",          "/logs",       "/logs" },
+        { "Hot Reload & Rebuild (fly)",      "/reload",     "/reload" },
         { "Delete Current Session",          "/delete-session", "/delete-session" },
         { "Toggle 2x2 Session Split",        "/split",   "/split" },
         { "Clear Visible Blocks",            "/clear",   "/clear" },
@@ -8136,8 +8349,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     refresh_sessions(&app);
     refresh_favorites(&app);
 
-    /* Load existing entries if opened with --continue or --session. */
-    if (rt->session.leaf_id[0] != '\0') {
+    /* Load existing entries if opened with --continue or --session, or restore hot-reload snapshot. */
+    if (!restore_reload_state(&app) && rt->session.leaf_id[0] != '\0') {
         load_session_blocks(&app, rt->session.id);
     }
 
@@ -8152,6 +8365,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     while (running) {
         if (dirty) {
             drain_agent_events(&app);
+            if (app.pending_exec_restart) { running = false; break; }
             SDL_GetWindowSize(window, &app.win_w, &app.win_h);
             app.dpi = SDL_GetWindowDisplayScale(window);
             if (app.dpi < 0.5f) app.dpi = 1.0f;
@@ -9576,6 +9790,12 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     bool shift = (mod & SDL_KMOD_SHIFT) != 0;
                     caret_reset(&app);
 
+                    /* Cmd+Shift+R triggers async rebuild + self-test + state-preserving hot restart. */
+                    if (cmd && !ctrl && shift && key == SDLK_R) {
+                        start_hot_reload(&app);
+                        dirty = true;
+                        break;
+                    }
                     /* Cmd+B toggles left sidebar; Cmd+Option+B toggles right drawer; Cmd+Option+Shift+B maximizes right drawer. */
                     if (cmd && !ctrl && key == SDLK_B) {
                         bool alt = (mod & SDL_KMOD_ALT) != 0;
@@ -10083,7 +10303,11 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     fly_clay_destroy(&app.clay);
     fly_gpu_destroy(&app.gpu);
     fly_text_destroy(&app.te);
+    if (app.reload_worker_active) {
+        pthread_join(app.reload_worker, nullptr);
+        app.reload_worker_active = false;
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
-    return 0;
+    return app.pending_exec_restart ? FLY_GUI_EXIT_RELOAD : 0;
 }

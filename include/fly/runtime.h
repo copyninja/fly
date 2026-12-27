@@ -234,6 +234,8 @@ int fly_mode_print_run(fly_runtime_t *rt, const char *prompt_text);
 int fly_mode_json_run(fly_runtime_t *rt, const char *prompt_text);
 int fly_mode_rpc_run(fly_runtime_t *rt);
 #ifdef FLY_HAVE_GUI
+#define FLY_GUI_EXIT_RELOAD 42
+
 int fly_mode_gui_run(fly_runtime_t *rt);
 int fly_gui_self_test(void);
 int fly_gui_bench(void);

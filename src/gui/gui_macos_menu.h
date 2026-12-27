@@ -36,6 +36,7 @@ typedef enum : uint32_t {
     FLY_MENU_VIBE_CRISP,
     FLY_MENU_VIBE_WARM,
     FLY_MENU_DEBUG_LOGS,
+    FLY_MENU_HOT_RELOAD,
     /* Session menu */
     FLY_MENU_MODELS,
     FLY_MENU_COMPACT,

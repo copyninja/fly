@@ -22,6 +22,7 @@ static bool is_sdl_handled_shortcut(fly_menu_action_t action) {
         case FLY_MENU_TOGGLE_DRAWER:
         case FLY_MENU_MAXIMIZE_DRAWER:
         case FLY_MENU_MAXIMIZE_PANE:
+        case FLY_MENU_HOT_RELOAD:
         case FLY_MENU_PANE_1:
         case FLY_MENU_PANE_2:
         case FLY_MENU_PANE_3:
@@ -149,6 +150,7 @@ void fly_macos_menu_install(fly_menu_callback_t cb, void *ctx) {
         add_action(viewMenu, @"Favorites", @"", 0, FLY_MENU_FAVORITES);
         add_action(viewMenu, @"Session Branch Tree", @"", 0, FLY_MENU_TREE);
         add_action(viewMenu, @"Debug Logs", @"", 0, FLY_MENU_DEBUG_LOGS);
+        add_action(viewMenu, @"Hot Reload & Rebuild", @"r", cmd | shift, FLY_MENU_HOT_RELOAD);
         [viewMenu addItem:[NSMenuItem separatorItem]];
         add_action(viewMenu, @"Toggle 2×2 Split", @"", 0, FLY_MENU_TOGGLE_SPLIT);
         add_action(viewMenu, @"Maximize / Restore Active Pane", @"\r", cmd | shift, FLY_MENU_MAXIMIZE_PANE);

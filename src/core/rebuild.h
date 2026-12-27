@@ -9,6 +9,8 @@ typedef struct fly_rebuild_opts {
     const char *manifest_path;
     const char *compiler;
     const char *out_path;
+    const char *log_path;
+    bool        run_self_test;
     bool        dry_run;
 } fly_rebuild_opts_t;
 

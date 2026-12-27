@@ -8,6 +8,9 @@
 #include "rebuild.h"
 
 #ifdef FLY_HAVE_GUI
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 int fly_gui_export_session(fly_store_t *store, const char *session_id,
                            const char *fmt_str, const char *out_path);
 #endif
@@ -18,6 +21,33 @@ int fly_gui_export_session(fly_store_t *store, const char *session_id,
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef FLY_HAVE_GUI
+static int exec_self_reload(const char *argv0) {
+    char exe[4096] = { 0 };
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) == 0) {
+        char resolved[4096];
+        if (realpath(exe, resolved) != nullptr) snprintf(exe, sizeof(exe), "%s", resolved);
+    }
+#elif defined(__linux__)
+    ssize_t rl = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (rl > 0) exe[rl] = '\0';
+#endif
+    if (!exe[0] && argv0 && argv0[0]) {
+        if (realpath(argv0, exe) == nullptr) snprintf(exe, sizeof(exe), "%s", argv0);
+    }
+    if (!exe[0]) {
+        fprintf(stderr, "fly: hot reload failed to resolve executable path\n");
+        return 1;
+    }
+    char *const new_argv[] = { exe, nullptr };
+    execv(exe, new_argv);
+    perror("fly: execv after hot reload failed");
+    return 1;
+}
+#endif
 
 static void print_json_escaped(const char *s) {
     putchar('"');
@@ -191,6 +221,7 @@ int fly_cli_run(const fly_registry_t *reg, int argc, char **argv) {
         }
         int rc = fly_mode_gui_run(&rt);
         fly_runtime_destroy(&rt);
+        if (rc == FLY_GUI_EXIT_RELOAD) return exec_self_reload(argv[0]);
         return rc;
 #else
         print_usage(stdout);
@@ -679,5 +710,8 @@ int fly_cli_run(const fly_registry_t *reg, int argc, char **argv) {
 
     fly_runtime_destroy(&rt);
     fly_buf_free(&prompt_buf);
+#ifdef FLY_HAVE_GUI
+    if (rc == FLY_GUI_EXIT_RELOAD) return exec_self_reload(argv[0]);
+#endif
     return rc;
 }
