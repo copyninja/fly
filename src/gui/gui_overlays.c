@@ -723,86 +723,89 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
     Clay_Color accent = th->accent, accent_bg = th->accent_bg;
     Clay_Color green = th->green, red = th->red, text_hi = th->text_hi, text_dim = th->text_dim;
 
-    static const char *const k_tabs[4] = { "Models", "Visuals", "Tools & Safety", "MCP" };
-    static const char *const k_provs[3] = { "anthropic", "openai-completions", "openai-responses" };
+    static const char *const k_tabs[4] = { "Models", "Visuals", "Tools", "MCP" };
+    static const char *const k_provs[3] = { "Anthropic", "OpenAI Chat", "Responses" };
     char masked[260];
     size_t mn = app->cfg_key_len < 255 ? app->cfg_key_len : 255;
     memset(masked, '*', mn);
     masked[mn] = '\0';
     bool has_saved = (app->rt->api_key && app->rt->api_key[0] != '\0');
+    bool show_presets = (app->cfg_name_len == 0 || app->cfg_url_len == 0);
 
     CLAY({
         .id = CLAY_ID("SettingsPage"),
         .layout = {
             .layoutDirection = CLAY_TOP_TO_BOTTOM,
             .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-            .padding = { 8, 8, 6, 20 },
-            .childGap = 18,
+            .padding = { 12, 12, 8, 20 },
+            .childGap = 14,
         },
     }) {
-        /* Header bar: Title + Back / Save */
+        /* Header bar: Title + quiet actions (Test, Close, Save) */
         CLAY({
             .layout = {
                 .layoutDirection = CLAY_LEFT_TO_RIGHT,
                 .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-                .childGap = 10,
+                .childGap = 6,
                 .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
             },
         }) {
             CLAY_TEXT(CLAY_STRING("Settings"),
-                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 24, .textColor = text_hi }));
+                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 20, .textColor = text_hi }));
             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
             CLAY({
                 .id = CLAY_ID("CfgTestBtn"),
-                .layout = { .padding = { 14, 14, 7, 7 } },
-                .backgroundColor = app->model_test_running ? card_hi : (Clay_Hovered() ? card_hi : card),
-                .cornerRadius = CLAY_CORNER_RADIUS(8),
+                .layout = { .padding = { 10, 10, 6, 6 } },
+                .backgroundColor = (app->model_test_running || Clay_Hovered()) ? card : (Clay_Color){ 0, 0, 0, 0 },
+                .cornerRadius = CLAY_CORNER_RADIUS(7),
             }) {
                 CLAY_TEXT(str_arena_cstr(&app->sarena, app->model_test_running ? "Testing..." : "Test"),
-                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 14, .textColor = app->model_test_running ? text_dim : green }));
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = app->model_test_running ? text_dim : green }));
             }
             CLAY({
                 .id = CLAY_ID("CfgCancel"),
-                .layout = { .padding = { 14, 14, 7, 7 } },
-                .backgroundColor = Clay_Hovered() ? card_hi : card,
-                .cornerRadius = CLAY_CORNER_RADIUS(8),
+                .layout = { .padding = { 10, 10, 6, 6 } },
+                .backgroundColor = Clay_Hovered() ? card : (Clay_Color){ 0, 0, 0, 0 },
+                .cornerRadius = CLAY_CORNER_RADIUS(7),
             }) {
-                CLAY_TEXT(CLAY_STRING("Back"),
-                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 14, .textColor = text_dim }));
+                CLAY_TEXT(CLAY_STRING("Close"),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_dim }));
             }
             CLAY({
                 .id = CLAY_ID("CfgSave"),
-                .layout = { .padding = { 16, 16, 7, 7 } },
+                .layout = { .padding = { 14, 14, 6, 6 } },
                 .backgroundColor = accent_bg,
-                .cornerRadius = CLAY_CORNER_RADIUS(8),
+                .cornerRadius = CLAY_CORNER_RADIUS(7),
             }) {
                 CLAY_TEXT(CLAY_STRING("Save"),
-                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 14, .textColor = text_hi }));
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = accent }));
             }
         }
 
-        /* Section Tabs (2 compact rows so all 4 fit cleanly in slide-out drawer) */
+        /* Single-row segmented tab bar */
         CLAY({
             .layout = {
-                .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
                 .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-                .childGap = 6,
+                .padding = { 3, 3, 3, 3 },
+                .childGap = 2,
             },
+            .backgroundColor = card,
+            .cornerRadius = CLAY_CORNER_RADIUS(9),
         }) {
-            for (int r = 0; r < 2; r++) {
-                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6 } }) {
-                    for (int t = r * 2; t < r * 2 + 2; t++) {
-                        bool act = (app->cfg_tab == t);
-                        CLAY({
-                            .id = CLAY_IDI("CfgTab", (uint32_t)t),
-                            .layout = { .padding = { 14, 14, 8, 8 } },
-                            .backgroundColor = act ? accent_bg : (Clay_Hovered() ? card_hi : card),
-                            .cornerRadius = CLAY_CORNER_RADIUS(8),
-                        }) {
-                            CLAY_TEXT(str_arena_cstr(&app->sarena, k_tabs[t]),
-                                      CLAY_TEXT_CONFIG({ .fontId = act ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 14, .textColor = act ? accent : text_dim }));
-                        }
-                    }
+            for (int t = 0; t < 4; t++) {
+                bool act = (app->cfg_tab == t);
+                CLAY({
+                    .id = CLAY_IDI("CfgTab", (uint32_t)t),
+                    .layout = {
+                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(30) },
+                        .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER },
+                    },
+                    .backgroundColor = act ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                    .cornerRadius = CLAY_CORNER_RADIUS(7),
+                }) {
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, k_tabs[t]),
+                              CLAY_TEXT_CONFIG({ .fontId = act ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 13, .textColor = act ? accent : text_dim }));
                 }
             }
         }
@@ -814,10 +817,10 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
                 .layout = {
                     .layoutDirection = CLAY_TOP_TO_BOTTOM,
                     .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-                    .padding = { 14, 14, 10, 10 },
+                    .padding = { 12, 12, 9, 9 },
                 },
                 .backgroundColor = tbg,
-                .cornerRadius = CLAY_CORNER_RADIUS(9),
+                .cornerRadius = CLAY_CORNER_RADIUS(8),
             }) {
                 emit_wrapped_text(app,
                                   app->model_test_running ? "Sending test prompt (Reply with OK)..." : app->model_test_msg,
@@ -832,132 +835,190 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
                 .layout = {
                     .layoutDirection = CLAY_TOP_TO_BOTTOM,
                     .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-                    .padding = { 20, 20, 18, 18 },
-                    .childGap = 12,
+                    .padding = { 16, 16, 14, 14 },
+                    .childGap = 10,
                 },
                 .backgroundColor = card,
                 .cornerRadius = CLAY_CORNER_RADIUS(12),
             }) {
-                CLAY_TEXT(CLAY_STRING("Saved Profiles"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
-                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
-                    for (size_t pi = 0; pi < app->rt->profile_count && pi < 6; pi++) {
-                        const fly_provider_profile_t *pp = &app->rt->profiles[pi];
-                        bool sel = (strcmp(app->cfg_name, pp->name) == 0);
-                        CLAY({
-                            .id = CLAY_IDI("CfgSaved", (uint32_t)pi),
-                            .layout = { .padding = { 12, 12, 6, 6 } },
-                            .backgroundColor = sel ? accent_bg : bg,
-                            .cornerRadius = CLAY_CORNER_RADIUS(7),
-                        }) {
-                            CLAY_TEXT(str_arena_cstr(&app->sarena, pp->name),
-                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = sel ? accent : (pp->has_key ? text_hi : text_dim) }));
-                        }
-                    }
+                /* Saved Profiles header with quiet inline actions */
+                CLAY({
+                    .layout = {
+                        .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                        .childGap = 8,
+                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                    },
+                }) {
+                    CLAY_TEXT(CLAY_STRING("Profiles"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                     CLAY({
                         .id = CLAY_ID("CfgNewProf"),
-                        .layout = { .padding = { 12, 12, 6, 6 } },
-                        .backgroundColor = Clay_Hovered() ? card_hi : bg,
-                        .cornerRadius = CLAY_CORNER_RADIUS(7),
-                    }) { CLAY_TEXT(CLAY_STRING("+ Add"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = green })); }
+                        .layout = { .padding = { 8, 8, 3, 3 } },
+                        .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                        .cornerRadius = CLAY_CORNER_RADIUS(5),
+                    }) { CLAY_TEXT(CLAY_STRING("+ New"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = accent })); }
                     if (app->rt->profile_count > 0) {
                         CLAY({
                             .id = CLAY_ID("CfgDelProf"),
-                            .layout = { .padding = { 12, 12, 6, 6 } },
-                            .backgroundColor = Clay_Hovered() ? err_bg : bg,
-                            .cornerRadius = CLAY_CORNER_RADIUS(7),
-                        }) { CLAY_TEXT(CLAY_STRING("Delete"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = red })); }
+                            .layout = { .padding = { 8, 8, 3, 3 } },
+                            .backgroundColor = Clay_Hovered() ? err_bg : (Clay_Color){ 0, 0, 0, 0 },
+                            .cornerRadius = CLAY_CORNER_RADIUS(5),
+                        }) { CLAY_TEXT(CLAY_STRING("Delete"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = red })); }
                     }
                 }
-
-                CLAY_TEXT(CLAY_STRING("Quick Presets"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
-                CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = 6 } }) {
-                    static const char *const k_presets[6] = { "OpenAI", "OpenRouter", "Ollama", "LM Studio", "Gemini", "Unsloth" };
-                    for (int row = 0; row < 2; row++) {
-                        CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8 } }) {
-                            for (int i = row * 3; i < (row + 1) * 3; i++) {
-                                CLAY({
-                                    .id = CLAY_IDI("CfgPreset", (uint32_t)i),
-                                    .layout = { .padding = { 12, 12, 6, 6 } },
-                                    .backgroundColor = Clay_Hovered() ? accent_bg : bg,
-                                    .cornerRadius = CLAY_CORNER_RADIUS(7),
-                                }) { CLAY_TEXT(str_arena_cstr(&app->sarena, k_presets[i]), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = text_hi })); }
+                if (app->rt->profile_count > 0) {
+                    size_t pmax = app->rt->profile_count < 6 ? app->rt->profile_count : 6;
+                    CLAY({
+                        .layout = {
+                            .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                            .childGap = 4,
+                        },
+                    }) {
+                        for (size_t row = 0; row < pmax; row += 2) {
+                            CLAY({
+                                .layout = {
+                                    .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                    .childGap = 6,
+                                },
+                            }) {
+                                for (size_t pi = row; pi < row + 2 && pi < pmax; pi++) {
+                                    const fly_provider_profile_t *pp = &app->rt->profiles[pi];
+                                    bool sel = (strcmp(app->cfg_name, pp->name) == 0);
+                                    CLAY({
+                                        .id = CLAY_IDI("CfgSaved", (uint32_t)pi),
+                                        .layout = {
+                                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(30) },
+                                            .padding = { 10, 10, 0, 0 },
+                                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                        },
+                                        .backgroundColor = sel ? accent_bg : bg,
+                                        .cornerRadius = CLAY_CORNER_RADIUS(7),
+                                        .clip = { .horizontal = true },
+                                    }) {
+                                        CLAY_TEXT(str_arena_cstr(&app->sarena, pp->name),
+                                                  CLAY_TEXT_CONFIG({ .fontId = sel ? FLY_FONT_MONO : FLY_FONT_MONO, .fontSize = 12, .textColor = sel ? accent : (pp->has_key ? text_hi : text_dim) }));
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                CLAY_TEXT(CLAY_STRING("Profile Name"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
-                CLAY({
-                    .id = CLAY_ID("CfgName"),
-                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(40) }, .padding = { 12, 12, 8, 8 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
-                    .backgroundColor = (app->focus == FOCUS_CFG_NAME) ? card_hi : bg,
-                    .cornerRadius = CLAY_CORNER_RADIUS(8),
-                }) {
-                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_name_len ? app->cfg_name : "e.g. unsloth, openrouter, ollama"),
-                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 14, .textColor = app->cfg_name_len ? text_hi : text_dim }));
-                }
-
-                CLAY_TEXT(CLAY_STRING("Wire API"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
-                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8 } }) {
-                    for (int i = 0; i < 3; i++) {
-                        bool act = (app->cfg_provider_idx == i);
-                        CLAY({
-                            .id = CLAY_IDI("CfgProv", (uint32_t)i),
-                            .layout = { .padding = { 12, 12, 6, 6 } },
-                            .backgroundColor = act ? accent_bg : bg,
-                            .cornerRadius = CLAY_CORNER_RADIUS(7),
-                        }) {
-                            CLAY_TEXT(str_arena_cstr(&app->sarena, k_provs[i]),
-                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = act ? accent : text_dim }));
+                /* Show Quick Presets only while creating/configuring a new profile */
+                if (show_presets) {
+                    CLAY_TEXT(CLAY_STRING("Presets"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                    CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 4 } }) {
+                        static const char *const k_presets[6] = { "OpenAI", "OpenRouter", "Ollama", "LM Studio", "Gemini", "Unsloth" };
+                        for (int row = 0; row < 2; row++) {
+                            CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 6 } }) {
+                                for (int i = row * 3; i < (row + 1) * 3; i++) {
+                                    CLAY({
+                                        .id = CLAY_IDI("CfgPreset", (uint32_t)i),
+                                        .layout = {
+                                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+                                            .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER },
+                                        },
+                                        .backgroundColor = Clay_Hovered() ? accent_bg : bg,
+                                        .cornerRadius = CLAY_CORNER_RADIUS(6),
+                                    }) { CLAY_TEXT(str_arena_cstr(&app->sarena, k_presets[i]), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_hi })); }
+                                }
+                            }
                         }
                     }
                 }
 
-                CLAY_TEXT(CLAY_STRING("Base URL"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                CLAY_TEXT(CLAY_STRING("Profile Name"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                CLAY({
+                    .id = CLAY_ID("CfgName"),
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(36) }, .padding = { 12, 12, 6, 6 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                    .backgroundColor = (app->focus == FOCUS_CFG_NAME) ? card_hi : bg,
+                    .cornerRadius = CLAY_CORNER_RADIUS(8),
+                }) {
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_name_len ? app->cfg_name : "e.g. unsloth, openrouter, ollama"),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_name_len ? text_hi : text_dim }));
+                }
+
+                CLAY_TEXT(CLAY_STRING("API"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                CLAY({
+                    .layout = {
+                        .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                        .padding = { 3, 3, 3, 3 },
+                        .childGap = 2,
+                    },
+                    .backgroundColor = bg,
+                    .cornerRadius = CLAY_CORNER_RADIUS(8),
+                }) {
+                    for (int i = 0; i < 3; i++) {
+                        bool act = (app->cfg_provider_idx == i);
+                        CLAY({
+                            .id = CLAY_IDI("CfgProv", (uint32_t)i),
+                            .layout = {
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+                                .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER },
+                            },
+                            .backgroundColor = act ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                            .cornerRadius = CLAY_CORNER_RADIUS(6),
+                        }) {
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, k_provs[i]),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = act ? accent : text_dim }));
+                        }
+                    }
+                }
+
+                CLAY_TEXT(CLAY_STRING("Base URL"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
                 CLAY({
                     .id = CLAY_ID("CfgUrl"),
-                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(40) }, .padding = { 12, 12, 8, 8 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(36) }, .padding = { 12, 12, 6, 6 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
                     .backgroundColor = (app->focus == FOCUS_CFG_URL) ? card_hi : bg,
                     .cornerRadius = CLAY_CORNER_RADIUS(8),
                 }) {
                     CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_url_len ? app->cfg_url : "(provider default)"),
-                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 14, .textColor = app->cfg_url_len ? text_hi : text_dim }));
-                }
-
-                CLAY_TEXT(str_arena_cstr(&app->sarena, has_saved ? "API Key (configured — paste to replace & auto-fetch models)" : "API Key (stored in SQLite auth table — paste auto-fetches models)"),
-                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = has_saved ? green : text_dim }));
-                CLAY({
-                    .id = CLAY_ID("CfgKey"),
-                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(40) }, .padding = { 12, 12, 8, 8 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
-                    .backgroundColor = (app->focus == FOCUS_CFG_KEY) ? card_hi : bg,
-                    .cornerRadius = CLAY_CORNER_RADIUS(8),
-                }) {
-                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_key_len ? masked : "sk-..."),
-                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 14, .textColor = app->cfg_key_len ? text_hi : text_dim }));
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_url_len ? text_hi : text_dim }));
                 }
 
                 CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
-                    CLAY_TEXT(CLAY_STRING("Model ID (type to filter)"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                    CLAY_TEXT(CLAY_STRING("API Key"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                    if (has_saved) {
+                        CLAY_TEXT(CLAY_STRING("configured"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = green }));
+                    }
+                }
+                CLAY({
+                    .id = CLAY_ID("CfgKey"),
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(36) }, .padding = { 12, 12, 6, 6 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                    .backgroundColor = (app->focus == FOCUS_CFG_KEY) ? card_hi : bg,
+                    .cornerRadius = CLAY_CORNER_RADIUS(8),
+                }) {
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_key_len ? masked : (has_saved ? "Paste to replace..." : "sk-...")),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_key_len ? text_hi : text_dim }));
+                }
+
+                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                    CLAY_TEXT(CLAY_STRING("Model"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
                     CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                     char fbl[40];
                     if (app->models_loading) snprintf(fbl, sizeof(fbl), "Fetching...");
                     else if (app->models_count > 0) snprintf(fbl, sizeof(fbl), "%s (%zu)", app->cfg_pick_target == 1 ? "Hide" : "Browse", app->models_count);
-                    else snprintf(fbl, sizeof(fbl), "Fetch /v1/models");
+                    else snprintf(fbl, sizeof(fbl), "Fetch");
                     CLAY({
                         .id = CLAY_ID("CfgFetchModels"),
-                        .layout = { .padding = { 10, 10, 4, 4 } },
-                        .backgroundColor = (app->cfg_pick_target == 1) ? accent_bg : (Clay_Hovered() ? card_hi : bg),
-                        .cornerRadius = CLAY_CORNER_RADIUS(6),
-                    }) { CLAY_TEXT(str_arena_cstr(&app->sarena, fbl), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent })); }
+                        .layout = { .padding = { 8, 8, 3, 3 } },
+                        .backgroundColor = (app->cfg_pick_target == 1) ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                        .cornerRadius = CLAY_CORNER_RADIUS(5),
+                    }) { CLAY_TEXT(str_arena_cstr(&app->sarena, fbl), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = accent })); }
                 }
                 CLAY({
                     .id = CLAY_ID("CfgModel"),
-                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(40) }, .padding = { 12, 12, 8, 8 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(36) }, .padding = { 12, 12, 6, 6 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
                     .backgroundColor = (app->focus == FOCUS_CFG_MODEL) ? card_hi : bg,
                     .cornerRadius = CLAY_CORNER_RADIUS(8),
                 }) {
                     CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_model_len ? app->cfg_model : "Click Browse or type to filter..."),
-                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 14, .textColor = app->cfg_model_len ? text_hi : text_dim }));
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_model_len ? text_hi : text_dim }));
                 }
                 if (app->cfg_pick_target == 1) {
                     char mopt[8][256];
@@ -987,23 +1048,23 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
                 }
 
                 CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
-                    CLAY_TEXT(CLAY_STRING("Aux Model (optional — auto-title & /compact)"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                    CLAY_TEXT(CLAY_STRING("Aux model (optional)"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
                     CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                     CLAY({
                         .id = CLAY_ID("CfgPickAux"),
-                        .layout = { .padding = { 10, 10, 4, 4 } },
-                        .backgroundColor = (app->cfg_pick_target == 2) ? accent_bg : (Clay_Hovered() ? card_hi : bg),
-                        .cornerRadius = CLAY_CORNER_RADIUS(6),
-                    }) { CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_pick_target == 2 ? "Hide" : "Pick"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent })); }
+                        .layout = { .padding = { 8, 8, 3, 3 } },
+                        .backgroundColor = (app->cfg_pick_target == 2) ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                        .cornerRadius = CLAY_CORNER_RADIUS(5),
+                    }) { CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_pick_target == 2 ? "Hide" : "Pick"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = accent })); }
                 }
                 CLAY({
                     .id = CLAY_ID("CfgAux"),
-                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(40) }, .padding = { 12, 12, 8, 8 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(36) }, .padding = { 12, 12, 6, 6 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
                     .backgroundColor = (app->focus == FOCUS_CFG_AUX) ? card_hi : bg,
                     .cornerRadius = CLAY_CORNER_RADIUS(8),
                 }) {
-                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_aux_len ? app->cfg_aux : "(same as Model ID)"),
-                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 14, .textColor = app->cfg_aux_len ? text_hi : text_dim }));
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_aux_len ? app->cfg_aux : "(same as Model)"),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_aux_len ? text_hi : text_dim }));
                 }
                 if (app->cfg_pick_target == 2) {
                     char aopt[8][256];

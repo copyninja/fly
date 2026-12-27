@@ -6278,7 +6278,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                 .cornerRadius = CLAY_CORNER_RADIUS(6),
             }) {
                 emit_ui_icon(app, FLY_ICON_SETTINGS, 13.0f, cfg_on ? accent : text_dim);
-                CLAY_TEXT(CLAY_STRING("Config"),
+                CLAY_TEXT(CLAY_STRING("Settings"),
                           CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = cfg_on ? accent : text_dim }));
             }
             {
@@ -6881,28 +6881,53 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                 .border = { .color = cbd, .width = bw },
                             }) {
                                 bool card_hovered = Clay_Hovered();
-                                CLAY({
-                                    .id = CLAY_IDI("BlockHdr", blk->id),
-                                    .layout = {
-                                        .layoutDirection = CLAY_LEFT_TO_RIGHT,
-                                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(20) },
-                                        .childGap = 8,
-                                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
-                                    },
-                                }) {
-                                    char htxt[192];
-                                    if (collapsible) {
-                                        snprintf(htxt, sizeof(htxt), "%s %s", blk->collapsed ? "[+]" : "[-]", blk->title);
-                                    } else {
-                                        snprintf(htxt, sizeof(htxt), "%s", blk->title);
+                                bool hide_title = (blk->kind == FLY_BLK_USER || blk->kind == FLY_BLK_PROSE) &&
+                                                  (strcmp(blk->title, "You") == 0 || strcmp(blk->title, "Assistant") == 0) &&
+                                                  blk->meta[0] == '\0';
+                                bool has_active_badge = (blk->fav_id > 0) || (app->pinned_block_id == blk->id) ||
+                                                        (blk->kind == FLY_BLK_DIFF && blk->diff_split) ||
+                                                        (blk->kind == FLY_BLK_SVG && blk->show_raw);
+                                bool emit_hdr = !hide_title || card_hovered || has_active_badge;
+                                if (emit_hdr) {
+                                    Clay_ElementDeclaration hdr_decl = {
+                                        .id = CLAY_IDI("BlockHdr", blk->id),
+                                        .layout = {
+                                            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                            .sizing = hide_title
+                                                ? (Clay_Sizing){ CLAY_SIZING_FIT(0), CLAY_SIZING_FIT(0) }
+                                                : (Clay_Sizing){ CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(20) },
+                                            .padding = hide_title ? (Clay_Padding){ 6, 6, 3, 3 } : (Clay_Padding){ 0, 0, 0, 0 },
+                                            .childGap = 6,
+                                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                        },
+                                    };
+                                    if (hide_title) {
+                                        hdr_decl.backgroundColor = (blk->kind == FLY_BLK_USER) ? user_bg : card;
+                                        hdr_decl.cornerRadius = CLAY_CORNER_RADIUS(6);
+                                        hdr_decl.floating = (Clay_FloatingElementConfig){
+                                            .attachTo = CLAY_ATTACH_TO_PARENT,
+                                            .clipTo = CLAY_CLIP_TO_ATTACHED_PARENT,
+                                            .attachPoints = { .element = CLAY_ATTACH_POINT_RIGHT_TOP, .parent = CLAY_ATTACH_POINT_RIGHT_TOP },
+                                            .offset = { -6, 6 },
+                                            .zIndex = 10,
+                                        };
                                     }
-                                    CLAY_TEXT(str_arena_cstr(&app->sarena, htxt),
-                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 14, .textColor = hdr_c }));
-                                    if (blk->meta[0]) {
-                                        CLAY_TEXT(str_arena_cstr(&app->sarena, blk->meta),
-                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                                    CLAY(hdr_decl) {
+                                    if (!hide_title) {
+                                        char htxt[192];
+                                        if (collapsible) {
+                                            snprintf(htxt, sizeof(htxt), "%s %s", blk->collapsed ? "[+]" : "[-]", blk->title);
+                                        } else {
+                                            snprintf(htxt, sizeof(htxt), "%s", blk->title);
+                                        }
+                                        CLAY_TEXT(str_arena_cstr(&app->sarena, htxt),
+                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 14, .textColor = hdr_c }));
+                                        if (blk->meta[0]) {
+                                            CLAY_TEXT(str_arena_cstr(&app->sarena, blk->meta),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                                        }
+                                        CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                                     }
-                                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                                     if (blk->kind == FLY_BLK_DIFF && (card_hovered || blk->diff_split)) {
                                         CLAY({
                                             .id = CLAY_IDI("DiffSplitBtn", blk->id),
@@ -7025,6 +7050,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                           CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = is_pin ? accent : text_dim }));
                                             }
                                         }
+                                    }
                                     }
                                 }
 
