@@ -6880,11 +6880,12 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                 .cornerRadius = (blk->kind == FLY_BLK_THINKING) ? (Clay_CornerRadius){ 0, 6, 6, 0 } : CLAY_CORNER_RADIUS(10),
                                 .border = { .color = cbd, .width = bw },
                             }) {
+                                bool card_hovered = Clay_Hovered();
                                 CLAY({
                                     .id = CLAY_IDI("BlockHdr", blk->id),
                                     .layout = {
                                         .layoutDirection = CLAY_LEFT_TO_RIGHT,
-                                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(20) },
                                         .childGap = 8,
                                         .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
                                     },
@@ -6902,7 +6903,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                   CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                                     }
                                     CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
-                                            if (blk->kind == FLY_BLK_DIFF) {
+                                    if (blk->kind == FLY_BLK_DIFF && (card_hovered || blk->diff_split)) {
                                         CLAY({
                                             .id = CLAY_IDI("DiffSplitBtn", blk->id),
                                             .layout = { .padding = { 8, 8, 2, 2 } },
@@ -6914,7 +6915,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = blk->diff_split ? accent : text_dim }));
                                         }
                                     }
-                                    if (blk->kind == FLY_BLK_TABLE && blk->viz_data) {
+                                    if (blk->kind == FLY_BLK_TABLE && blk->viz_data && card_hovered) {
                                         CLAY({
                                             .id = CLAY_IDI("TableToChartBtn", blk->id),
                                             .layout = { .padding = { 8, 8, 2, 2 } },
@@ -6926,7 +6927,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = accent }));
                                         }
                                     }
-                                    if (blk->kind == FLY_BLK_CHART && blk->viz_data) {
+                                    if (blk->kind == FLY_BLK_CHART && blk->viz_data && card_hovered) {
                                         const fly_viz_chart_t *vc = (const fly_viz_chart_t *)blk->viz_data;
                                         if (vc->kind == FLY_CHART_BAR || vc->kind == FLY_CHART_LINE) {
                                             CLAY({
@@ -6941,7 +6942,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                             }
                                         }
                                     }
-                                    if (blk->kind == FLY_BLK_SVG && blk->text && blk->len > 0) {
+                                    if (blk->kind == FLY_BLK_SVG && blk->text && blk->len > 0 && (card_hovered || blk->show_raw)) {
                                         CLAY({
                                             .id = CLAY_IDI("SvgRawBtn", blk->id),
                                             .layout = { .padding = { 7, 7, 2, 2 } },
@@ -6952,7 +6953,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = blk->show_raw ? accent : text_dim }));
                                         }
                                     }
-                                    if (blk->kind == FLY_BLK_USER && blk->text && blk->len > 0) {
+                                    if (card_hovered && blk->kind == FLY_BLK_USER && blk->text && blk->len > 0) {
                                         CLAY({
                                             .id = CLAY_IDI("EditUserBtn", blk->id),
                                             .layout = { .padding = { 6, 7, 2, 2 } },
@@ -6974,28 +6975,32 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                     }
                                     if (blk->text && blk->len > 0) {
                                         bool is_fav = (blk->fav_id > 0);
-                                        CLAY({
-                                            .id = CLAY_IDI("FavBtn", blk->id),
-                                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 7, 2, 2 } },
-                                            .backgroundColor = is_fav ? (Clay_Color){ amber.r, amber.g, amber.b, 38 } : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
-                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                        }) {
-                                            emit_ui_icon(app, is_fav ? FLY_ICON_STAR_FILL : FLY_ICON_STAR, 11.0f, is_fav ? amber : text_dim);
-                                            CLAY_TEXT(CLAY_STRING("Fav"),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = is_fav ? amber : text_dim }));
+                                        if (card_hovered || is_fav) {
+                                            CLAY({
+                                                .id = CLAY_IDI("FavBtn", blk->id),
+                                                .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 7, 2, 2 } },
+                                                .backgroundColor = is_fav ? (Clay_Color){ amber.r, amber.g, amber.b, 38 } : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                            }) {
+                                                emit_ui_icon(app, is_fav ? FLY_ICON_STAR_FILL : FLY_ICON_STAR, 11.0f, is_fav ? amber : text_dim);
+                                                CLAY_TEXT(CLAY_STRING("Fav"),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = is_fav ? amber : text_dim }));
+                                            }
                                         }
-                                        CLAY({
-                                            .id = CLAY_IDI("CopyBtn", blk->id),
-                                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 7, 2, 2 } },
-                                            .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
-                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                        }) {
-                                            emit_ui_icon(app, FLY_ICON_COPY, 11.0f, text_dim);
-                                            CLAY_TEXT(str_arena_cstr(&app->sarena, (blk->kind == FLY_BLK_SVG) ? "Copy SVG" : "Copy"),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                        if (card_hovered) {
+                                            CLAY({
+                                                .id = CLAY_IDI("CopyBtn", blk->id),
+                                                .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 7, 2, 2 } },
+                                                .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                            }) {
+                                                emit_ui_icon(app, FLY_ICON_COPY, 11.0f, text_dim);
+                                                CLAY_TEXT(str_arena_cstr(&app->sarena, (blk->kind == FLY_BLK_SVG) ? "Copy SVG" : "Copy"),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                            }
                                         }
                                     }
-                                    if ((blk->text && blk->len > 0) || blk->kind == FLY_BLK_TABLE || blk->kind == FLY_BLK_CHART) {
+                                    if (card_hovered && ((blk->text && blk->len > 0) || blk->kind == FLY_BLK_TABLE || blk->kind == FLY_BLK_CHART)) {
                                         CLAY({
                                             .id = CLAY_IDI("SaveAsBtn", blk->id),
                                             .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 7, 2, 2 } },
@@ -7009,14 +7014,16 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                     }
                                     if (blk->kind != FLY_BLK_USER && blk->kind != FLY_BLK_PROSE) {
                                         bool is_pin = (app->pinned_block_id == blk->id);
-                                        CLAY({
-                                            .id = CLAY_IDI("PinBtn", blk->id),
-                                            .layout = { .padding = { 6, 7, 2, 2 } },
-                                            .backgroundColor = is_pin ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
-                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                        }) {
-                                            CLAY_TEXT(str_arena_cstr(&app->sarena, is_pin ? "Pinned" : "Pin"),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = is_pin ? accent : text_dim }));
+                                        if (card_hovered || is_pin) {
+                                            CLAY({
+                                                .id = CLAY_IDI("PinBtn", blk->id),
+                                                .layout = { .padding = { 6, 7, 2, 2 } },
+                                                .backgroundColor = is_pin ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                            }) {
+                                                CLAY_TEXT(str_arena_cstr(&app->sarena, is_pin ? "Pinned" : "Pin"),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = is_pin ? accent : text_dim }));
+                                            }
                                         }
                                     }
                                 }
