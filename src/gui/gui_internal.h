@@ -95,6 +95,7 @@ typedef enum : uint8_t {
     UI_EV_QUAD_DONE,
     UI_EV_MODELS_DONE,
     UI_EV_CHANGES_DONE,
+    UI_EV_SAVE_DONE,
 } ui_ev_kind_t;
 
 typedef struct ui_ev {
@@ -293,6 +294,8 @@ typedef struct gui_app {
     char                **models_list;
     size_t                models_count;
     char                  models_msg[128];
+    char                  models_fetch_key[1200];
+    int                   cfg_pick_target; /* 0=closed, 1=Model ID, 2=Aux Model */
     /* Non-blocking background /v1/models fetch worker */
     pthread_t             models_worker;
     bool                  models_worker_active;
@@ -479,6 +482,7 @@ void emit_widget_node(gui_app_t *app, uint32_t blk_id, fly_widget_node_t *wn, fl
 int  collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t *out, int max_items);
 int  collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items);
 int  collect_model_pick_items(const gui_app_t *app, model_pick_item_t *out, int max_items);
+int  collect_cfg_model_matches(const gui_app_t *app, const char *q, char out[][256], int max_items);
 int  collect_at_files(const gui_app_t *app, const char *query, char out[][128], int max_items);
 bool slash_menu_active(const gui_app_t *app);
 bool file_menu_active(const gui_app_t *app);

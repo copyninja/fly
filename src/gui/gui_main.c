@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1228,6 +1229,152 @@ static char g_theme_save_str[16];
 static char g_syntax_save_str[32];
 static char g_style_save_str[16];
 
+typedef struct save_as_job {
+    ui_ev_queue_t *evq;
+    char          *data;
+    size_t         len;
+    char           ext[16];
+} save_as_job_t;
+
+static void csv_append_field(fly_buf_t *out, const char *s) {
+    if (!s) s = "";
+    bool need_q = false;
+    for (const char *p = s; *p; p++) {
+        if (*p == ',' || *p == '"' || *p == '\n' || *p == '\r') { need_q = true; break; }
+    }
+    if (!need_q) { (void)fly_buf_append_cstr(out, s); return; }
+    (void)fly_buf_append(out, "\"", 1);
+    for (const char *p = s; *p; p++) {
+        if (*p == '"') (void)fly_buf_append(out, "\"\"", 2);
+        else (void)fly_buf_append(out, p, 1);
+    }
+    (void)fly_buf_append(out, "\"", 1);
+}
+
+static const char *detect_save_ext(const fly_ui_block_t *blk) {
+    if (!blk) return "txt";
+    switch (blk->kind) {
+        case FLY_BLK_SVG:    return "svg";
+        case FLY_BLK_CHART:  return "svg";
+        case FLY_BLK_TABLE:  return "csv";
+        case FLY_BLK_DIFF:   return "patch";
+        case FLY_BLK_WIDGET: return "json";
+        case FLY_BLK_CODE: {
+            const char *t = blk->title;
+            if (!t || !t[0]) return "txt";
+            const char *dot = strrchr(t, '.');
+            const char *lang = dot ? (dot + 1) : t;
+            if (strcasecmp(lang, "json") == 0) return "json";
+            if (strcasecmp(lang, "csv") == 0)  return "csv";
+            if (strcasecmp(lang, "tsv") == 0)  return "tsv";
+            if (strcasecmp(lang, "svg") == 0)  return "svg";
+            if (strcasecmp(lang, "xml") == 0)  return "xml";
+            if (strcasecmp(lang, "html") == 0 || strcasecmp(lang, "htm") == 0) return "html";
+            if (strcasecmp(lang, "css") == 0)  return "css";
+            if (strcasecmp(lang, "js") == 0 || strcasecmp(lang, "javascript") == 0) return "js";
+            if (strcasecmp(lang, "ts") == 0 || strcasecmp(lang, "typescript") == 0) return "ts";
+            if (strcasecmp(lang, "py") == 0 || strcasecmp(lang, "python") == 0) return "py";
+            if (strcasecmp(lang, "c") == 0 || strcasecmp(lang, "h") == 0) return strcasecmp(lang, "h") == 0 ? "h" : "c";
+            if (strcasecmp(lang, "cpp") == 0 || strcasecmp(lang, "cc") == 0) return "cpp";
+            if (strcasecmp(lang, "rs") == 0 || strcasecmp(lang, "rust") == 0) return "rs";
+            if (strcasecmp(lang, "go") == 0)   return "go";
+            if (strcasecmp(lang, "sh") == 0 || strcasecmp(lang, "bash") == 0 || strcasecmp(lang, "zsh") == 0) return "sh";
+            if (strcasecmp(lang, "toml") == 0) return "toml";
+            if (strcasecmp(lang, "yaml") == 0 || strcasecmp(lang, "yml") == 0) return "yaml";
+            if (strcasecmp(lang, "sql") == 0)  return "sql";
+            if (strcasecmp(lang, "md") == 0 || strcasecmp(lang, "markdown") == 0) return "md";
+            return "txt";
+        }
+        default: return "md";
+    }
+}
+
+static bool build_block_save_bytes(const fly_ui_block_t *blk, char **out_data, size_t *out_len, const char **out_ext) {
+    *out_data = nullptr;
+    *out_len = 0;
+    *out_ext = detect_save_ext(blk);
+    if (!blk) return false;
+    if (blk->kind == FLY_BLK_CHART && blk->viz_data) {
+        return fly_viz_chart_to_svg((const fly_viz_chart_t *)blk->viz_data, out_data, out_len);
+    }
+    if (blk->kind == FLY_BLK_TABLE && blk->viz_data) {
+        const fly_viz_table_t *t = (const fly_viz_table_t *)blk->viz_data;
+        fly_buf_t cb;
+        fly_buf_init(&cb);
+        for (size_t c = 0; c < t->col_count; c++) {
+            if (c > 0) (void)fly_buf_append(&cb, ",", 1);
+            csv_append_field(&cb, t->headers ? t->headers[c] : "");
+        }
+        (void)fly_buf_append(&cb, "\n", 1);
+        for (size_t r = 0; r < t->row_count; r++) {
+            size_t ri = t->order ? t->order[r] : r;
+            for (size_t c = 0; c < t->col_count; c++) {
+                if (c > 0) (void)fly_buf_append(&cb, ",", 1);
+                csv_append_field(&cb, (t->rows && t->rows[ri]) ? t->rows[ri][c] : "");
+            }
+            (void)fly_buf_append(&cb, "\n", 1);
+        }
+        *out_data = cb.data;
+        *out_len = cb.len;
+        return cb.data != nullptr;
+    }
+    if (blk->text && blk->len > 0) {
+        char *copy = malloc(blk->len + 1u);
+        if (!copy) return false;
+        memcpy(copy, blk->text, blk->len);
+        copy[blk->len] = '\0';
+        *out_data = copy;
+        *out_len = blk->len;
+        return true;
+    }
+    return false;
+}
+
+static void on_block_save_picked(void *userdata, const char *const *filelist, int filter) {
+    (void)filter;
+    save_as_job_t *job = (save_as_job_t *)userdata;
+    if (!job) return;
+    if (filelist && filelist[0] && filelist[0][0]) {
+        const char *path = filelist[0];
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            bool ok = (job->len == 0 || fwrite(job->data, 1, job->len, fp) == job->len);
+            if (fclose(fp) != 0) ok = false;
+            if (ok) ui_ev_push(job->evq, UI_EV_SAVE_DONE, job->ext, path, false);
+            else ui_ev_push(job->evq, UI_EV_SAVE_DONE, job->ext, "Write failed", true);
+        } else {
+            ui_ev_push(job->evq, UI_EV_SAVE_DONE, job->ext, "Could not open file for writing", true);
+        }
+    }
+    free(job->data);
+    free(job);
+}
+
+static void trigger_block_save_as(gui_app_t *app, const fly_ui_block_t *blk) {
+    if (!app || !blk) return;
+    char *data = nullptr;
+    size_t len = 0;
+    const char *ext = "txt";
+    if (!build_block_save_bytes(blk, &data, &len, &ext)) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Nothing to save");
+        return;
+    }
+    save_as_job_t *job = calloc(1, sizeof(*job));
+    if (!job) { free(data); return; }
+    job->evq = &app->evq;
+    job->data = data;
+    job->len = len;
+    snprintf(job->ext, sizeof(job->ext), "%s", ext);
+
+    char def_name[1024];
+    const char *home = getenv("HOME");
+    const char *dir = (app->exp_dir_len > 0) ? app->exp_dir
+                    : ((app->rt && app->rt->cwd[0] && strcmp(app->rt->cwd, "/") != 0) ? app->rt->cwd
+                    : (home && home[0] ? home : "."));
+    snprintf(def_name, sizeof(def_name), "%s/fly-block-%u.%s", dir, blk->id, ext);
+    SDL_ShowSaveFileDialog(on_block_save_picked, job, app->window, nullptr, 0, def_name);
+}
+
 static void refresh_sessions(gui_app_t *app) {
     free(app->sessions);
     app->sessions = nullptr;
@@ -1350,6 +1497,63 @@ static void *models_worker_main(void *arg) {
     return nullptr;
 }
 
+int collect_cfg_model_matches(const gui_app_t *app, const char *q, char out[][256], int max_items) {
+    int n = 0;
+    if (!app || !app->models_list || app->models_count == 0 || max_items <= 0) return 0;
+    /* Pass 1: filter by substring; if query equals an exact model already selected, show all so user can switch easily. */
+    bool show_all = (!q || !q[0]);
+    if (!show_all) {
+        for (size_t i = 0; i < app->models_count; i++) {
+            if (app->models_list[i] && strcmp(app->models_list[i], q) == 0) { show_all = true; break; }
+        }
+    }
+    for (size_t i = 0; i < app->models_count && n < max_items; i++) {
+        const char *mid = app->models_list[i];
+        if (!mid || !mid[0]) continue;
+        if (!show_all && !str_contains_ci(mid, q)) continue;
+        snprintf(out[n++], 256, "%s", mid);
+    }
+    return n;
+}
+
+static void start_models_fetch(gui_app_t *app, const char *provider, const char *base_url, const char *api_key) {
+    if (!app || app->models_loading) return;
+    async_models_job_t *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->app = app;
+    snprintf(job->provider, sizeof(job->provider), "%s", provider ? provider : "");
+    snprintf(job->base_url, sizeof(job->base_url), "%s", base_url ? base_url : "");
+    job->api_key = (api_key && api_key[0]) ? strdup(api_key) : nullptr;
+    snprintf(app->models_fetch_key, sizeof(app->models_fetch_key), "%s|%s", job->provider, job->base_url);
+    app->models_loading = true;
+    snprintf(app->models_msg, sizeof(app->models_msg), "Fetching /v1/models...");
+    if (pthread_create(&app->models_worker, nullptr, models_worker_main, job) == 0) {
+        app->models_worker_active = true;
+    } else {
+        free(job->api_key);
+        free(job);
+        app->models_loading = false;
+        snprintf(app->models_msg, sizeof(app->models_msg), "Failed to spawn model fetch worker");
+    }
+}
+
+static void start_cfg_models_fetch(gui_app_t *app) {
+    static const char *const k_provs[3] = { "anthropic", "openai-completions", "openai-responses" };
+    const char *prov = k_provs[app->cfg_provider_idx % 3];
+    char *stored_key = nullptr;
+    const char *key = nullptr;
+    if (app->cfg_key_len > 0) {
+        key = app->cfg_key;
+    } else if (app->cfg_name_len > 0 && app->rt->store &&
+               fly_store_auth_get(app->rt->store, app->cfg_name, &stored_key) == FLY_OK && stored_key && stored_key[0]) {
+        key = stored_key;
+    } else if (app->rt->api_key && app->rt->api_key[0]) {
+        key = app->rt->api_key;
+    }
+    start_models_fetch(app, prov, app->cfg_url, key);
+    free(stored_key);
+}
+
 static void open_models_overlay(gui_app_t *app, bool fetch_live) {
     app->show_models = true;
     app->show_palette = false;
@@ -1361,24 +1565,10 @@ static void open_models_overlay(gui_app_t *app, bool fetch_live) {
     app->models_filter_caret = 0;
     app->focus = FOCUS_MODELS;
     caret_reset(app);
-    if (fetch_live && !app->models_loading) {
-        async_models_job_t *job = calloc(1, sizeof(*job));
-        if (job) {
-            job->app = app;
-            snprintf(job->provider, sizeof(job->provider), "%s", app->rt->provider_buf);
-            snprintf(job->base_url, sizeof(job->base_url), "%s", app->rt->base_url_buf);
-            job->api_key = (app->rt->api_key && app->rt->api_key[0]) ? strdup(app->rt->api_key) : nullptr;
-            app->models_loading = true;
-            snprintf(app->models_msg, sizeof(app->models_msg), "Fetching /v1/models...");
-            if (pthread_create(&app->models_worker, nullptr, models_worker_main, job) == 0) {
-                app->models_worker_active = true;
-            } else {
-                free(job->api_key);
-                free(job);
-                app->models_loading = false;
-                snprintf(app->models_msg, sizeof(app->models_msg), "Failed to spawn model fetch worker");
-            }
-        }
+    char cur_key[1200];
+    snprintf(cur_key, sizeof(cur_key), "%s|%s", app->rt->provider_buf, app->rt->base_url_buf);
+    if (fetch_live || app->models_count == 0 || strcmp(app->models_fetch_key, cur_key) != 0) {
+        start_models_fetch(app, app->rt->provider_buf, app->rt->base_url_buf, app->rt->api_key);
     }
 }
 
@@ -2344,6 +2534,14 @@ static void drain_agent_events(gui_app_t *app) {
                     pthread_mutex_unlock(&app->models_mu);
                 }
                 break;
+            case UI_EV_SAVE_DONE:
+                if (e->is_error) {
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Save failed: %s", e->text ? e->text : "error");
+                } else {
+                    const char *base = e->text ? strrchr(e->text, '/') : nullptr;
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Saved %s", base ? (base + 1) : (e->text ? e->text : "file"));
+                }
+                break;
             case UI_EV_CHANGES_DONE:
                 if (app->changes_worker_active) {
                     pthread_join(app->changes_worker, nullptr);
@@ -2543,26 +2741,51 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         return;
     }
     if (strcmp(raw, "/help") == 0) {
-        fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Help",
-                        "Commands:\n"
-                        "  /config                 Open Settings & API key modal (SQLite auth)\n"
-                        "  /viz                    Insert full G2 suite (charts, flamegraph, DAG, table)\n"
-                        "  /widget                 Insert interactive declarative fly-ui widget card\n"
-                        "  /charts                 Insert line, bar, scatter, sparklines & flamegraph\n"
-                        "  /graph                  Insert interactive layered DAG (drag pan + zoom)\n"
-                        "  /table                  Insert sortable benchmark table (click headers)\n"
-                        "  /indic                  Insert multi-script Indic shaping showcase\n"
-                        "  /diff                   Insert sample interactive diff card\n"
-                        "  /new                    Start a new SQLite session\n"
-                        "  /clear                  Clear visible blocks\n"
-                        "  /docs [search <q> | name]  Browse/search embedded docs offline\n"
-                        "  /favorites              Browse favorited responses (newest first)\n"
-                        "  /export [md|html|json|docx] [path]  Export session stream to file\n"
-                        "  /model <prov> <model>   Switch provider and model\n"
-                        "  /thinking <level>       off|minimal|low|medium|high|xhigh|max\n"
-                        "Keys: Enter send | Shift+Enter newline | Cmd+A select all | Cmd+K palette | Esc quit\n"
-                        "Line: Ctrl+A/E line start/end | Opt+Left/Right word | Ctrl+U/K/W kill | Ctrl+Y yank | Ctrl+L clear",
-                        false);
+        fly_blocks_append_markdown(
+            &app->blocks,
+            "## fly — Quick Reference\n\n"
+            "Type `/` for live command autocomplete, press `Cmd+K` for the Command Palette, or run `/tour` for an interactive walkthrough.\n\n"
+            "### Sessions & Branching\n"
+            "| Command | Description |\n"
+            "| --- | --- |\n"
+            "| `/new` | Start a new SQLite session (or `Cmd+N`) |\n"
+            "| `/fork` | Fork the active session into a new branch |\n"
+            "| `/tree` | Visual pan/zoom DAG of sessions & forks |\n"
+            "| `/find` | Find & highlight inside active session (`Cmd+Shift+F`) |\n"
+            "| `/split` | Toggle 2×2 parallel split workspace (`Cmd+1`–`4`, `Cmd+Shift+Enter` max) |\n"
+            "| `/queue <prompt>` | Queue a follow-up prompt while streaming |\n"
+            "| `/compact` | Summarize older turns to reclaim context |\n"
+            "| `/title [name]` | Auto-summarize or rename the current session |\n"
+            "| `/favorites` | Browse starred responses (newest first) |\n"
+            "| `/export [md\\|html\\|json\\|docx]` | Export session stream to file |\n"
+            "| `/delete-session` | Delete active session from SQLite |\n\n"
+            "### Models, Providers & Appearance\n"
+            "| Command | Description |\n"
+            "| --- | --- |\n"
+            "| `/models` | Open searchable Provider & Model Picker (or click footer model) |\n"
+            "| `/providers` / `/provider <n>` | List or switch saved `[providers.<n>]` profiles |\n"
+            "| `/config` | Edit profiles, live `/v1/models` pickers, MCP servers & themes |\n"
+            "| `/thinking <level>` | `off` · `minimal` · `low` · `medium` · `high` · `xhigh` · `max` |\n"
+            "| `/theme [system\\|dark\\|light]` | Follow OS or lock dark/light mode |\n"
+            "| `/vibe [crisp\\|warm]` | Crisp (Linear) vs Warm (editorial) palette |\n"
+            "| `/syntax [theme]` | High-contrast syntax theme (`auto`, `tokyo-night`, `dracula`, `github-light`, ...) |\n\n"
+            "### Workspace, Tools & Visuals\n"
+            "| Command | Description |\n"
+            "| --- | --- |\n"
+            "| `/cwd [path]` | Switch session working directory (native folder dialog) |\n"
+            "| `/changes` | Git staging, unstaged/staged diff, hunk revert & commit panel |\n"
+            "| `/stats` | Token/cost breakdown + native model usage bar chart |\n"
+            "| `/mcp [resources\\|prompts\\|reload]` | Inspect or reload JSON-RPC 2.0 MCP servers |\n"
+            "| `/skills` / `/trust [allow\\|deny]` | List `SKILL.md` skills / set project trust |\n"
+            "| `/docs [search <q>]` | Search embedded documentation offline |\n"
+            "| `/viz` `/widget` `/charts` `/graph` `/table` | Insert native GPU charts, DAG, widgets & tables |\n"
+            "| `/svg` `/image` `/md` `/indic` `/diff` | Insert SVG, SQLite image, Markdown, Indic & diff demos |\n\n"
+            "### Key Shortcuts\n"
+            "- **Send / Queue:** `Enter` send · `Shift+Enter` newline · `Esc` dismiss/abort\n"
+            "- **Workspace:** `Cmd+K` palette · `Cmd+F` FTS5 search · `Cmd+Shift+F` find in session · `Cmd+N` new session\n"
+            "- **2×2 Split:** `Cmd+1`–`Cmd+4` switch pane · `Cmd+Shift+Enter` maximize/restore active pane\n"
+            "- **Line Editing:** `Cmd+A/C/X/V` · `Ctrl+A/E` start/end · `Opt+Left/Right` word · `Ctrl+U/K/W` kill · `Ctrl+Y` yank"
+        );
         app->auto_scroll = true;
         return;
     }
@@ -3386,11 +3609,13 @@ static void open_config_modal(gui_app_t *app) {
     app->cfg_theme_mode = app->theme_mode;
     app->cfg_style_vibe = app->style_vibe;
     app->cfg_syntax_theme = app->syntax_theme;
+    app->cfg_pick_target = 0;
     app->show_config = true;
     app->show_models = false;
     app->show_palette = false;
     app->focus = FOCUS_CFG_MODEL;
     caret_reset(app);
+    if (app->models_count == 0) start_cfg_models_fetch(app);
 }
 
 static void write_toml_escaped(FILE *fp, const char *key, const char *val) {
@@ -6333,6 +6558,18 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
                                         }
                                     }
+                                    if ((blk->text && blk->len > 0) || blk->kind == FLY_BLK_TABLE || blk->kind == FLY_BLK_CHART) {
+                                        CLAY({
+                                            .id = CLAY_IDI("SaveAsBtn", blk->id),
+                                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 7, 2, 2 } },
+                                            .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        }) {
+                                            emit_ui_icon(app, FLY_ICON_EXPORT, 11.0f, text_dim);
+                                            CLAY_TEXT(CLAY_STRING("Save As"),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                        }
+                                    }
                                     if (blk->kind != FLY_BLK_USER && blk->kind != FLY_BLK_PROSE) {
                                         bool is_pin = (app->pinned_block_id == blk->id);
                                         CLAY({
@@ -7394,6 +7631,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     bool running = true;
     bool dirty = true;
     float mx = 0.0f, my = 0.0f;
+    float wheel_x = 0.0f;
     float wheel_y = 0.0f;
     bool mouse_down = false;
 
@@ -7406,7 +7644,14 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
             fly_text_set_dpi_scale(&app.te, app.dpi);
             Clay_SetLayoutDimensions((Clay_Dimensions){ (float)app.win_w, (float)app.win_h });
             Clay_SetPointerState((Clay_Vector2){ mx, my }, mouse_down);
-            Clay_UpdateScrollContainers(false, (Clay_Vector2){ 0.0f, wheel_y }, 0.016f);
+            /* Clay v0.14 multiplies scrollDelta internally by 10.0f — keep gain natural for macOS trackpad/mouse. */
+            float wx = wheel_x, wy = wheel_y;
+            if (wy > 12.0f) wy = 12.0f;
+            if (wy < -12.0f) wy = -12.0f;
+            if (wx > 12.0f) wx = 12.0f;
+            if (wx < -12.0f) wx = -12.0f;
+            Clay_UpdateScrollContainers(false, (Clay_Vector2){ wx, wy }, 0.016f);
+            wheel_x = 0.0f;
             wheel_y = 0.0f;
 
             app.frames++;
@@ -7632,7 +7877,9 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     dirty = true;
                     break;
                 case SDL_EVENT_MOUSE_WHEEL:
-                    wheel_y += ev.wheel.y * 42.0f;
+                    /* Clay multiplies scrollDelta by 10 internally (~16 px/unit gives calm, natural macOS scrolling). */
+                    wheel_x += ev.wheel.x * 1.6f;
+                    wheel_y += ev.wheel.y * 1.6f;
                     dirty = true;
                     break;
                 case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -7725,6 +7972,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         if (cb && Clay_PointerOver(CLAY_ID("CtxCopy")) && cb->text) {
                             SDL_SetClipboardText(cb->text);
                             snprintf(app.status_msg, sizeof(app.status_msg), "Copied block");
+                        } else if (cb && Clay_PointerOver(CLAY_ID("CtxSaveAs"))) {
+                            trigger_block_save_as(&app, cb);
                         } else if (cb && Clay_PointerOver(CLAY_ID("CtxFav")) && cb->text) {
                             toggle_block_favorite(&app, cb);
                         } else if (cb && Clay_PointerOver(CLAY_ID("CtxPin"))) {
@@ -7884,7 +8133,9 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 snprintf(app.cfg_url, sizeof(app.cfg_url), "%s", pp->base_url);
                                 app.cfg_url_len = strlen(app.cfg_url); app.cfg_url_caret = app.cfg_url_len;
                                 app.cfg_key[0] = '\0'; app.cfg_key_len = 0; app.cfg_key_caret = 0;
+                                app.cfg_pick_target = 0;
                                 input_sel_clear(&app);
+                                start_cfg_models_fetch(&app);
                             }
                         }
                         for (size_t mi = 0; mi < app.rt->mcp_commands_len && mi < 4; mi++) {
@@ -7917,6 +8168,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 snprintf(app.cfg_model, sizeof(app.cfg_model), "%s", k_pre[i].model);
                                 app.cfg_model_len = strlen(app.cfg_model); app.cfg_model_caret = app.cfg_model_len;
                                 app.focus = FOCUS_CFG_KEY; input_sel_clear(&app);
+                                start_cfg_models_fetch(&app);
                             }
                         }
                         for (int i = 0; i < 3; i++) {
@@ -7924,9 +8176,56 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 app.cfg_provider_idx = i;
                             }
                         }
+                        if (app.cfg_pick_target != 0) {
+                            char mopt[8][256];
+                            const char *q = (app.cfg_pick_target == 1) ? app.cfg_model : app.cfg_aux;
+                            int mc = collect_cfg_model_matches(&app, q, mopt, 8);
+                            bool picked = false;
+                            for (int mi = 0; mi < mc; mi++) {
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgModelOpt"), (uint32_t)mi))) {
+                                    if (app.cfg_pick_target == 1) {
+                                        snprintf(app.cfg_model, sizeof(app.cfg_model), "%s", mopt[mi]);
+                                        app.cfg_model_len = strlen(app.cfg_model);
+                                        app.cfg_model_caret = app.cfg_model_len;
+                                    } else {
+                                        snprintf(app.cfg_aux, sizeof(app.cfg_aux), "%s", mopt[mi]);
+                                        app.cfg_aux_len = strlen(app.cfg_aux);
+                                        app.cfg_aux_caret = app.cfg_aux_len;
+                                    }
+                                    app.cfg_pick_target = 0;
+                                    picked = true;
+                                    break;
+                                }
+                            }
+                            if (picked) { dirty = true; break; }
+                        }
+                        if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgFetchModels")))) {
+                            if (app.cfg_pick_target == 1) {
+                                app.cfg_pick_target = 0;
+                            } else {
+                                app.cfg_pick_target = 1;
+                                app.focus = FOCUS_CFG_MODEL;
+                                input_sel_clear(&app);
+                                start_cfg_models_fetch(&app);
+                            }
+                            dirty = true;
+                            break;
+                        }
+                        if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgPickAux")))) {
+                            if (app.cfg_pick_target == 2) {
+                                app.cfg_pick_target = 0;
+                            } else {
+                                app.cfg_pick_target = 2;
+                                app.focus = FOCUS_CFG_AUX;
+                                input_sel_clear(&app);
+                                if (app.models_count == 0) start_cfg_models_fetch(&app);
+                            }
+                            dirty = true;
+                            break;
+                        }
                         if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgName")))) { app.focus = FOCUS_CFG_NAME; input_sel_clear(&app); }
-                        else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgModel")))) { app.focus = FOCUS_CFG_MODEL; input_sel_clear(&app); }
-                        else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgAux")))) { app.focus = FOCUS_CFG_AUX; input_sel_clear(&app); }
+                        else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgModel")))) { app.focus = FOCUS_CFG_MODEL; app.cfg_pick_target = 1; input_sel_clear(&app); }
+                        else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgAux")))) { app.focus = FOCUS_CFG_AUX; app.cfg_pick_target = 2; input_sel_clear(&app); }
                         else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgMcpCmd")))) { app.focus = FOCUS_CFG_MCP; input_sel_clear(&app); }
                         else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgMcpAdd"))) && app.cfg_mcp_cmd_len > 0) {
                             (void)fly_runtime_mcp_command_add(app.rt, app.cfg_mcp_cmd);
@@ -7962,6 +8261,11 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             input_sel_clear(&app);
                         }
                     } else if (app.show_models) {
+                        if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ModelsRefreshBtn")))) {
+                            start_models_fetch(&app, app.rt->provider_buf, app.rt->base_url_buf, app.rt->api_key);
+                            dirty = true;
+                            break;
+                        }
                         model_pick_item_t mitems[48];
                         int mcount = collect_model_pick_items(&app, mitems, 48);
                         int mlim = mcount < 12 ? mcount : 12;
@@ -8434,6 +8738,12 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CopyBtn"), blk->id))) {
                                 SDL_SetClipboardText(blk->text);
                                 snprintf(app.status_msg, sizeof(app.status_msg), (blk->kind == FLY_BLK_SVG) ? "Copied raw SVG!" : "Copied!");
+                                block_ui_hit = true;
+                                continue;
+                            }
+                            if (((blk->text && blk->len > 0) || blk->kind == FLY_BLK_TABLE || blk->kind == FLY_BLK_CHART) &&
+                                Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("SaveAsBtn"), blk->id))) {
+                                trigger_block_save_as(&app, blk);
                                 block_ui_hit = true;
                                 continue;
                             }

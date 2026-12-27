@@ -101,4 +101,5 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit` and `Regen` on user prompt blocks branch non-destructively strictly before that turn in SQLite; `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
 - **Paginated sidebar:** Initially loads 50 SQLite sessions with `Load N more` pagination; FTS5 search queries the full database.
 - **Favorites:** Click `Fav` on any text-bearing block header to star/unstar it into SQLite `favorites`.
+- **Save As:** Click `Save As` on any block header (or right-click → **Save As...**) to export via the native macOS save dialog (`.svg` for SVG/charts, `.csv` for tables, `.json` for widgets/JSON, `.patch` for diffs, auto-detected source extensions, or `.md`).
 - **Actionable diffs:** `edit` tool calls render as unified/split diff cards; `Reject` reverts the hunk on disk atomically and `Accept` re-applies it.
