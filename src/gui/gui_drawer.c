@@ -24,7 +24,9 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                     .backgroundColor = sidebar_bg,
                     .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
                 }) {
-                    if (app->drawer_mode == 1) {
+                    if (app->drawer_mode == 3) {
+                        gui_draw_settings_page(app, th, d_inner_w);
+                    } else if (app->drawer_mode == 1) {
                         size_t ttot = fly_tour_step_count();
                         size_t tdone = fly_tour_done_count(app->tour_done_mask);
                         float frac = ttot > 0 ? ((float)tdone / (float)ttot) : 0.0f;

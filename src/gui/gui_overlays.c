@@ -772,24 +772,28 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
             }
         }
 
-        /* Section Tabs */
+        /* Section Tabs (2 compact rows so all 4 fit cleanly in slide-out drawer) */
         CLAY({
             .layout = {
-                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .layoutDirection = CLAY_TOP_TO_BOTTOM,
                 .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
                 .childGap = 6,
             },
         }) {
-            for (int t = 0; t < 4; t++) {
-                bool act = (app->cfg_tab == t);
-                CLAY({
-                    .id = CLAY_IDI("CfgTab", (uint32_t)t),
-                    .layout = { .padding = { 14, 14, 8, 8 } },
-                    .backgroundColor = act ? accent_bg : (Clay_Hovered() ? card_hi : card),
-                    .cornerRadius = CLAY_CORNER_RADIUS(8),
-                }) {
-                    CLAY_TEXT(str_arena_cstr(&app->sarena, k_tabs[t]),
-                              CLAY_TEXT_CONFIG({ .fontId = act ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 14, .textColor = act ? accent : text_dim }));
+            for (int r = 0; r < 2; r++) {
+                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6 } }) {
+                    for (int t = r * 2; t < r * 2 + 2; t++) {
+                        bool act = (app->cfg_tab == t);
+                        CLAY({
+                            .id = CLAY_IDI("CfgTab", (uint32_t)t),
+                            .layout = { .padding = { 14, 14, 8, 8 } },
+                            .backgroundColor = act ? accent_bg : (Clay_Hovered() ? card_hi : card),
+                            .cornerRadius = CLAY_CORNER_RADIUS(8),
+                        }) {
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, k_tabs[t]),
+                                      CLAY_TEXT_CONFIG({ .fontId = act ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 14, .textColor = act ? accent : text_dim }));
+                        }
+                    }
                 }
             }
         }
@@ -838,15 +842,19 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
                 }
 
                 CLAY_TEXT(CLAY_STRING("Quick Presets"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
-                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8 } }) {
+                CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = 6 } }) {
                     static const char *const k_presets[6] = { "OpenAI", "OpenRouter", "Ollama", "LM Studio", "Gemini", "Unsloth" };
-                    for (int i = 0; i < 6; i++) {
-                        CLAY({
-                            .id = CLAY_IDI("CfgPreset", (uint32_t)i),
-                            .layout = { .padding = { 11, 11, 6, 6 } },
-                            .backgroundColor = Clay_Hovered() ? accent_bg : bg,
-                            .cornerRadius = CLAY_CORNER_RADIUS(7),
-                        }) { CLAY_TEXT(str_arena_cstr(&app->sarena, k_presets[i]), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = text_hi })); }
+                    for (int row = 0; row < 2; row++) {
+                        CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8 } }) {
+                            for (int i = row * 3; i < (row + 1) * 3; i++) {
+                                CLAY({
+                                    .id = CLAY_IDI("CfgPreset", (uint32_t)i),
+                                    .layout = { .padding = { 12, 12, 6, 6 } },
+                                    .backgroundColor = Clay_Hovered() ? accent_bg : bg,
+                                    .cornerRadius = CLAY_CORNER_RADIUS(7),
+                                }) { CLAY_TEXT(str_arena_cstr(&app->sarena, k_presets[i]), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = text_hi })); }
+                            }
+                        }
                     }
                 }
 
@@ -1044,13 +1052,15 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
 
                 CLAY_TEXT(CLAY_STRING("Syntax Highlight Theme (high-contrast)"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                 CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = 6 } }) {
-                    for (int row = 0; row < 2; row++) {
+                    for (int row = 0; row < 4; row++) {
+                        int start = row * 3;
+                        if (start >= fly_syntax_theme_count()) break;
                         CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8 } }) {
-                            for (int i = row * 5; i < (row + 1) * 5 && i < fly_syntax_theme_count(); i++) {
+                            for (int i = start; i < start + 3 && i < fly_syntax_theme_count(); i++) {
                                 bool act = (app->cfg_syntax_theme == i);
                                 CLAY({
                                     .id = CLAY_IDI("CfgSyntax", (uint32_t)i),
-                                    .layout = { .padding = { 11, 11, 7, 7 } },
+                                    .layout = { .padding = { 10, 10, 6, 6 } },
                                     .backgroundColor = act ? accent_bg : bg,
                                     .cornerRadius = CLAY_CORNER_RADIUS(7),
                                 }) {

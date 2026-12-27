@@ -3903,7 +3903,9 @@ static void open_config_modal(gui_app_t *app) {
     app->cfg_syntax_theme = app->syntax_theme;
     app->cfg_pick_target = 0;
     app->show_config = true;
-    app->show_favorites = false;
+    app->show_drawer = true;
+    app->drawer_mode = 3;
+    if (app->drawer_w < 520.0f) app->drawer_w = 520.0f;
     app->show_models = false;
     app->show_palette = false;
     app->focus = (app->cfg_tab == 0) ? FOCUS_CFG_MODEL : ((app->cfg_tab == 3) ? FOCUS_CFG_MCP : FOCUS_COMPOSER);
@@ -4019,6 +4021,7 @@ static void save_config_modal(gui_app_t *app) {
     snprintf(g_syntax_save_str, sizeof(g_syntax_save_str), "%s", fly_syntax_theme_name(app->syntax_theme));
     bool ok = persist_config_toml(app->rt, app->rt->provider_buf, app->rt->model_buf, app->rt->base_url_buf);
     app->show_config = false;
+    if (app->drawer_mode == 3) app->show_drawer = false;
     app->focus = FOCUS_COMPOSER;
     caret_reset(app);
     snprintf(app->status_msg, sizeof(app->status_msg), ok ? "Saved %s" : "Save failed", prof_name);
@@ -6160,15 +6163,16 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                 CLAY_TEXT(CLAY_STRING("Cmd+K"),
                           CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = text_dim }));
             }
-            CLAY({
+                bool cfg_on = app->show_config && app->show_drawer && app->drawer_mode == 3;
+                CLAY({
                 .id = CLAY_ID("ConfigBtn"),
                 .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 5, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 10, 10, 5, 5 } },
-                .backgroundColor = app->show_config ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                .backgroundColor = cfg_on ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
                 .cornerRadius = CLAY_CORNER_RADIUS(6),
             }) {
-                emit_ui_icon(app, FLY_ICON_SETTINGS, 13.0f, app->show_config ? accent : text_dim);
+                emit_ui_icon(app, FLY_ICON_SETTINGS, 13.0f, cfg_on ? accent : text_dim);
                 CLAY_TEXT(CLAY_STRING("Config"),
-                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->show_config ? accent : text_dim }));
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = cfg_on ? accent : text_dim }));
             }
             {
                 char tour_lbl[32];
@@ -6451,7 +6455,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                 .clip = { .vertical = true },
             }) {
                 /* Scrollable Stream Container (or 2x2 multi-session matrix). */
-                if (app->grid_2x2) {
+                if (app->grid_2x2 && !app->show_favorites) {
                     float quad_h = fmaxf(110.0f, (stream_h - 10.0f) * 0.5f);
                     float quad_inner_w = fmaxf(140.0f, (pane_w - side_pad * 2.0f - 10.0f) * 0.5f - 28.0f);
                     CLAY({
@@ -6572,10 +6576,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                     },
                     .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
                 }) {
-                    if (app->show_config) {
-                        gui_theme_t _sth = { .bg = bg, .sidebar_bg = sidebar_bg, .card = card, .card_hi = card_hi, .user_bg = user_bg, .err_bg = err_bg, .border = border, .accent = accent, .accent_bg = accent_bg, .green = green, .amber = amber, .red = red, .text_hi = text_hi, .text_dim = text_dim };
-                        gui_draw_settings_page(app, &_sth, stream_inner_w);
-                    } else if (app->show_favorites) {
+                    if (app->show_favorites) {
                         /* Reverse-chronological /favorites summary page */
                         CLAY({
                             .layout = {
@@ -8468,7 +8469,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         }
-                    } else if (app.show_config && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SettingsPage")))) {
+                    } else if (app.show_config && app.show_drawer && app.drawer_mode == 3 &&
+                               Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SettingsPage")))) {
                         for (int t = 0; t < 4; t++) {
                             if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgTab"), (uint32_t)t))) {
                                 app.cfg_tab = t;
@@ -8634,6 +8636,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         if (!hit_syn && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgSave")))) { input_sel_clear(&app); save_config_modal(&app); }
                         else if (!hit_syn && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgCancel")))) {
                             app.show_config = false;
+                            if (app.drawer_mode == 3) app.show_drawer = false;
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         }
@@ -8702,8 +8705,9 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         app.focus = FOCUS_PALETTE;
                         app.palette_sel = 0;
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ConfigBtn")))) {
-                        if (app.show_config) {
+                        if (app.show_config && app.show_drawer && app.drawer_mode == 3) {
                             app.show_config = false;
+                            app.show_drawer = false;
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         } else {
@@ -8725,12 +8729,14 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             input_sel_clear(&app);
                         }
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("TourBtn")))) {
+                        app.show_config = false;
                         if (app.show_drawer && app.drawer_mode == 1) {
                             app.show_drawer = false;
                         } else {
                             tour_open(&app);
                         }
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ChangesBtn")))) {
+                        app.show_config = false;
                         if (app.show_drawer && app.drawer_mode == 2) {
                             app.show_drawer = false;
                         } else {
@@ -8770,6 +8776,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("GridToggle")))) {
                         grid_toggle(&app);
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("DrawerToggle")))) {
+                        app.show_config = false;
                         if (app.show_drawer && app.drawer_mode == 0) {
                             app.show_drawer = false;
                         } else {
@@ -9582,6 +9589,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         }
                         if (key == SDLK_ESCAPE) {
                             app.show_config = false;
+                            if (app.drawer_mode == 3) app.show_drawer = false;
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         } else if (key == SDLK_TAB) {
