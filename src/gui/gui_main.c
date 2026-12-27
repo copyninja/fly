@@ -6056,8 +6056,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
     float sidebar_w = app->show_sidebar ? app->sidebar_w : 0.0f;
     float drawer_w  = app->show_drawer ? app->drawer_w : 0.0f;
     float pane_w    = (float)app->win_w - sidebar_w - drawer_w;
-    float max_col   = app->grid_2x2 ? 99999.0f : 780.0f;
-    float side_pad  = app->grid_2x2 ? 16.0f : ((pane_w > max_col + 64.0f) ? floorf((pane_w - max_col) * 0.5f) : 22.0f);
+    float side_pad  = 16.0f;
     float stream_inner_w = pane_w - side_pad * 2.0f - 28.0f;
     if (stream_inner_w < 260.0f) stream_inner_w = 260.0f;
 
