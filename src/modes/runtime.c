@@ -1327,6 +1327,37 @@ fly_status_t fly_runtime_fork_session(
     return FLY_OK;
 }
 
+fly_status_t fly_runtime_fork_before_text(
+    fly_runtime_t *rt,
+    const char    *user_text
+) {
+    if (rt == nullptr || rt->store == nullptr || user_text == nullptr || user_text[0] == '\0') {
+        return FLY_ERR_INVALID_ARG;
+    }
+    fly_entry_record_t *entries = nullptr;
+    size_t count = 0;
+    if (fly_store_build_context_entries(rt->store, rt->session.id, nullptr, &entries, &count) != FLY_OK) {
+        return FLY_ERR_IO;
+    }
+    size_t match_idx = SIZE_MAX;
+    for (size_t i = count; i > 0; i--) {
+        size_t idx = i - 1u;
+        if (entries[idx].kind == FLY_ENTRY_MESSAGE && entries[idx].role == FLY_ROLE_USER &&
+            entries[idx].text_body != nullptr && strcmp(entries[idx].text_body, user_text) == 0) {
+            match_idx = idx;
+            break;
+        }
+    }
+    fly_entry_record_array_free(entries, count);
+    if (match_idx == SIZE_MAX) return FLY_ERR_NOT_FOUND;
+    if (match_idx == 0) {
+        char parent_id[64];
+        snprintf(parent_id, sizeof(parent_id), "%s", rt->session.id);
+        return fly_runtime_new_session(rt, nullptr, parent_id);
+    }
+    return fly_runtime_fork_session(rt, nullptr, match_idx);
+}
+
 uint64_t fly_runtime_estimate_context_tokens(const fly_runtime_t *rt) {
     if (rt == nullptr) return 0;
     uint64_t total = 0;

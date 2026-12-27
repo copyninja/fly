@@ -1147,6 +1147,56 @@ fly_status_t fly_store_docs_fts_search(
     return FLY_OK;
 }
 
+fly_status_t fly_store_usage_by_model(
+    fly_store_t             *store,
+    size_t                   limit,
+    fly_usage_model_stat_t **out_stats,
+    size_t                  *out_count
+) {
+    if (store == nullptr || out_stats == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_stats = nullptr;
+    *out_count = 0;
+    if (limit == 0) limit = 16;
+
+    const char *sql =
+        "SELECT COALESCE(NULLIF(model,''), 'unknown'), COUNT(*), "
+        "       COALESCE(SUM(in_tokens),0), COALESCE(SUM(out_tokens),0), "
+        "       COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_total),0.0) "
+        "FROM entries WHERE total_tokens > 0 OR in_tokens > 0 OR out_tokens > 0 "
+        "GROUP BY COALESCE(NULLIF(model,''), 'unknown') "
+        "ORDER BY SUM(total_tokens) DESC LIMIT ?1;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)limit);
+
+    size_t cap = 8, count = 0;
+    fly_usage_model_stat_t *arr = calloc(cap, sizeof(fly_usage_model_stat_t));
+    if (!arr) { sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (count == cap) {
+            cap *= 2;
+            fly_usage_model_stat_t *na = realloc(arr, cap * sizeof(fly_usage_model_stat_t));
+            if (!na) { free(arr); sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+            arr = na;
+        }
+        fly_usage_model_stat_t *s = &arr[count++];
+        memset(s, 0, sizeof(*s));
+        const unsigned char *m = sqlite3_column_text(st, 0);
+        snprintf(s->model, sizeof(s->model), "%s", m ? (const char *)m : "unknown");
+        s->turns = (uint64_t)sqlite3_column_int64(st, 1);
+        s->in_tokens = (uint64_t)sqlite3_column_int64(st, 2);
+        s->out_tokens = (uint64_t)sqlite3_column_int64(st, 3);
+        s->total_tokens = (uint64_t)sqlite3_column_int64(st, 4);
+        s->reported_cost = sqlite3_column_double(st, 5);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) { free(arr); return FLY_ERR_IO; }
+    *out_stats = arr;
+    *out_count = count;
+    return FLY_OK;
+}
+
 fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out) {
     fly_session_record_t sess = {};
     fly_status_t st = fly_store_session_get(store, session_id, &sess);

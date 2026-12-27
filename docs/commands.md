@@ -48,7 +48,9 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/providers` — list all saved named provider profiles
 - `/provider <name>` — switch to a saved provider profile (add/edit/delete in `/config`)
 - `/models` — open the searchable Provider & Model Picker overlay (also click the top-bar `provider / model` pill) and fetch live `/v1/models` entries
-- `/changes` (or `/diff-ws`) — open the Workspace Changes drawer showing live `git diff` hunks with per-hunk `Revert`
+- `/changes` (or `/diff-ws`) — open the Workspace Changes git panel (Unstaged / Staged tabs, untracked files, Stage / Unstage / Stage All, per-hunk Revert, and Commit; refreshes asynchronously and auto-updates after `edit`/`write`/`bash`)
+- `/tree` — render a visual pan/zoom DAG of recent sessions and forks from SQLite
+- `/stats` — display session token/cost stats (with local fallback pricing when omitted) plus a native bar chart of SQLite token usage by model
 - `/queue <prompt>` — queue a follow-up prompt to run automatically after the current streaming turn finishes (also click `Queue` next to `Stop`)
 - `/skills` — discover `SKILL.md` skills in `~/.fly/skills/` and `.fly/skills/`
 - `/mcp [resources|read <server> <uri>|prompts|reload]` — list connected MCP (JSON-RPC 2.0 over stdio) servers & tools, inspect resources/prompts, or reload configured `[mcp]` servers (also editable in `/config`)
@@ -92,7 +94,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - **Clipboard image paste:** Pressing `Cmd+V` inside the prompt box decodes PNG/JPEG/BMP/GIF clipboard images into SQLite `blobs` and renders them inline.
 - **Right-click block menu:** Right-click any stream block for **Copy text**, **Favorite / Unfavorite**, **Pin to drawer**, **Render as chart** (for tables), or **Delete block**.
 - **Resizable panes & native cursors:** Drag the right edge of the Sidebar or left edge of the Artifact Drawer to resize; cursors switch automatically between arrow, I-beam, hand, and resize arrows.
-- **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit` and `Regen` appear on user prompt blocks; `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
+- **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit` and `Regen` on user prompt blocks branch non-destructively strictly before that turn in SQLite; `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
 - **Paginated sidebar:** Initially loads 50 SQLite sessions with `Load N more` pagination; FTS5 search queries the full database.
 - **Favorites:** Click `Fav` on any text-bearing block header to star/unstar it into SQLite `favorites`.
 - **Actionable diffs:** `edit` tool calls render as unified/split diff cards; `Reject` reverts the hunk on disk atomically and `Accept` re-applies it.

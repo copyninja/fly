@@ -185,6 +185,22 @@ void                       fly_store_close(fly_store_t *store);
     int64_t     *out_id
 );
 
+typedef struct fly_usage_model_stat {
+    char     model[128];
+    uint64_t turns;
+    uint64_t in_tokens;
+    uint64_t out_tokens;
+    uint64_t total_tokens;
+    double   reported_cost;
+} fly_usage_model_stat_t;
+
+[[nodiscard]] fly_status_t fly_store_usage_by_model(
+    fly_store_t             *store,
+    size_t                   limit,
+    fly_usage_model_stat_t **out_stats,
+    size_t                  *out_count
+);
+
 /* Explicit JSONL export for human inspection / interoperability. */
 [[nodiscard]] fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out);
 

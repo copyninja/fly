@@ -161,6 +161,11 @@ typedef struct fly_image_attachment {
     const char    *up_to_text, /* optional matching user/assistant body; nullptr = fork full */
     size_t         max_entries
 );
+/* Non-destructive branch fork strictly BEFORE the matching user message text. */
+[[nodiscard]] fly_status_t fly_runtime_fork_before_text(
+    fly_runtime_t *rt,
+    const char    *user_text
+);
 
 /* Fetch live model IDs from provider's /v1/models endpoint (caller frees each string & array). */
 [[nodiscard]] fly_status_t fly_runtime_fetch_models(

@@ -9,6 +9,7 @@
 #include "gui_clay.h"
 #include "gui_docx.h"
 #include "gui_export.h"
+#include "gui_git.h"
 #include "gui_gpu.h"
 #include "gui_icon.h"
 #include "gui_img.h"
@@ -18,6 +19,7 @@
 #include "gui_syntax.h"
 #include "gui_text.h"
 #include "gui_tour.h"
+#include "gui_usage.h"
 #include "gui_viz.h"
 #include "gui_widgets.h"
 
@@ -156,6 +158,8 @@ typedef enum : uint8_t {
     UI_EV_APPROVAL_REQ,
     UI_EV_QUAD_TEXT,
     UI_EV_QUAD_DONE,
+    UI_EV_MODELS_DONE,
+    UI_EV_CHANGES_DONE,
 } ui_ev_kind_t;
 
 typedef struct ui_ev {
@@ -231,6 +235,7 @@ typedef enum : uint8_t {
     FOCUS_EXP_DIR,
     FOCUS_EXP_NAME,
     FOCUS_RENAME,
+    FOCUS_GIT_COMMIT,
 } focus_target_t;
 
 typedef struct history_vec {
@@ -362,16 +367,26 @@ typedef struct gui_app {
     char                 *q_prompt_queue[4][8];
     size_t                q_queue_len[4];
 
-    /* G4: Pinned split Artifact Drawer (0=pinned block, 1=Tour, 2=Workspace git diff changes) */
+    /* G4: Pinned split Artifact Drawer (0=pinned block, 1=Tour, 2=Workspace git changes) */
     bool                  show_drawer;
     int                   drawer_mode;
     uint32_t              pinned_block_id;
     size_t                tour_active_idx;
     uint32_t              tour_done_mask;
-    char                 *changes_diff;
-    size_t                changes_diff_len;
+    fly_git_changes_t     git_changes;
+    bool                  git_show_staged;
+    char                  git_commit_buf[256];
+    size_t                git_commit_len;
+    size_t                git_commit_caret;
     int8_t                changes_hunk_state[64];
-    char                  changes_msg[128];
+    char                  changes_msg[160];
+    /* Non-blocking background git diff refresh worker */
+    pthread_t             changes_worker;
+    bool                  changes_worker_active;
+    bool                  changes_loading;
+    pthread_mutex_t       changes_mu;
+    bool                  changes_mu_init;
+    fly_git_changes_t     pending_git_changes;
 
     /* Searchable Provider & Model Picker Overlay (TopBar pill & /models) */
     bool                  show_models;
@@ -382,6 +397,17 @@ typedef struct gui_app {
     char                **models_list;
     size_t                models_count;
     char                  models_msg[128];
+    /* Non-blocking background /v1/models fetch worker */
+    pthread_t             models_worker;
+    bool                  models_worker_active;
+    bool                  models_loading;
+    pthread_mutex_t       models_mu;
+    bool                  models_mu_init;
+    char                **pending_models_list;
+    size_t                pending_models_count;
+    char                  pending_models_msg[128];
+    /* True tree-branch Edit target (forks strictly before this user text on submit) */
+    char                  edit_fork_text[4096];
 
     /* G4: Cmd+K Command Palette */
     bool                  show_palette;
@@ -1081,6 +1107,7 @@ int fly_gui_self_test(void) {
         }
     }
     bool tour_ok = fly_tour_self_test() && svg_fence_ok && prof_ok &&
+                   fly_git_self_test() && fly_usage_self_test() &&
                    parse_style_vibe("warm") == 1 && parse_style_vibe("crisp") == 0 &&
                    fly_runtime_tool_pattern_match("bash:rm -rf,web_*", "bash", "{\"cmd\":\"rm -rf /tmp/x\"}") &&
                    !fly_runtime_tool_pattern_match("bash:rm -rf", "bash", "{\"cmd\":\"ls\"}") &&
@@ -1687,6 +1714,52 @@ static void apply_model_pick_item(gui_app_t *app, const model_pick_item_t *it) {
     caret_reset(app);
 }
 
+typedef struct async_models_job {
+    gui_app_t *app;
+    char       provider[128];
+    char       base_url[1024];
+    char      *api_key;
+} async_models_job_t;
+
+static void *models_worker_main(void *arg) {
+    async_models_job_t *job = (async_models_job_t *)arg;
+    gui_app_t *app = job->app;
+    fly_runtime_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    fly_runtime_opts_t opts = {
+        .mode = FLY_MODE_PRINT,
+        .no_session = true,
+        .no_tools = true,
+        .provider = job->provider,
+        .base_url = job->base_url,
+        .api_key = job->api_key,
+    };
+    char **list = nullptr;
+    size_t n = 0;
+    bool ok = false;
+    if (fly_runtime_init(&tmp, &opts) == FLY_OK) {
+        ok = (fly_runtime_fetch_models(&tmp, &list, &n) == FLY_OK && n > 0);
+        fly_runtime_destroy(&tmp);
+    }
+    if (app->models_mu_init) {
+        pthread_mutex_lock(&app->models_mu);
+        for (size_t i = 0; i < app->pending_models_count; i++) free(app->pending_models_list[i]);
+        free(app->pending_models_list);
+        app->pending_models_list = ok ? list : nullptr;
+        app->pending_models_count = ok ? n : 0;
+        if (ok) snprintf(app->pending_models_msg, sizeof(app->pending_models_msg), "Loaded %zu models from %s", n, job->provider);
+        else snprintf(app->pending_models_msg, sizeof(app->pending_models_msg), "No live /v1/models response (saved profiles ready)");
+        pthread_mutex_unlock(&app->models_mu);
+    } else if (ok) {
+        for (size_t i = 0; i < n; i++) free(list[i]);
+        free(list);
+    }
+    free(job->api_key);
+    free(job);
+    ui_ev_push(&app->evq, UI_EV_MODELS_DONE, "", "", !ok);
+    return nullptr;
+}
+
 static void open_models_overlay(gui_app_t *app, bool fetch_live) {
     app->show_models = true;
     app->show_palette = false;
@@ -1698,63 +1771,65 @@ static void open_models_overlay(gui_app_t *app, bool fetch_live) {
     app->models_filter_caret = 0;
     app->focus = FOCUS_MODELS;
     caret_reset(app);
-    if (fetch_live) {
-        free_models_list(app);
-        char **list = nullptr;
-        size_t n = 0;
-        if (fly_runtime_fetch_models(app->rt, &list, &n) == FLY_OK && n > 0) {
-            app->models_list = list;
-            app->models_count = n;
-            snprintf(app->models_msg, sizeof(app->models_msg), "Loaded %zu models from %s", n, app->rt->provider_buf);
-        } else {
-            snprintf(app->models_msg, sizeof(app->models_msg), "No live /v1/models response (saved profiles ready)");
+    if (fetch_live && !app->models_loading) {
+        async_models_job_t *job = calloc(1, sizeof(*job));
+        if (job) {
+            job->app = app;
+            snprintf(job->provider, sizeof(job->provider), "%s", app->rt->provider_buf);
+            snprintf(job->base_url, sizeof(job->base_url), "%s", app->rt->base_url_buf);
+            job->api_key = (app->rt->api_key && app->rt->api_key[0]) ? strdup(app->rt->api_key) : nullptr;
+            app->models_loading = true;
+            snprintf(app->models_msg, sizeof(app->models_msg), "Fetching /v1/models...");
+            if (pthread_create(&app->models_worker, nullptr, models_worker_main, job) == 0) {
+                app->models_worker_active = true;
+            } else {
+                free(job->api_key);
+                free(job);
+                app->models_loading = false;
+                snprintf(app->models_msg, sizeof(app->models_msg), "Failed to spawn model fetch worker");
+            }
         }
     }
 }
 
+typedef struct async_changes_job {
+    gui_app_t *app;
+    char       cwd[1024];
+} async_changes_job_t;
+
+static void *changes_worker_main(void *arg) {
+    async_changes_job_t *job = (async_changes_job_t *)arg;
+    gui_app_t *app = job->app;
+    fly_git_changes_t snap;
+    fly_git_load_changes(job->cwd, &snap);
+    if (app->changes_mu_init) {
+        pthread_mutex_lock(&app->changes_mu);
+        fly_git_changes_free(&app->pending_git_changes);
+        app->pending_git_changes = snap;
+        pthread_mutex_unlock(&app->changes_mu);
+    } else {
+        fly_git_changes_free(&snap);
+    }
+    free(job);
+    ui_ev_push(&app->evq, UI_EV_CHANGES_DONE, "", "", false);
+    return nullptr;
+}
+
 static void refresh_workspace_changes(gui_app_t *app) {
-    free(app->changes_diff);
-    app->changes_diff = nullptr;
-    app->changes_diff_len = 0;
-    memset(app->changes_hunk_state, 0, sizeof(app->changes_hunk_state));
-    if (!app->rt || !app->rt->cwd[0] || strcmp(app->rt->cwd, "/") == 0) {
-        snprintf(app->changes_msg, sizeof(app->changes_msg), "No workspace cwd");
-        return;
+    if (!app || app->changes_loading) return;
+    async_changes_job_t *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->app = app;
+    snprintf(job->cwd, sizeof(job->cwd), "%s", app->rt ? app->rt->cwd : "");
+    app->changes_loading = true;
+    snprintf(app->changes_msg, sizeof(app->changes_msg), "Refreshing git diff...");
+    if (pthread_create(&app->changes_worker, nullptr, changes_worker_main, job) == 0) {
+        app->changes_worker_active = true;
+    } else {
+        free(job);
+        app->changes_loading = false;
+        snprintf(app->changes_msg, sizeof(app->changes_msg), "Failed to start git diff worker");
     }
-    char cmd[1200];
-    size_t pos = (size_t)snprintf(cmd, sizeof(cmd), "git -C '");
-    for (const char *s = app->rt->cwd; *s && pos + 8 < sizeof(cmd); s++) {
-        if (*s == '\'') { memcpy(cmd + pos, "'\\''", 4); pos += 4; }
-        else cmd[pos++] = *s;
-    }
-    snprintf(cmd + pos, sizeof(cmd) - pos, "' diff --no-color 2>/dev/null");
-    FILE *fp = popen(cmd, "r");
-    if (!fp) {
-        snprintf(app->changes_msg, sizeof(app->changes_msg), "Failed to run git diff");
-        return;
-    }
-    fly_buf_t db;
-    fly_buf_init(&db);
-    char chunk[4096];
-    size_t nr;
-    while ((nr = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
-        if (db.len > 256u * 1024u) break;
-        (void)fly_buf_append(&db, chunk, nr);
-    }
-    int rc = pclose(fp);
-    if (rc != 0 && db.len == 0) {
-        fly_buf_free(&db);
-        snprintf(app->changes_msg, sizeof(app->changes_msg), "Not a git repo or no changes");
-        return;
-    }
-    if (db.len == 0) {
-        fly_buf_free(&db);
-        snprintf(app->changes_msg, sizeof(app->changes_msg), "Working tree clean");
-        return;
-    }
-    app->changes_diff = db.data;
-    app->changes_diff_len = db.len;
-    snprintf(app->changes_msg, sizeof(app->changes_msg), "%zu bytes changed", db.len);
 }
 
 static bool prompt_queue_push(gui_app_t *app, const char *text) {
@@ -2541,6 +2616,10 @@ static void drain_agent_events(gui_app_t *app) {
                     free(app->pending_edit_new); app->pending_edit_new = nullptr;
                     app->pending_edit_path[0] = '\0';
                 }
+                if (!e->is_error && app->show_drawer && app->drawer_mode == 2 &&
+                    (strcmp(e->name, "edit") == 0 || strcmp(e->name, "write") == 0 || strcmp(e->name, "bash") == 0)) {
+                    refresh_workspace_changes(app);
+                }
                 app->active_tool_id = 0;
                 app->auto_scroll = true;
                 break;
@@ -2630,6 +2709,39 @@ static void drain_agent_events(gui_app_t *app) {
                 }
                 break;
             }
+            case UI_EV_MODELS_DONE:
+                if (app->models_worker_active) {
+                    pthread_join(app->models_worker, nullptr);
+                    app->models_worker_active = false;
+                }
+                app->models_loading = false;
+                if (app->models_mu_init) {
+                    pthread_mutex_lock(&app->models_mu);
+                    free_models_list(app);
+                    app->models_list = app->pending_models_list;
+                    app->models_count = app->pending_models_count;
+                    app->pending_models_list = nullptr;
+                    app->pending_models_count = 0;
+                    snprintf(app->models_msg, sizeof(app->models_msg), "%s", app->pending_models_msg);
+                    pthread_mutex_unlock(&app->models_mu);
+                }
+                break;
+            case UI_EV_CHANGES_DONE:
+                if (app->changes_worker_active) {
+                    pthread_join(app->changes_worker, nullptr);
+                    app->changes_worker_active = false;
+                }
+                app->changes_loading = false;
+                if (app->changes_mu_init) {
+                    pthread_mutex_lock(&app->changes_mu);
+                    fly_git_changes_free(&app->git_changes);
+                    app->git_changes = app->pending_git_changes;
+                    memset(&app->pending_git_changes, 0, sizeof(app->pending_git_changes));
+                    pthread_mutex_unlock(&app->changes_mu);
+                    memset(app->changes_hunk_state, 0, sizeof(app->changes_hunk_state));
+                    snprintf(app->changes_msg, sizeof(app->changes_msg), "%s", app->git_changes.summary);
+                }
+                break;
             case UI_EV_QUAD_DONE: {
                 int s = atoi(e->name);
                 if (s >= 0 && s < 4) {
@@ -3390,12 +3502,27 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         app->auto_scroll = true;
         return;
     }
+    if (strcmp(raw, "/tree") == 0) {
+        char sum[256] = "";
+        fly_viz_graph_t *g = fly_tree_build_session_dag(app->rt->store, app->rt->session.id, sum, sizeof(sum));
+        if (g) {
+            fly_blocks_push_viz(&app->blocks, FLY_BLK_GRAPH, g->title, g, fly_viz_graph_free);
+            if (sum[0]) fly_blocks_append_markdown(&app->blocks, sum);
+        } else {
+            fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Session Tree", sum[0] ? sum : "No sessions.", false);
+        }
+        app->auto_scroll = true;
+        return;
+    }
     if (strcmp(raw, "/stats") == 0) {
         uint64_t est = fly_runtime_estimate_context_tokens(app->rt);
         uint32_t win = app->rt->agent.config.model.context_window > 0 ? app->rt->agent.config.model.context_window : 200000u;
         double pct = ((double)est / (double)win) * 100.0;
         const fly_usage_t *u = &app->rt->session_usage;
-        char md[1024];
+        double shown_cost = u->cost.total > 0.0
+                                ? u->cost.total
+                                : fly_usage_estimate_cost(app->rt->model_buf, u->input, u->output);
+        char md[1152];
         snprintf(md, sizeof(md),
                  "## Session Stats\n\n"
                  "| Metric | Value |\n"
@@ -3407,7 +3534,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
                  "| Input tokens | `%llu` |\n"
                  "| Output tokens | `%llu` |\n"
                  "| Cache read / write | `%llu / %llu` |\n"
-                 "| Reported cost | `$%.4f` |\n"
+                 "| Cost (%s) | `$%.4f` |\n"
                  "| Messages in memory | `%zu` |\n",
                  app->rt->provider_buf, app->rt->model_buf,
                  app->rt->cwd[0] ? app->rt->cwd : "/",
@@ -3418,9 +3545,14 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
                  (unsigned long long)u->output,
                  (unsigned long long)u->cache_read,
                  (unsigned long long)u->cache_write,
-                 u->cost.total,
+                 u->cost.total > 0.0 ? "reported" : "est.",
+                 shown_cost,
                  app->rt->agent.messages_len);
         fly_blocks_append_markdown(&app->blocks, md);
+        char csum[256] = "";
+        fly_viz_chart_t *ch = fly_usage_build_model_chart(app->rt->store, csum, sizeof(csum));
+        if (ch) fly_blocks_push_viz(&app->blocks, FLY_BLK_CHART, ch->title, ch, fly_viz_chart_free);
+        if (csum[0]) fly_blocks_append_markdown(&app->blocks, csum);
         app->auto_scroll = true;
         return;
     }
@@ -3503,6 +3635,16 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             snprintf(app->status_msg, sizeof(app->status_msg), "Steered mid-run");
         }
         return;
+    }
+    if (!app->is_streaming && app->edit_fork_text[0] != '\0') {
+        char target[4096];
+        snprintf(target, sizeof(target), "%s", app->edit_fork_text);
+        app->edit_fork_text[0] = '\0';
+        if (fly_runtime_fork_before_text(app->rt, target) == FLY_OK) {
+            load_session_blocks(app, app->rt->session.id);
+            refresh_sessions(app);
+            snprintf(app->status_msg, sizeof(app->status_msg), "Branched turn on %.12s", app->rt->session.id);
+        }
     }
     launch_single_prompt(app, raw);
 }
@@ -4774,6 +4916,14 @@ static void draw_caret_overlay(gui_app_t *app) {
         pad_x = 12.0f; pad_y = 8.0f;
         font_size = 14;
         multiline = false;
+    } else if (app->focus == FOCUS_GIT_COMMIT) {
+        box_id = CLAY_ID("GitCommitInput");
+        text = app->git_commit_buf;
+        text_len = app->git_commit_len;
+        caret = app->git_commit_caret;
+        pad_x = 8.0f; pad_y = 4.0f;
+        font_size = 11;
+        multiline = false;
     } else if (app->focus == FOCUS_SEARCH) {
         box_id = CLAY_ID("SearchBox");
         text = app->search_buf;
@@ -5218,7 +5368,8 @@ static int collect_slash_items(const fly_runtime_t *rt, const char *query, slash
         { "/provider",        "/provider <name>",               "Switch to a saved provider profile",         "model",   true  },
         { "/models",          "/models",                        "Fetch live /v1/models list from provider",   "model",   false },
         { "/skills",          "/skills",                        "List discovered SKILL.md skills",            "ext",     false },
-        { "/changes",        "/changes",                       "Review workspace git diff hunks",            "git",     false },
+        { "/changes",        "/changes",                       "Git staging, hunks & commit panel",          "git",     false },
+        { "/tree",           "/tree",                          "Visual DAG of session branches & forks",     "session", false },
         { "/queue",          "/queue <prompt>",                "Queue follow-up turn while streaming",       "chat",    true  },
         { "/mcp",            "/mcp [resources|prompts|reload]","MCP servers, resources, prompts & reload",   "ext",     false },
         { "/trust",           "/trust [allow|deny]",            "View/set project trust in SQLite",           "safety",  false },
@@ -5315,6 +5466,7 @@ static int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_it
         { "Cycle Theme (System/Dark/Light)", "/theme",   "/theme" },
         { "Toggle Visual Vibe (Crisp/Warm)", "/vibe",    "/vibe" },
         { "Review Workspace Changes",        "/changes", "/changes" },
+        { "Visual Session Branch Tree",      "/tree",    "/tree" },
         { "Open Model & Provider Picker",    "/models",  "/models" },
         { "Show Connected MCP Servers",      "/mcp",     "/mcp" },
         { "Reload MCP Servers",              "/mcp reload", "/mcp reload" },
@@ -7128,73 +7280,161 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                         }
                         CLAY_TEXT(str_arena_cstr(&app->sarena, app->changes_msg[0] ? app->changes_msg : "git diff"),
                                   CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
-                        if (!app->changes_diff || app->changes_diff_len == 0) {
-                            CLAY_TEXT(CLAY_STRING("No unstaged git diff hunks found in workspace."),
-                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
-                        } else {
-                            const char *cur = app->changes_diff;
-                            const char *end = app->changes_diff + app->changes_diff_len;
-                            uint32_t hglobal = 0;
-                            while (cur < end && hglobal < 48) {
-                                const char *next = strstr(cur + 1, "\ndiff --git ");
-                                const char *sec_end = next ? (next + 1) : end;
-                                size_t slen = (size_t)(sec_end - cur);
-                                char fpath[512] = "";
-                                (void)fly_diff_extract_path(cur, slen, fpath, sizeof(fpath));
-                                if (fpath[0]) {
-                                    CLAY_TEXT(str_arena_cstr(&app->sarena, fpath),
-                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = accent }));
+                        CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                            CLAY({
+                                .id = CLAY_ID("WsTabUnstaged"),
+                                .layout = { .padding = { 8, 8, 3, 3 } },
+                                .backgroundColor = !app->git_show_staged ? accent_bg : card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(5),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("Unstaged"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = !app->git_show_staged ? accent : text_dim }));
+                            }
+                            CLAY({
+                                .id = CLAY_ID("WsTabStaged"),
+                                .layout = { .padding = { 8, 8, 3, 3 } },
+                                .backgroundColor = app->git_show_staged ? accent_bg : card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(5),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("Staged"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = app->git_show_staged ? accent : text_dim }));
+                            }
+                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                            if (app->git_changes.is_repo && (app->git_changes.unstaged_len > 0 || app->git_changes.untracked_count > 0)) {
+                                CLAY({
+                                    .id = CLAY_ID("WsStageAll"),
+                                    .layout = { .padding = { 8, 8, 3, 3 } },
+                                    .backgroundColor = Clay_Hovered() ? card_hi : card,
+                                    .cornerRadius = CLAY_CORNER_RADIUS(5),
+                                }) {
+                                    CLAY_TEXT(CLAY_STRING("Stage All"),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green }));
                                 }
-                                fly_diff_pair_t *pairs = nullptr;
-                                size_t pcount = 0;
-                                fly_diff_build_split(cur, slen, &pairs, &pcount);
-                                int cur_h = -1;
-                                for (size_t pi = 0; pi < pcount && hglobal < 48; pi++) {
-                                    if (pairs[pi].is_hunk && pairs[pi].hunk_idx != cur_h) {
-                                        cur_h = pairs[pi].hunk_idx;
-                                        uint32_t idx = hglobal++;
-                                        bool rev = (app->changes_hunk_state[idx] == 1);
-                                        CLAY({
-                                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 6, 6, 4, 4 }, .childGap = 6, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
-                                            .backgroundColor = card,
-                                            .cornerRadius = CLAY_CORNER_RADIUS(5),
-                                        }) {
-                                            char hl[24];
-                                            snprintf(hl, sizeof(hl), "Hunk #%d", cur_h + 1);
-                                            CLAY_TEXT(str_arena_cstr(&app->sarena, hl),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = rev ? green : text_hi }));
+                            }
+                        }
+                        if (app->git_changes.is_repo) {
+                            CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                                CLAY({
+                                    .id = CLAY_ID("GitCommitInput"),
+                                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(30) }, .padding = { 8, 8, 4, 4 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                                    .backgroundColor = bg, .cornerRadius = CLAY_CORNER_RADIUS(5),
+                                    .border = { .color = (app->focus == FOCUS_GIT_COMMIT) ? accent : border, .width = { 1, 1, 1, 1, 0 } },
+                                }) {
+                                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->git_commit_len ? app->git_commit_buf : "Commit message..."),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 11, .textColor = app->git_commit_len ? text_hi : text_dim }));
+                                }
+                                CLAY({
+                                    .id = CLAY_ID("GitCommitBtn"),
+                                    .layout = { .padding = { 9, 9, 6, 6 } },
+                                    .backgroundColor = (app->git_commit_len > 0 && app->git_changes.staged_len > 0) ? accent_bg : card,
+                                    .cornerRadius = CLAY_CORNER_RADIUS(5),
+                                }) {
+                                    CLAY_TEXT(CLAY_STRING("Commit"),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = (app->git_commit_len > 0 && app->git_changes.staged_len > 0) ? accent : text_dim }));
+                                }
+                            }
+                        }
+                        if (!app->git_show_staged && app->git_changes.untracked_count > 0) {
+                            CLAY_TEXT(CLAY_STRING("Untracked"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = amber }));
+                            for (size_t ui = 0; ui < app->git_changes.untracked_count && ui < 12; ui++) {
+                                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+                                    char ul[64];
+                                    snprintf(ul, sizeof(ul), "%.44s", app->git_changes.untracked[ui]);
+                                    CLAY_TEXT(str_arena_cstr(&app->sarena, ul), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                                    CLAY({
+                                        .id = CLAY_IDI("WsUntrackedStage", (uint32_t)ui),
+                                        .layout = { .padding = { 6, 6, 2, 2 } },
+                                        .backgroundColor = Clay_Hovered() ? card_hi : card,
+                                        .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                    }) { CLAY_TEXT(CLAY_STRING("Stage"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = green })); }
+                                }
+                            }
+                        }
+                        {
+                            const char *active_diff = app->git_show_staged ? app->git_changes.staged_diff : app->git_changes.unstaged_diff;
+                            size_t active_len = app->git_show_staged ? app->git_changes.staged_len : app->git_changes.unstaged_len;
+                            if (!active_diff || active_len == 0) {
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, app->git_show_staged ? "No staged changes." : "No unstaged diff hunks."),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
+                            } else {
+                                const char *cur = active_diff;
+                                const char *end = active_diff + active_len;
+                                uint32_t hglobal = 0, fidx = 0;
+                                while (cur < end && hglobal < 48) {
+                                    const char *next = strstr(cur + 1, "\ndiff --git ");
+                                    const char *sec_end = next ? (next + 1) : end;
+                                    size_t slen = (size_t)(sec_end - cur);
+                                    char fpath[512] = "";
+                                    (void)fly_diff_extract_path(cur, slen, fpath, sizeof(fpath));
+                                    if (fpath[0]) {
+                                        CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+                                            CLAY_TEXT(str_arena_cstr(&app->sarena, fpath),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = accent }));
                                             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
-                                            if (!rev && fpath[0]) {
-                                                CLAY({
-                                                    .id = CLAY_IDI("WsRevertBtn", idx),
-                                                    .layout = { .padding = { 7, 7, 2, 2 } },
-                                                    .backgroundColor = Clay_Hovered() ? err_bg : bg,
-                                                    .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                                }) {
-                                                    CLAY_TEXT(CLAY_STRING("Revert"),
-                                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = red }));
+                                            CLAY({
+                                                .id = CLAY_IDI("WsFileStage", fidx),
+                                                .layout = { .padding = { 6, 6, 2, 2 } },
+                                                .backgroundColor = Clay_Hovered() ? card_hi : card,
+                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                            }) {
+                                                CLAY_TEXT(str_arena_cstr(&app->sarena, app->git_show_staged ? "Unstage" : "Stage"),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = app->git_show_staged ? amber : green }));
+                                            }
+                                        }
+                                    }
+                                    fidx++;
+                                    fly_diff_pair_t *pairs = nullptr;
+                                    size_t pcount = 0;
+                                    fly_diff_build_split(cur, slen, &pairs, &pcount);
+                                    int cur_h = -1;
+                                    for (size_t pi = 0; pi < pcount && hglobal < 48; pi++) {
+                                        if (pairs[pi].is_hunk && pairs[pi].hunk_idx != cur_h) {
+                                            cur_h = pairs[pi].hunk_idx;
+                                            uint32_t idx = hglobal++;
+                                            bool rev = (!app->git_show_staged && app->changes_hunk_state[idx] == 1);
+                                            CLAY({
+                                                .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 6, 6, 4, 4 }, .childGap = 6, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                                                .backgroundColor = card,
+                                                .cornerRadius = CLAY_CORNER_RADIUS(5),
+                                            }) {
+                                                char hl[24];
+                                                snprintf(hl, sizeof(hl), "Hunk #%d", cur_h + 1);
+                                                CLAY_TEXT(str_arena_cstr(&app->sarena, hl),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = rev ? green : text_hi }));
+                                                CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                                                if (!app->git_show_staged && !rev && fpath[0]) {
+                                                    CLAY({
+                                                        .id = CLAY_IDI("WsRevertBtn", idx),
+                                                        .layout = { .padding = { 7, 7, 2, 2 } },
+                                                        .backgroundColor = Clay_Hovered() ? err_bg : bg,
+                                                        .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                                    }) {
+                                                        CLAY_TEXT(CLAY_STRING("Revert"),
+                                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = red }));
+                                                    }
+                                                } else if (rev) {
+                                                    CLAY_TEXT(CLAY_STRING("Reverted"),
+                                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green }));
                                                 }
-                                            } else if (rev) {
-                                                CLAY_TEXT(CLAY_STRING("Reverted"),
+                                            }
+                                        } else if (!pairs[pi].is_hunk && pi < 220) {
+                                            if (pairs[pi].left_kind == FLY_DIFF_DEL && pairs[pi].left_len > 0) {
+                                                char ln[128];
+                                                snprintf(ln, sizeof(ln), "- %.*s", (int)(pairs[pi].left_len < 120 ? pairs[pi].left_len : 120), pairs[pi].left_ptr);
+                                                CLAY_TEXT(str_arena_cstr(&app->sarena, ln),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = red }));
+                                            } else if (pairs[pi].right_kind == FLY_DIFF_ADD && pairs[pi].right_len > 0) {
+                                                char ln[128];
+                                                snprintf(ln, sizeof(ln), "+ %.*s", (int)(pairs[pi].right_len < 120 ? pairs[pi].right_len : 120), pairs[pi].right_ptr);
+                                                CLAY_TEXT(str_arena_cstr(&app->sarena, ln),
                                                           CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green }));
                                             }
                                         }
-                                    } else if (!pairs[pi].is_hunk && pi < 220) {
-                                        if (pairs[pi].left_kind == FLY_DIFF_DEL && pairs[pi].left_len > 0) {
-                                            char ln[128];
-                                            snprintf(ln, sizeof(ln), "- %.*s", (int)(pairs[pi].left_len < 120 ? pairs[pi].left_len : 120), pairs[pi].left_ptr);
-                                            CLAY_TEXT(str_arena_cstr(&app->sarena, ln),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = red }));
-                                        } else if (pairs[pi].right_kind == FLY_DIFF_ADD && pairs[pi].right_len > 0) {
-                                            char ln[128];
-                                            snprintf(ln, sizeof(ln), "+ %.*s", (int)(pairs[pi].right_len < 120 ? pairs[pi].right_len : 120), pairs[pi].right_ptr);
-                                            CLAY_TEXT(str_arena_cstr(&app->sarena, ln),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green }));
-                                        }
                                     }
+                                    free(pairs);
+                                    cur = sec_end;
                                 }
-                                free(pairs);
-                                cur = sec_end;
                             }
                         }
                     } else {
@@ -8171,6 +8411,8 @@ static edit_field_t active_edit_field(gui_app_t *app) {
         return (edit_field_t){ app->models_filter, &app->models_filter_len, &app->models_filter_caret, sizeof(app->models_filter), false };
     if (app->show_palette)
         return (edit_field_t){ app->palette_buf, &app->palette_len, &app->palette_caret, sizeof(app->palette_buf), false };
+    if (app->focus == FOCUS_GIT_COMMIT)
+        return (edit_field_t){ app->git_commit_buf, &app->git_commit_len, &app->git_commit_caret, sizeof(app->git_commit_buf), false };
     if (app->focus == FOCUS_SEARCH)
         return (edit_field_t){ app->search_buf, &app->search_len, &app->search_caret, sizeof(app->search_buf), false };
     return (edit_field_t){ app->input_buf, &app->input_len, &app->input_caret, sizeof(app->input_buf), true };
@@ -8636,6 +8878,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
 
     uint32_t ev_agent = SDL_RegisterEvents(1);
     ui_ev_queue_init(&app.evq, ev_agent);
+    app.changes_mu_init = (pthread_mutex_init(&app.changes_mu, nullptr) == 0);
+    app.models_mu_init = (pthread_mutex_init(&app.models_mu, nullptr) == 0);
     if (fly_cancel_init(&app.title_cancel) == FLY_OK) app.title_cancel_init = true;
     if (pthread_mutex_init(&app.approval_mu, nullptr) == 0 &&
         pthread_cond_init(&app.approval_cv, nullptr) == 0) {
@@ -9394,6 +9638,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.input_buf[0] = '\0';
                             app.input_len = 0;
                             app.input_caret = 0;
+                            app.edit_fork_text[0] = '\0';
                         }
                     } else {
                         /* Favorites summary page buttons (when /favorites view is active) */
@@ -9453,43 +9698,97 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 }
                             }
                         }
-                        /* Workspace Changes hunk revert buttons inside ArtifactDrawer */
-                        if (app.show_drawer && app.drawer_mode == 2 && app.changes_diff) {
-                            const char *cur = app.changes_diff;
-                            const char *end = app.changes_diff + app.changes_diff_len;
-                            uint32_t hglobal = 0;
-                            bool ws_hit = false;
-                            while (cur < end && hglobal < 48 && !ws_hit) {
-                                const char *next = strstr(cur + 1, "\ndiff --git ");
-                                const char *sec_end = next ? (next + 1) : end;
-                                size_t slen = (size_t)(sec_end - cur);
-                                char fpath[512] = "";
-                                (void)fly_diff_extract_path(cur, slen, fpath, sizeof(fpath));
-                                fly_diff_pair_t *pairs = nullptr;
-                                size_t pcount = 0;
-                                fly_diff_build_split(cur, slen, &pairs, &pcount);
-                                int cur_h = -1;
-                                for (size_t pi = 0; pi < pcount && hglobal < 48; pi++) {
-                                    if (!pairs[pi].is_hunk || pairs[pi].hunk_idx == cur_h) continue;
-                                    cur_h = pairs[pi].hunk_idx;
-                                    uint32_t idx = hglobal++;
-                                    if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WsRevertBtn"), idx))) {
-                                        char abs_p[1600];
-                                        if (fpath[0] == '/') snprintf(abs_p, sizeof(abs_p), "%s", fpath);
-                                        else snprintf(abs_p, sizeof(abs_p), "%s/%s", app.rt->cwd, fpath);
+                        /* Workspace Changes git panel actions (tabs, stage/unstage, revert, commit) */
+                        if (app.show_drawer && app.drawer_mode == 2) {
+                            if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsTabUnstaged")))) {
+                                app.git_show_staged = false;
+                            } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsTabStaged")))) {
+                                app.git_show_staged = true;
+                            } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsStageAll")))) {
+                                char err[256] = "";
+                                if (fly_git_stage_all(app.rt->cwd, err, sizeof(err))) {
+                                    snprintf(app.status_msg, sizeof(app.status_msg), "Staged all changes");
+                                    refresh_workspace_changes(&app);
+                                } else {
+                                    snprintf(app.status_msg, sizeof(app.status_msg), "Stage failed: %s", err);
+                                }
+                            } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("GitCommitInput")))) {
+                                app.focus = FOCUS_GIT_COMMIT;
+                                input_sel_clear(&app);
+                            } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("GitCommitBtn")))) {
+                                char err[256] = "";
+                                if (fly_git_commit(app.rt->cwd, app.git_commit_buf, err, sizeof(err))) {
+                                    app.git_commit_buf[0] = '\0'; app.git_commit_len = 0; app.git_commit_caret = 0;
+                                    app.focus = FOCUS_COMPOSER;
+                                    snprintf(app.status_msg, sizeof(app.status_msg), "Committed changes");
+                                    refresh_workspace_changes(&app);
+                                } else {
+                                    snprintf(app.status_msg, sizeof(app.status_msg), "Commit failed: %s", err);
+                                }
+                            }
+                            if (!app.git_show_staged) {
+                                for (size_t ui = 0; ui < app.git_changes.untracked_count && ui < 12; ui++) {
+                                    if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WsUntrackedStage"), (uint32_t)ui))) {
                                         char err[256] = "";
-                                        if (fly_diff_apply_hunk(abs_p, cur, slen, cur_h, true, err, sizeof(err))) {
-                                            app.changes_hunk_state[idx] = 1;
-                                            snprintf(app.status_msg, sizeof(app.status_msg), "Reverted %s #%d", fpath, cur_h + 1);
-                                        } else {
-                                            snprintf(app.status_msg, sizeof(app.status_msg), "Revert failed: %s", err[0] ? err : "mismatch");
+                                        if (fly_git_stage_file(app.rt->cwd, app.git_changes.untracked[ui], err, sizeof(err))) {
+                                            snprintf(app.status_msg, sizeof(app.status_msg), "Staged %s", app.git_changes.untracked[ui]);
+                                            refresh_workspace_changes(&app);
                                         }
-                                        ws_hit = true;
                                         break;
                                     }
                                 }
-                                free(pairs);
-                                cur = sec_end;
+                            }
+                            const char *active_diff = app.git_show_staged ? app.git_changes.staged_diff : app.git_changes.unstaged_diff;
+                            size_t active_len = app.git_show_staged ? app.git_changes.staged_len : app.git_changes.unstaged_len;
+                            if (active_diff && active_len > 0) {
+                                const char *cur = active_diff;
+                                const char *end = active_diff + active_len;
+                                uint32_t hglobal = 0, fidx = 0;
+                                bool ws_hit = false;
+                                while (cur < end && hglobal < 48 && !ws_hit) {
+                                    const char *next = strstr(cur + 1, "\ndiff --git ");
+                                    const char *sec_end = next ? (next + 1) : end;
+                                    size_t slen = (size_t)(sec_end - cur);
+                                    char fpath[512] = "";
+                                    (void)fly_diff_extract_path(cur, slen, fpath, sizeof(fpath));
+                                    if (fpath[0] && Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WsFileStage"), fidx))) {
+                                        char err[256] = "";
+                                        bool ok = app.git_show_staged
+                                                      ? fly_git_unstage_file(app.rt->cwd, fpath, err, sizeof(err))
+                                                      : fly_git_stage_file(app.rt->cwd, fpath, err, sizeof(err));
+                                        snprintf(app.status_msg, sizeof(app.status_msg), ok ? (app.git_show_staged ? "Unstaged %s" : "Staged %s") : "Git error: %s", ok ? fpath : err);
+                                        if (ok) refresh_workspace_changes(&app);
+                                        ws_hit = true;
+                                        break;
+                                    }
+                                    fidx++;
+                                    fly_diff_pair_t *pairs = nullptr;
+                                    size_t pcount = 0;
+                                    fly_diff_build_split(cur, slen, &pairs, &pcount);
+                                    int cur_h = -1;
+                                    for (size_t pi = 0; pi < pcount && hglobal < 48; pi++) {
+                                        if (!pairs[pi].is_hunk || pairs[pi].hunk_idx == cur_h) continue;
+                                        cur_h = pairs[pi].hunk_idx;
+                                        uint32_t idx = hglobal++;
+                                        if (!app.git_show_staged && Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WsRevertBtn"), idx))) {
+                                            char abs_p[1600];
+                                            if (fpath[0] == '/') snprintf(abs_p, sizeof(abs_p), "%s", fpath);
+                                            else snprintf(abs_p, sizeof(abs_p), "%s/%s", app.rt->cwd, fpath);
+                                            char err[256] = "";
+                                            if (fly_diff_apply_hunk(abs_p, cur, slen, cur_h, true, err, sizeof(err))) {
+                                                app.changes_hunk_state[idx] = 1;
+                                                snprintf(app.status_msg, sizeof(app.status_msg), "Reverted %s #%d", fpath, cur_h + 1);
+                                                refresh_workspace_changes(&app);
+                                            } else {
+                                                snprintf(app.status_msg, sizeof(app.status_msg), "Revert failed: %s", err[0] ? err : "mismatch");
+                                            }
+                                            ws_hit = true;
+                                            break;
+                                        }
+                                    }
+                                    free(pairs);
+                                    cur = sec_end;
+                                }
                             }
                         }
                         /* Interactive declarative widgets */
@@ -9709,18 +10008,26 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             if (blk->kind == FLY_BLK_USER && blk->text && blk->len > 0) {
                                 if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("EditUserBtn"), blk->id))) {
                                     snprintf(app.input_buf, sizeof(app.input_buf), "%s", blk->text);
+                                    snprintf(app.edit_fork_text, sizeof(app.edit_fork_text), "%s", blk->text);
                                     app.input_len = strlen(app.input_buf);
                                     app.input_caret = app.input_len;
                                     app.focus = FOCUS_COMPOSER;
                                     caret_reset(&app);
-                                    snprintf(app.status_msg, sizeof(app.status_msg), "Editing prompt — press Enter");
+                                    snprintf(app.status_msg, sizeof(app.status_msg), "Branch-edit — Enter forks before this turn");
                                     block_ui_hit = true;
                                     continue;
                                 }
                                 if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("RegenUserBtn"), blk->id))) {
                                     if (!app.is_streaming) {
                                         char *dup = strdup(blk->text);
-                                        if (dup) { submit_prompt(&app, dup); free(dup); }
+                                        if (dup) {
+                                            if (fly_runtime_fork_before_text(app.rt, dup) == FLY_OK) {
+                                                load_session_blocks(&app, app.rt->session.id);
+                                                refresh_sessions(&app);
+                                            }
+                                            submit_prompt(&app, dup);
+                                            free(dup);
+                                        }
                                     } else {
                                         (void)prompt_queue_push(&app, blk->text);
                                         snprintf(app.status_msg, sizeof(app.status_msg), "Queued regen (%zu)", app.prompt_queue_len);
@@ -9911,6 +10218,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.input_buf[0] = '\0';
                             app.input_len = 0;
                             app.input_caret = 0;
+                            app.edit_fork_text[0] = '\0';
                             input_sel_clear(&app);
                             clear_blocks_with_textures(&app);
                             if (app.grid_2x2 && app.grid_active >= 0 && app.grid_active < 4) {
@@ -10137,7 +10445,17 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             input_sel_clear(&app);
                         }
                     } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
-                        if (app.focus == FOCUS_SEARCH) {
+                        if (app.focus == FOCUS_GIT_COMMIT) {
+                            char err[256] = "";
+                            if (fly_git_commit(app.rt->cwd, app.git_commit_buf, err, sizeof(err))) {
+                                app.git_commit_buf[0] = '\0'; app.git_commit_len = 0; app.git_commit_caret = 0;
+                                app.focus = FOCUS_COMPOSER;
+                                snprintf(app.status_msg, sizeof(app.status_msg), "Committed changes");
+                                refresh_workspace_changes(&app);
+                            } else {
+                                snprintf(app.status_msg, sizeof(app.status_msg), "Commit failed: %s", err);
+                            }
+                        } else if (app.focus == FOCUS_SEARCH) {
                             run_fts_search(&app);
                         } else if (shift) {
                             edit_field_t cf = active_edit_field(&app);
@@ -10149,6 +10467,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.input_buf[0] = '\0';
                             app.input_len = 0;
                             app.input_caret = 0;
+                            app.edit_fork_text[0] = '\0';
                         }
                     }
                     dirty = true;
@@ -10184,8 +10503,19 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
             app.qworkers[s].mu_init = false;
         }
     }
+    if (app.models_worker_active) { pthread_join(app.models_worker, nullptr); app.models_worker_active = false; }
+    if (app.changes_worker_active) { pthread_join(app.changes_worker, nullptr); app.changes_worker_active = false; }
+    if (app.models_mu_init) {
+        for (size_t i = 0; i < app.pending_models_count; i++) free(app.pending_models_list[i]);
+        free(app.pending_models_list);
+        pthread_mutex_destroy(&app.models_mu);
+    }
+    if (app.changes_mu_init) {
+        fly_git_changes_free(&app.pending_git_changes);
+        pthread_mutex_destroy(&app.changes_mu);
+    }
     free_models_list(&app);
-    free(app.changes_diff);
+    fly_git_changes_free(&app.git_changes);
     for (size_t qi = 0; qi < app.prompt_queue_len; qi++) free(app.prompt_queue[qi]);
     for (int s = 0; s < 4; s++) {
         for (size_t qi = 0; qi < app.q_queue_len[s]; qi++) free(app.q_prompt_queue[s][qi]);
