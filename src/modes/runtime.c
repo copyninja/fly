@@ -423,6 +423,9 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
                            fly_store_trust_get(rt->store, rt->cwd, trust_dec) == FLY_OK &&
                            strcmp(trust_dec, "deny") == 0);
 
+    /* Load configured MCP server commands regardless of trust so /config preserves them. */
+    fly_runtime_mcp_commands_load(rt);
+
     /* Connect optional out-of-process stdio tool servers from TOML config. */
     if (opts->api != nullptr && !project_denied) {
         const fly_toml_val_t *scmds = fly_toml_get(&rt->config, "stdio_tools.commands");
@@ -444,35 +447,31 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
             }
         }
         /* Connect optional MCP (JSON-RPC 2.0 over stdio) servers from [mcp] commands = ["name=cmd", ...]. */
-        const fly_toml_val_t *mcmds = fly_toml_get(&rt->config, "mcp.commands");
-        if (mcmds != nullptr && mcmds->kind == FLY_TOML_ARRAY) {
-            for (size_t i = 0; i < mcmds->as.array.len; ++i) {
-                if (mcmds->as.array.items[i].kind != FLY_TOML_STRING) continue;
-                const char *entry = mcmds->as.array.items[i].as.string.ptr;
-                if (!entry || !entry[0]) continue;
-                char alias[64] = { 0 };
-                const char *cmd = entry;
-                const char *eq = strchr(entry, '=');
-                const char *sp = strchr(entry, ' ');
-                if (eq != nullptr && (sp == nullptr || eq < sp) && (size_t)(eq - entry) < sizeof(alias)) {
-                    memcpy(alias, entry, (size_t)(eq - entry));
-                    alias[eq - entry] = '\0';
-                    cmd = eq + 1;
-                }
-                fly_mcp_server_t *msrv = nullptr;
-                if (fly_mcp_server_spawn(alias[0] ? alias : nullptr, cmd, 0u, &msrv) == FLY_OK) {
-                    size_t added = 0;
-                    if (fly_mcp_server_register_tools(msrv, opts->api, &added) == FLY_OK) {
-                        fly_mcp_server_t **g = realloc(rt->mcp_servers, (rt->mcp_servers_len + 1u) * sizeof(fly_mcp_server_t *));
-                        if (g != nullptr) {
-                            rt->mcp_servers = g;
-                            rt->mcp_servers[rt->mcp_servers_len++] = msrv;
-                        } else {
-                            fly_mcp_server_close(msrv);
-                        }
+        for (size_t i = 0; i < rt->mcp_commands_len; ++i) {
+            const char *entry = rt->mcp_commands[i];
+            if (!entry || !entry[0]) continue;
+            char alias[64] = { 0 };
+            const char *cmd = entry;
+            const char *eq = strchr(entry, '=');
+            const char *sp = strchr(entry, ' ');
+            if (eq != nullptr && (sp == nullptr || eq < sp) && (size_t)(eq - entry) < sizeof(alias)) {
+                memcpy(alias, entry, (size_t)(eq - entry));
+                alias[eq - entry] = '\0';
+                cmd = eq + 1;
+            }
+            fly_mcp_server_t *msrv = nullptr;
+            if (fly_mcp_server_spawn(alias[0] ? alias : nullptr, cmd, 0u, &msrv) == FLY_OK) {
+                size_t added = 0;
+                if (fly_mcp_server_register_tools(msrv, opts->api, &added) == FLY_OK) {
+                    fly_mcp_server_t **g = realloc(rt->mcp_servers, (rt->mcp_servers_len + 1u) * sizeof(fly_mcp_server_t *));
+                    if (g != nullptr) {
+                        rt->mcp_servers = g;
+                        rt->mcp_servers[rt->mcp_servers_len++] = msrv;
                     } else {
                         fly_mcp_server_close(msrv);
                     }
+                } else {
+                    fly_mcp_server_close(msrv);
                 }
             }
         }
@@ -550,6 +549,12 @@ void fly_runtime_destroy(fly_runtime_t *rt) {
     free(rt->mcp_servers);
     rt->mcp_servers = nullptr;
     rt->mcp_servers_len = 0;
+    for (size_t i = 0; i < rt->mcp_commands_len; ++i) {
+        free(rt->mcp_commands[i]);
+    }
+    free(rt->mcp_commands);
+    rt->mcp_commands = nullptr;
+    rt->mcp_commands_len = 0;
     fly_agent_destroy(&rt->agent);
     fly_mutation_queue_destroy(rt->mutation_queue);
     rt->mutation_queue = nullptr;
@@ -644,6 +649,8 @@ void fly_runtime_profiles_load(fly_runtime_t *rt) {
             snprintf(p->base_url, sizeof(p->base_url), "%.*s", (int)v->as.string.len, v->as.string.ptr);
         } else if (strcmp(field, "model") == 0) {
             snprintf(p->model, sizeof(p->model), "%.*s", (int)v->as.string.len, v->as.string.ptr);
+        } else if (strcmp(field, "aux_model") == 0) {
+            snprintf(p->aux_model, sizeof(p->aux_model), "%.*s", (int)v->as.string.len, v->as.string.ptr);
         }
     }
     for (size_t i = 0; i < rt->profile_count; i++) {
@@ -752,6 +759,14 @@ static void write_toml_str_line(FILE *fp, const char *k, const char *v) {
     fputs("\"\n", fp);
 }
 
+fly_status_t fly_runtime_profile_set_aux(fly_runtime_t *rt, const char *name, const char *aux_model) {
+    if (!rt || !name || !name[0]) return FLY_ERR_INVALID_ARG;
+    fly_provider_profile_t *p = find_profile_mut(rt, name);
+    if (!p) return FLY_ERR_NOT_FOUND;
+    snprintf(p->aux_model, sizeof(p->aux_model), "%s", aux_model ? aux_model : "");
+    return FLY_OK;
+}
+
 void fly_runtime_profiles_write_toml(const fly_runtime_t *rt, FILE *fp) {
     if (!rt || !fp) return;
     if (rt->active_profile[0]) write_toml_str_line(fp, "active_profile", rt->active_profile);
@@ -761,7 +776,149 @@ void fly_runtime_profiles_write_toml(const fly_runtime_t *rt, FILE *fp) {
         write_toml_str_line(fp, "api", p->api);
         write_toml_str_line(fp, "base_url", p->base_url);
         write_toml_str_line(fp, "model", p->model);
+        if (p->aux_model[0]) write_toml_str_line(fp, "aux_model", p->aux_model);
     }
+}
+
+void fly_runtime_mcp_commands_load(fly_runtime_t *rt) {
+    if (!rt) return;
+    for (size_t i = 0; i < rt->mcp_commands_len; ++i) free(rt->mcp_commands[i]);
+    free(rt->mcp_commands);
+    rt->mcp_commands = nullptr;
+    rt->mcp_commands_len = 0;
+
+    const fly_toml_val_t *mcmds = fly_toml_get(&rt->config, "mcp.commands");
+    if (mcmds == nullptr || mcmds->kind != FLY_TOML_ARRAY) return;
+    for (size_t i = 0; i < mcmds->as.array.len; ++i) {
+        if (mcmds->as.array.items[i].kind != FLY_TOML_STRING) continue;
+        const char *entry = mcmds->as.array.items[i].as.string.ptr;
+        if (!entry || !entry[0]) continue;
+        (void)fly_runtime_mcp_command_add(rt, entry);
+    }
+}
+
+fly_status_t fly_runtime_mcp_command_add(fly_runtime_t *rt, const char *entry) {
+    if (!rt || !entry || !entry[0]) return FLY_ERR_INVALID_ARG;
+    for (size_t i = 0; i < rt->mcp_commands_len; ++i) {
+        if (strcmp(rt->mcp_commands[i], entry) == 0) return FLY_OK;
+    }
+    char *copy = strdup(entry);
+    if (!copy) return FLY_ERR_NO_MEMORY;
+    char **g = realloc(rt->mcp_commands, (rt->mcp_commands_len + 1u) * sizeof(char *));
+    if (!g) { free(copy); return FLY_ERR_NO_MEMORY; }
+    rt->mcp_commands = g;
+    rt->mcp_commands[rt->mcp_commands_len++] = copy;
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_mcp_command_remove(fly_runtime_t *rt, size_t idx) {
+    if (!rt || idx >= rt->mcp_commands_len) return FLY_ERR_INVALID_ARG;
+    free(rt->mcp_commands[idx]);
+    if (idx + 1u < rt->mcp_commands_len) {
+        memmove(&rt->mcp_commands[idx], &rt->mcp_commands[idx + 1u],
+                (rt->mcp_commands_len - idx - 1u) * sizeof(char *));
+    }
+    rt->mcp_commands_len--;
+    return FLY_OK;
+}
+
+void fly_runtime_mcp_write_toml(const fly_runtime_t *rt, FILE *fp) {
+    if (!rt || !fp || rt->mcp_commands_len == 0) return;
+    fputs("\n[mcp]\ncommands = [\n", fp);
+    for (size_t i = 0; i < rt->mcp_commands_len; ++i) {
+        fputs("    \"", fp);
+        for (const char *s = rt->mcp_commands[i]; *s; s++) {
+            if (*s == '\\' || *s == '"') fputc('\\', fp);
+            else if (*s == '\n' || *s == '\r') continue;
+            fputc(*s, fp);
+        }
+        fputs("\",\n", fp);
+    }
+    fputs("]\n", fp);
+}
+
+fly_status_t fly_runtime_mcp_reload(fly_runtime_t *rt, size_t *out_connected) {
+    if (out_connected) *out_connected = 0;
+    if (!rt) return FLY_ERR_INVALID_ARG;
+    for (size_t i = 0; i < rt->mcp_servers_len; ++i) {
+        fly_mcp_server_close(rt->mcp_servers[i]);
+    }
+    free(rt->mcp_servers);
+    rt->mcp_servers = nullptr;
+    rt->mcp_servers_len = 0;
+
+    char trust_dec[16] = "";
+    bool project_denied = (rt->store != nullptr && rt->cwd[0] != '\0' &&
+                           fly_store_trust_get(rt->store, rt->cwd, trust_dec) == FLY_OK &&
+                           strcmp(trust_dec, "deny") == 0);
+    if (project_denied || rt->opts.api == nullptr) {
+        return project_denied ? FLY_ERR_ABORTED : FLY_OK;
+    }
+
+    for (size_t i = 0; i < rt->mcp_commands_len; ++i) {
+        const char *entry = rt->mcp_commands[i];
+        if (!entry || !entry[0]) continue;
+        char alias[64] = { 0 };
+        const char *cmd = entry;
+        const char *eq = strchr(entry, '=');
+        const char *sp = strchr(entry, ' ');
+        if (eq != nullptr && (sp == nullptr || eq < sp) && (size_t)(eq - entry) < sizeof(alias)) {
+            memcpy(alias, entry, (size_t)(eq - entry));
+            alias[eq - entry] = '\0';
+            cmd = eq + 1;
+        }
+        fly_mcp_server_t *msrv = nullptr;
+        if (fly_mcp_server_spawn(alias[0] ? alias : nullptr, cmd, 0u, &msrv) == FLY_OK) {
+            size_t added = 0;
+            if (fly_mcp_server_register_tools(msrv, rt->opts.api, &added) == FLY_OK) {
+                fly_mcp_server_t **g = realloc(rt->mcp_servers, (rt->mcp_servers_len + 1u) * sizeof(fly_mcp_server_t *));
+                if (g != nullptr) {
+                    rt->mcp_servers = g;
+                    rt->mcp_servers[rt->mcp_servers_len++] = msrv;
+                } else {
+                    fly_mcp_server_close(msrv);
+                }
+            } else {
+                fly_mcp_server_close(msrv);
+            }
+        }
+    }
+
+    /* Rebuild agent tool list to expose newly registered tools. */
+    if (!rt->opts.no_tools) {
+        fly_agent_tool_t all[10] = {
+            fly_tool_read_make(&rt->tool_env),
+            fly_tool_bash_make(&rt->tool_env),
+            fly_tool_edit_make(&rt->tool_env),
+            fly_tool_write_make(&rt->tool_env),
+            fly_tool_glob_make(&rt->tool_env),
+            fly_tool_grep_make(&rt->tool_env),
+            fly_tool_ls_make(&rt->tool_env),
+            fly_tool_web_search_make(&rt->tool_env),
+            fly_tool_web_fetch_make(&rt->tool_env),
+            fly_tool_docs_make(&rt->tool_env),
+        };
+        size_t ext_n = fly_host_tool_count(rt->ext_state);
+        fly_agent_tool_t *chosen = calloc(10 + ext_n, sizeof(fly_agent_tool_t));
+        size_t n = 0;
+        if (chosen != nullptr) {
+            for (size_t i = 0; i < 10; ++i) {
+                if (rt->opts.tools_csv == nullptr || csv_contains(rt->opts.tools_csv, all[i].name)) {
+                    chosen[n++] = all[i];
+                }
+            }
+            for (size_t i = 0; i < ext_n; ++i) {
+                const fly_agent_tool_t *et = fly_host_tool_at(rt->ext_state, i);
+                if (et != nullptr && (rt->opts.tools_csv == nullptr || csv_contains(rt->opts.tools_csv, et->name))) {
+                    chosen[n++] = *et;
+                }
+            }
+            (void)fly_agent_set_tools(&rt->agent, chosen, n);
+            free(chosen);
+        }
+    }
+    if (out_connected) *out_connected = rt->mcp_servers_len;
+    return FLY_OK;
 }
 
 fly_status_t fly_runtime_set_model(fly_runtime_t *rt, const char *provider, const char *model_id) {
@@ -1204,11 +1361,23 @@ void fly_runtime_resolve_aux(
     const char         **out_base_url,
     const char         **out_api_key
 ) {
-    bool has_aux = (rt != nullptr && rt->aux_model_buf[0] != '\0');
-    const char *p = (has_aux && rt->aux_provider_buf[0] != '\0') ? rt->aux_provider_buf : (rt ? rt->provider_buf : "");
-    const char *m = has_aux ? rt->aux_model_buf : (rt ? rt->model_buf : "");
-    const char *u = (has_aux && rt->aux_base_url_buf[0] != '\0') ? rt->aux_base_url_buf : (rt ? rt->base_url_buf : "");
-    const char *k = (has_aux && rt->aux_api_key != nullptr && rt->aux_api_key[0] != '\0')
+    const char *prof_aux = nullptr;
+    if (rt != nullptr && rt->active_profile[0] != '\0') {
+        for (size_t i = 0; i < rt->profile_count; i++) {
+            if (strcmp(rt->profiles[i].name, rt->active_profile) == 0 &&
+                rt->profiles[i].aux_model[0] != '\0') {
+                prof_aux = rt->profiles[i].aux_model;
+                break;
+            }
+        }
+    }
+    bool has_global_aux = (rt != nullptr && rt->aux_model_buf[0] != '\0');
+    const char *p = (has_global_aux && rt->aux_provider_buf[0] != '\0' && !prof_aux)
+                        ? rt->aux_provider_buf : (rt ? rt->provider_buf : "");
+    const char *m = prof_aux ? prof_aux : (has_global_aux ? rt->aux_model_buf : (rt ? rt->model_buf : ""));
+    const char *u = (has_global_aux && rt->aux_base_url_buf[0] != '\0' && !prof_aux)
+                        ? rt->aux_base_url_buf : (rt ? rt->base_url_buf : "");
+    const char *k = (has_global_aux && rt->aux_api_key != nullptr && rt->aux_api_key[0] != '\0' && !prof_aux)
                         ? rt->aux_api_key : (rt ? rt->api_key : nullptr);
     if (out_provider) *out_provider = p;
     if (out_model)    *out_model = m;

@@ -43,10 +43,11 @@ typedef struct fly_runtime_opts {
 } fly_runtime_opts_t;
 
 typedef struct fly_provider_profile {
-    char name[64];     /* user-defined alias, e.g. "claude", "openrouter", "ollama" */
-    char api[32];      /* "anthropic" | "openai-completions" | "openai-responses" */
+    char name[64];      /* user-defined alias, e.g. "claude", "openrouter", "ollama" */
+    char api[32];       /* "anthropic" | "openai-completions" | "openai-responses" */
     char base_url[512];
     char model[256];
+    char aux_model[256]; /* optional fast model for auto-titling & /compact */
     bool has_key;
 } fly_provider_profile_t;
 
@@ -80,6 +81,8 @@ typedef struct fly_runtime {
     size_t                  stdio_servers_len;
     fly_mcp_server_t      **mcp_servers;
     size_t                  mcp_servers_len;
+    char                  **mcp_commands;
+    size_t                  mcp_commands_len;
     fly_host_ext_state_t   *ext_state;
     fly_agent_t             agent;
     fly_agent_event_fn      event_hook;
@@ -109,7 +112,15 @@ void fly_runtime_profiles_load(fly_runtime_t *rt);
 );
 [[nodiscard]] fly_status_t fly_runtime_profile_delete(fly_runtime_t *rt, const char *name);
 [[nodiscard]] fly_status_t fly_runtime_profile_use(fly_runtime_t *rt, const char *name);
+[[nodiscard]] fly_status_t fly_runtime_profile_set_aux(fly_runtime_t *rt, const char *name, const char *aux_model);
 void fly_runtime_profiles_write_toml(const fly_runtime_t *rt, FILE *fp);
+
+/* Runtime MCP server command list management ([mcp] commands = ["alias=cmd", ...]). */
+void                       fly_runtime_mcp_commands_load(fly_runtime_t *rt);
+[[nodiscard]] fly_status_t fly_runtime_mcp_command_add(fly_runtime_t *rt, const char *entry);
+[[nodiscard]] fly_status_t fly_runtime_mcp_command_remove(fly_runtime_t *rt, size_t idx);
+void                       fly_runtime_mcp_write_toml(const fly_runtime_t *rt, FILE *fp);
+[[nodiscard]] fly_status_t fly_runtime_mcp_reload(fly_runtime_t *rt, size_t *out_connected);
 
 [[nodiscard]] fly_status_t fly_runtime_set_model(fly_runtime_t *rt, const char *provider, const char *model_id);
 [[nodiscard]] fly_status_t fly_runtime_set_thinking(fly_runtime_t *rt, const char *level_str);

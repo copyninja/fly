@@ -346,9 +346,28 @@ fly_status_t fly_store_session_latest_for_cwd(fly_store_t *store, const char *cw
     return rc == SQLITE_DONE ? FLY_ERR_NOT_FOUND : FLY_ERR_IO;
 }
 
-fly_status_t fly_store_session_list(
+fly_status_t fly_store_session_count(fly_store_t *store, size_t *out_total) {
+    if (store == nullptr || out_total == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_total = 0;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT COUNT(*) FROM sessions;", -1, &st, nullptr) != SQLITE_OK) {
+        return FLY_ERR_IO;
+    }
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        sqlite3_int64 c = sqlite3_column_int64(st, 0);
+        *out_total = c > 0 ? (size_t)c : 0u;
+        sqlite3_finalize(st);
+        return FLY_OK;
+    }
+    sqlite3_finalize(st);
+    return FLY_ERR_IO;
+}
+
+fly_status_t fly_store_session_list_page(
     fly_store_t           *store,
     size_t                 limit,
+    size_t                 offset,
     fly_session_record_t **out_sessions,
     size_t                *out_count
 ) {
@@ -360,9 +379,10 @@ fly_status_t fly_store_session_list(
     sqlite3_stmt *st = nullptr;
     const char *sql =
         "SELECT id, cwd, parent_session_id, name, leaf_id, model_provider, model_id, thinking_level, created_at_ms, updated_at_ms "
-        "FROM sessions ORDER BY updated_at_ms DESC LIMIT ?1;";
+        "FROM sessions ORDER BY updated_at_ms DESC LIMIT ?1 OFFSET ?2;";
     if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
     sqlite3_bind_int64(st, 1, (sqlite3_int64)limit);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)offset);
 
     size_t cap = 16, count = 0;
     fly_session_record_t *arr = calloc(cap, sizeof(fly_session_record_t));
@@ -393,6 +413,15 @@ fly_status_t fly_store_session_list(
     *out_sessions = arr;
     *out_count = count;
     return FLY_OK;
+}
+
+fly_status_t fly_store_session_list(
+    fly_store_t           *store,
+    size_t                 limit,
+    fly_session_record_t **out_sessions,
+    size_t                *out_count
+) {
+    return fly_store_session_list_page(store, limit, 0, out_sessions, out_count);
 }
 
 fly_status_t fly_store_session_set_leaf(fly_store_t *store, const char *session_id, const char *leaf_id) {

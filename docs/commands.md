@@ -47,9 +47,11 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/model <provider> <model>` — switch active provider and model
 - `/providers` — list all saved named provider profiles
 - `/provider <name>` — switch to a saved provider profile (add/edit/delete in `/config`)
-- `/models` — fetch live model IDs from the active provider's `/v1/models` endpoint
+- `/models` — open the searchable Provider & Model Picker overlay (also click the top-bar `provider / model` pill) and fetch live `/v1/models` entries
+- `/changes` (or `/diff-ws`) — open the Workspace Changes drawer showing live `git diff` hunks with per-hunk `Revert`
+- `/queue <prompt>` — queue a follow-up prompt to run automatically after the current streaming turn finishes (also click `Queue` next to `Stop`)
 - `/skills` — discover `SKILL.md` skills in `~/.fly/skills/` and `.fly/skills/`
-- `/mcp` — list connected MCP (JSON-RPC 2.0 over stdio) servers and registered tools
+- `/mcp [resources|read <server> <uri>|prompts|reload]` — list connected MCP (JSON-RPC 2.0 over stdio) servers & tools, inspect resources/prompts, or reload configured `[mcp]` servers (also editable in `/config`)
 - `/trust [allow|deny]` — view or set SQLite project trust decision for the active workspace
 - `/delete-session` — delete the current session from SQLite and switch to the latest remaining one
 - `/split` (or `/2x2`) — toggle the 2x2 split-session workspace (right-click sidebar sessions to Rename, Fork, or Delete)
@@ -90,5 +92,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - **Clipboard image paste:** Pressing `Cmd+V` inside the prompt box decodes PNG/JPEG/BMP/GIF clipboard images into SQLite `blobs` and renders them inline.
 - **Right-click block menu:** Right-click any stream block for **Copy text**, **Favorite / Unfavorite**, **Pin to drawer**, **Render as chart** (for tables), or **Delete block**.
 - **Resizable panes & native cursors:** Drag the right edge of the Sidebar or left edge of the Artifact Drawer to resize; cursors switch automatically between arrow, I-beam, hand, and resize arrows.
+- **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit` and `Regen` appear on user prompt blocks; `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
+- **Paginated sidebar:** Initially loads 50 SQLite sessions with `Load N more` pagination; FTS5 search queries the full database.
 - **Favorites:** Click `Fav` on any text-bearing block header to star/unstar it into SQLite `favorites`.
 - **Actionable diffs:** `edit` tool calls render as unified/split diff cards; `Reject` reverts the hunk on disk atomically and `Accept` re-applies it.

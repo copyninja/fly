@@ -221,10 +221,13 @@ typedef enum : uint8_t {
     FOCUS_COMPOSER = 0,
     FOCUS_SEARCH,
     FOCUS_PALETTE,
+    FOCUS_MODELS,
     FOCUS_CFG_MODEL,
+    FOCUS_CFG_AUX,
     FOCUS_CFG_URL,
     FOCUS_CFG_KEY,
     FOCUS_CFG_NAME,
+    FOCUS_CFG_MCP,
     FOCUS_EXP_DIR,
     FOCUS_EXP_NAME,
     FOCUS_RENAME,
@@ -290,10 +293,12 @@ typedef struct gui_app {
     char                 *pending_edit_old;
     char                 *pending_edit_new;
 
-    /* Sidebar: SQLite sessions & FTS5 search */
+    /* Sidebar: SQLite sessions & FTS5 search (lazy paginated loading) */
     bool                  show_sidebar;
     fly_session_record_t *sessions;
     size_t                session_count;
+    size_t                session_total;
+    size_t                session_limit;
     fly_fts_hit_t        *fts_hits;
     size_t                fts_count;
     char                  search_buf[256];
@@ -349,12 +354,34 @@ typedef struct gui_app {
     uint64_t              caret_last_ms;
     bool                  window_focused;
 
-    /* G4: Pinned split Artifact Drawer (+ Interactive Tour mode) */
+    /* Streaming telemetry (elapsed + approx tok/s) & follow-up prompt queue */
+    uint64_t              stream_start_ms;
+    size_t                stream_chars;
+    char                 *prompt_queue[16];
+    size_t                prompt_queue_len;
+    char                 *q_prompt_queue[4][8];
+    size_t                q_queue_len[4];
+
+    /* G4: Pinned split Artifact Drawer (0=pinned block, 1=Tour, 2=Workspace git diff changes) */
     bool                  show_drawer;
-    bool                  drawer_mode_tour;
+    int                   drawer_mode;
     uint32_t              pinned_block_id;
     size_t                tour_active_idx;
     uint32_t              tour_done_mask;
+    char                 *changes_diff;
+    size_t                changes_diff_len;
+    int8_t                changes_hunk_state[64];
+    char                  changes_msg[128];
+
+    /* Searchable Provider & Model Picker Overlay (TopBar pill & /models) */
+    bool                  show_models;
+    char                  models_filter[128];
+    size_t                models_filter_len;
+    size_t                models_filter_caret;
+    int                   models_sel;
+    char                **models_list;
+    size_t                models_count;
+    char                  models_msg[128];
 
     /* G4: Cmd+K Command Palette */
     bool                  show_palette;
@@ -376,12 +403,18 @@ typedef struct gui_app {
     char                  cfg_model[256];
     size_t                cfg_model_len;
     size_t                cfg_model_caret;
+    char                  cfg_aux[256];
+    size_t                cfg_aux_len;
+    size_t                cfg_aux_caret;
     char                  cfg_url[512];
     size_t                cfg_url_len;
     size_t                cfg_url_caret;
     char                  cfg_key[256];
     size_t                cfg_key_len;
     size_t                cfg_key_caret;
+    char                  cfg_mcp_cmd[512];
+    size_t                cfg_mcp_cmd_len;
+    size_t                cfg_mcp_cmd_caret;
     uint32_t              selected_block_id;
 
     /* Interactive /export modal (format, directory picker, rename file) */
@@ -1022,7 +1055,28 @@ int fly_gui_self_test(void) {
             bool u2 = (fly_runtime_profile_upsert(&rtp, "ollama", "openai-completions", "http://127.0.0.1:11434/v1", "llama3.2", nullptr) == FLY_OK);
             bool s1 = (fly_runtime_profile_use(&rtp, "openrouter") == FLY_OK && strcmp(rtp.active_profile, "openrouter") == 0 && strcmp(rtp.base_url_buf, "https://openrouter.ai/api/v1") == 0);
             bool d1 = (fly_runtime_profile_delete(&rtp, "openrouter") == FLY_OK && rtp.profile_count >= 1);
-            prof_ok = u1 && u2 && s1 && d1;
+            bool a1 = (fly_runtime_profile_set_aux(&rtp, "ollama", "llama3.2:1b") == FLY_OK &&
+                       fly_runtime_profile_use(&rtp, "ollama") == FLY_OK);
+            const char *ap_m = nullptr;
+            fly_runtime_resolve_aux(&rtp, nullptr, &ap_m, nullptr, nullptr);
+            bool a2 = (a1 && ap_m && strcmp(ap_m, "llama3.2:1b") == 0);
+            bool m1 = (fly_runtime_mcp_command_add(&rtp, "demo=echo hi") == FLY_OK && rtp.mcp_commands_len == 1 &&
+                       fly_runtime_mcp_command_remove(&rtp, 0) == FLY_OK && rtp.mcp_commands_len == 0);
+            fly_store_t *ps = nullptr;
+            bool pg_ok = false;
+            if (fly_store_open(":memory:", &ps) == FLY_OK) {
+                fly_session_record_t sr;
+                (void)fly_store_session_create(ps, "/tmp", "pg-1", nullptr, &sr);
+                (void)fly_store_session_create(ps, "/tmp", "pg-2", nullptr, &sr);
+                (void)fly_store_session_create(ps, "/tmp", "pg-3", nullptr, &sr);
+                size_t tot = 0, pcnt = 0;
+                fly_session_record_t *page = nullptr;
+                pg_ok = (fly_store_session_count(ps, &tot) == FLY_OK && tot == 3 &&
+                         fly_store_session_list_page(ps, 2, 1, &page, &pcnt) == FLY_OK && pcnt == 2);
+                free(page);
+                fly_store_close(ps);
+            }
+            prof_ok = u1 && u2 && s1 && d1 && a2 && m1 && pg_ok;
             fly_runtime_destroy(&rtp);
         }
     }
@@ -1542,12 +1596,212 @@ static bool maybe_start_title_job(gui_app_t *app, bool force) {
     return false;
 }
 
+static void *worker_thread_main(void *arg);
+static void caret_reset(gui_app_t *app);
+static bool str_contains_ci(const char *hay, const char *needle);
+static bool persist_config_toml(const fly_runtime_t *rt, const char *prov, const char *model, const char *base_url);
+static const char *theme_mode_name(int mode);
+static const char *style_vibe_name(int vibe);
+static char g_theme_save_str[16];
+static char g_style_save_str[16];
+
 static void refresh_sessions(gui_app_t *app) {
     free(app->sessions);
     app->sessions = nullptr;
     app->session_count = 0;
+    app->session_total = 0;
+    if (app->session_limit == 0) app->session_limit = 50;
     if (app->rt && app->rt->store) {
-        (void)fly_store_session_list(app->rt->store, 100, &app->sessions, &app->session_count);
+        (void)fly_store_session_count(app->rt->store, &app->session_total);
+        (void)fly_store_session_list_page(app->rt->store, app->session_limit, 0, &app->sessions, &app->session_count);
+    }
+}
+
+static void free_models_list(gui_app_t *app) {
+    if (!app || !app->models_list) return;
+    for (size_t i = 0; i < app->models_count; i++) free(app->models_list[i]);
+    free(app->models_list);
+    app->models_list = nullptr;
+    app->models_count = 0;
+}
+
+typedef struct model_pick_item {
+    bool is_profile;
+    char label[256];
+    char hint[64];
+    char target[256];
+} model_pick_item_t;
+
+static int collect_model_pick_items(const gui_app_t *app, model_pick_item_t *out, int max_items) {
+    int n = 0;
+    const char *q = app->models_filter;
+    for (size_t i = 0; i < app->rt->profile_count && n < max_items; i++) {
+        const fly_provider_profile_t *pp = &app->rt->profiles[i];
+        if (q[0] && !str_contains_ci(pp->name, q) && !str_contains_ci(pp->model, q) && !str_contains_ci(pp->api, q)) {
+            continue;
+        }
+        out[n].is_profile = true;
+        snprintf(out[n].label, sizeof(out[n].label), "%s  (%s)", pp->name, pp->model[0] ? pp->model : pp->api);
+        snprintf(out[n].hint, sizeof(out[n].hint),
+                 strcmp(app->rt->active_profile, pp->name) == 0 ? "active" : "profile");
+        snprintf(out[n].target, sizeof(out[n].target), "%s", pp->name);
+        n++;
+    }
+    for (size_t i = 0; i < app->models_count && n < max_items; i++) {
+        const char *mid = app->models_list[i];
+        if (!mid || !mid[0]) continue;
+        if (q[0] && !str_contains_ci(mid, q)) continue;
+        out[n].is_profile = false;
+        snprintf(out[n].label, sizeof(out[n].label), "%s", mid);
+        snprintf(out[n].hint, sizeof(out[n].hint),
+                 strcmp(app->rt->model_buf, mid) == 0 ? "active" : "model");
+        snprintf(out[n].target, sizeof(out[n].target), "%s", mid);
+        n++;
+    }
+    return n;
+}
+
+static void apply_model_pick_item(gui_app_t *app, const model_pick_item_t *it) {
+    if (!it) return;
+    if (it->is_profile) {
+        if (fly_runtime_profile_use(app->rt, it->target) == FLY_OK) {
+            snprintf(g_theme_save_str, sizeof(g_theme_save_str), "%s", theme_mode_name(app->theme_mode));
+            snprintf(g_style_save_str, sizeof(g_style_save_str), "%s", style_vibe_name(app->style_vibe));
+            (void)persist_config_toml(app->rt, app->rt->provider_buf, app->rt->model_buf, app->rt->base_url_buf);
+            snprintf(app->status_msg, sizeof(app->status_msg), "Provider: %s", it->target);
+        }
+    } else {
+        (void)fly_runtime_set_model(app->rt, nullptr, it->target);
+        if (app->rt->active_profile[0]) {
+            (void)fly_runtime_profile_upsert(app->rt, app->rt->active_profile,
+                                             app->rt->provider_buf, app->rt->base_url_buf,
+                                             it->target, nullptr);
+        }
+        snprintf(g_theme_save_str, sizeof(g_theme_save_str), "%s", theme_mode_name(app->theme_mode));
+        snprintf(g_style_save_str, sizeof(g_style_save_str), "%s", style_vibe_name(app->style_vibe));
+        (void)persist_config_toml(app->rt, app->rt->provider_buf, app->rt->model_buf, app->rt->base_url_buf);
+        snprintf(app->status_msg, sizeof(app->status_msg), "Model: %s", it->target);
+    }
+    app->show_models = false;
+    app->focus = FOCUS_COMPOSER;
+    caret_reset(app);
+}
+
+static void open_models_overlay(gui_app_t *app, bool fetch_live) {
+    app->show_models = true;
+    app->show_palette = false;
+    app->show_config = false;
+    app->show_export = false;
+    app->models_sel = 0;
+    app->models_filter[0] = '\0';
+    app->models_filter_len = 0;
+    app->models_filter_caret = 0;
+    app->focus = FOCUS_MODELS;
+    caret_reset(app);
+    if (fetch_live) {
+        free_models_list(app);
+        char **list = nullptr;
+        size_t n = 0;
+        if (fly_runtime_fetch_models(app->rt, &list, &n) == FLY_OK && n > 0) {
+            app->models_list = list;
+            app->models_count = n;
+            snprintf(app->models_msg, sizeof(app->models_msg), "Loaded %zu models from %s", n, app->rt->provider_buf);
+        } else {
+            snprintf(app->models_msg, sizeof(app->models_msg), "No live /v1/models response (saved profiles ready)");
+        }
+    }
+}
+
+static void refresh_workspace_changes(gui_app_t *app) {
+    free(app->changes_diff);
+    app->changes_diff = nullptr;
+    app->changes_diff_len = 0;
+    memset(app->changes_hunk_state, 0, sizeof(app->changes_hunk_state));
+    if (!app->rt || !app->rt->cwd[0] || strcmp(app->rt->cwd, "/") == 0) {
+        snprintf(app->changes_msg, sizeof(app->changes_msg), "No workspace cwd");
+        return;
+    }
+    char cmd[1200];
+    size_t pos = (size_t)snprintf(cmd, sizeof(cmd), "git -C '");
+    for (const char *s = app->rt->cwd; *s && pos + 8 < sizeof(cmd); s++) {
+        if (*s == '\'') { memcpy(cmd + pos, "'\\''", 4); pos += 4; }
+        else cmd[pos++] = *s;
+    }
+    snprintf(cmd + pos, sizeof(cmd) - pos, "' diff --no-color 2>/dev/null");
+    FILE *fp = popen(cmd, "r");
+    if (!fp) {
+        snprintf(app->changes_msg, sizeof(app->changes_msg), "Failed to run git diff");
+        return;
+    }
+    fly_buf_t db;
+    fly_buf_init(&db);
+    char chunk[4096];
+    size_t nr;
+    while ((nr = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+        if (db.len > 256u * 1024u) break;
+        (void)fly_buf_append(&db, chunk, nr);
+    }
+    int rc = pclose(fp);
+    if (rc != 0 && db.len == 0) {
+        fly_buf_free(&db);
+        snprintf(app->changes_msg, sizeof(app->changes_msg), "Not a git repo or no changes");
+        return;
+    }
+    if (db.len == 0) {
+        fly_buf_free(&db);
+        snprintf(app->changes_msg, sizeof(app->changes_msg), "Working tree clean");
+        return;
+    }
+    app->changes_diff = db.data;
+    app->changes_diff_len = db.len;
+    snprintf(app->changes_msg, sizeof(app->changes_msg), "%zu bytes changed", db.len);
+}
+
+static bool prompt_queue_push(gui_app_t *app, const char *text) {
+    if (!app || !text || !text[0] || app->prompt_queue_len >= 16) return false;
+    app->prompt_queue[app->prompt_queue_len++] = strdup(text);
+    return true;
+}
+
+static char *prompt_queue_pop(gui_app_t *app) {
+    if (!app || app->prompt_queue_len == 0) return nullptr;
+    char *first = app->prompt_queue[0];
+    if (app->prompt_queue_len > 1) {
+        memmove(&app->prompt_queue[0], &app->prompt_queue[1],
+                (app->prompt_queue_len - 1u) * sizeof(char *));
+    }
+    app->prompt_queue_len--;
+    return first;
+}
+
+static void launch_single_prompt(gui_app_t *app, const char *raw) {
+    if (!app || !raw || !raw[0]) return;
+    fly_blocks_push(&app->blocks, FLY_BLK_USER, "You", raw, false);
+    app->active_prose_id = 0;
+    app->active_think_id = 0;
+    app->active_tool_id = 0;
+    app->stream_start_ms = fly_now_ms();
+    app->stream_chars = 0;
+    app->pending_prompt = strdup(raw);
+    app->worker_img_count = app->pending_img_count;
+    for (size_t i = 0; i < app->pending_img_count; i++) {
+        app->worker_imgs[i].mime_type = strdup(app->pending_img_mimes[i]);
+        app->worker_imgs[i].data_base64 = app->pending_img_b64[i];
+        app->pending_img_b64[i] = nullptr;
+        app->pending_img_names[i][0] = '\0';
+        app->pending_img_mimes[i][0] = '\0';
+    }
+    app->pending_img_count = 0;
+    app->is_streaming = true;
+    app->auto_scroll = true;
+    snprintf(app->status_msg, sizeof(app->status_msg), "Streaming...");
+    if (pthread_create(&app->worker, nullptr, worker_thread_main, app) == 0) {
+        app->worker_active = true;
+    } else {
+        free(app->pending_prompt);
+        app->pending_prompt = nullptr;
+        app->is_streaming = false;
+        fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Thread Error", "Failed to spawn agent worker thread", false);
     }
 }
 
@@ -2209,7 +2463,11 @@ static void drain_agent_events(gui_app_t *app) {
                     blk = fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Assistant", "", false);
                     if (blk) app->active_prose_id = blk->id;
                 }
-                if (blk && e->text) fly_block_append(blk, e->text, strlen(e->text));
+                if (blk && e->text) {
+                    size_t tl = strlen(e->text);
+                    fly_block_append(blk, e->text, tl);
+                    app->stream_chars += tl;
+                }
                 app->auto_scroll = true;
                 break;
             }
@@ -2388,7 +2646,18 @@ static void drain_agent_events(gui_app_t *app) {
                         load_session_blocks(app, app->grid_sids[s]);
                     }
                     refresh_sessions(app);
-                    snprintf(app->status_msg, sizeof(app->status_msg), "Slot %d done", s + 1);
+                    if (app->q_queue_len[s] > 0) {
+                        char *qp = app->q_prompt_queue[s][0];
+                        if (app->q_queue_len[s] > 1) {
+                            memmove(&app->q_prompt_queue[s][0], &app->q_prompt_queue[s][1],
+                                    (app->q_queue_len[s] - 1u) * sizeof(char *));
+                        }
+                        app->q_queue_len[s]--;
+                        (void)launch_quad_worker(app, s, qp);
+                        free(qp);
+                    } else {
+                        snprintf(app->status_msg, sizeof(app->status_msg), "Slot %d done", s + 1);
+                    }
                 }
                 break;
             }
@@ -2426,6 +2695,13 @@ static void drain_agent_events(gui_app_t *app) {
                 refresh_sessions(app);
                 if (!e->is_error) (void)maybe_start_title_job(app, false);
                 app->auto_scroll = true;
+                if (!e->is_error && app->prompt_queue_len > 0) {
+                    char *next_p = prompt_queue_pop(app);
+                    if (next_p) {
+                        launch_single_prompt(app, next_p);
+                        free(next_p);
+                    }
+                }
                 break;
         }
         free(e->text);
@@ -2473,7 +2749,7 @@ static void tour_mark_cmd(gui_app_t *app, const char *cmd) {
 
 static void tour_open(gui_app_t *app) {
     app->show_drawer = true;
-    app->drawer_mode_tour = true;
+    app->drawer_mode = 1;
     size_t total = fly_tour_step_count();
     if (app->tour_active_idx >= total) app->tour_active_idx = 0;
     /* Jump to first unfinished step when opening if current is already done. */
@@ -2867,24 +3143,113 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         return;
     }
     if (strcmp(raw, "/models") == 0) {
-        char **list = nullptr;
-        size_t n = 0;
-        if (fly_runtime_fetch_models(app->rt, &list, &n) == FLY_OK && n > 0) {
-            fly_buf_t mb;
-            fly_buf_init(&mb);
-            (void)fly_buf_append_fmt(&mb, "Models from `%s` (%zu):\n\n", app->rt->provider_buf, n);
-            for (size_t i = 0; i < n; i++) {
-                (void)fly_buf_append_fmt(&mb, "- `%s`\n", list[i]);
-                free(list[i]);
+        open_models_overlay(app, true);
+        return;
+    }
+    if (strcmp(raw, "/changes") == 0 || strcmp(raw, "/diff-ws") == 0) {
+        app->show_drawer = true;
+        app->drawer_mode = 2;
+        refresh_workspace_changes(app);
+        snprintf(app->status_msg, sizeof(app->status_msg), "%s", app->changes_msg);
+        return;
+    }
+    if (strncmp(raw, "/queue ", 7) == 0) {
+        const char *qp = raw + 7;
+        while (*qp == ' ') qp++;
+        if (qp[0]) {
+            if (app->is_streaming) {
+                if (prompt_queue_push(app, qp)) {
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Queued (%zu)", app->prompt_queue_len);
+                } else {
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Queue full");
+                }
+            } else {
+                launch_single_prompt(app, qp);
             }
-            free(list);
-            (void)fly_buf_append_cstr(&mb, "\nSwitch with `/model <provider> <model-id>`.");
-            fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Models", mb.data ? mb.data : "", false);
-            fly_buf_free(&mb);
-        } else {
-            fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Models",
-                            "Could not fetch `/v1/models` (check base_url, API key, or network).", false);
         }
+        return;
+    }
+    if (strcmp(raw, "/mcp reload") == 0) {
+        size_t conn = 0;
+        fly_status_t rs = fly_runtime_mcp_reload(app->rt, &conn);
+        if (rs == FLY_OK) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "MCP reloaded (%zu connected)", conn);
+            fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "MCP", app->status_msg, false);
+        } else {
+            fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "MCP", "Reload blocked (check /trust allow).", false);
+        }
+        app->auto_scroll = true;
+        return;
+    }
+    if (strncmp(raw, "/mcp resources", 14) == 0) {
+        const char *target = raw + 14;
+        while (*target == ' ') target++;
+        fly_buf_t mb; fly_buf_init(&mb);
+        bool any = false;
+        for (size_t i = 0; i < app->rt->mcp_servers_len; i++) {
+            fly_mcp_server_t *ms = app->rt->mcp_servers[i];
+            if (target[0] && strcmp(fly_mcp_server_name(ms), target) != 0) continue;
+            fly_buf_t rj; fly_buf_init(&rj);
+            if (fly_mcp_server_list_resources(ms, &rj) == FLY_OK && rj.data) {
+                (void)fly_buf_append_fmt(&mb, "### %s resources\n```json\n%s\n```\n\n", fly_mcp_server_name(ms), rj.data);
+                any = true;
+            }
+            fly_buf_free(&rj);
+        }
+        fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "MCP Resources",
+                        any && mb.data ? mb.data : "No MCP resources available.", false);
+        fly_buf_free(&mb);
+        app->auto_scroll = true;
+        return;
+    }
+    if (strncmp(raw, "/mcp read ", 10) == 0) {
+        const char *arg = raw + 10;
+        while (*arg == ' ') arg++;
+        const char *sp = strchr(arg, ' ');
+        if (!sp || !sp[1]) {
+            fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "MCP", "Usage: `/mcp read <server> <uri>`", false);
+        } else {
+            char sname[64];
+            size_t sl = (size_t)(sp - arg);
+            if (sl >= sizeof(sname)) sl = sizeof(sname) - 1;
+            memcpy(sname, arg, sl); sname[sl] = '\0';
+            const char *uri = sp + 1;
+            while (*uri == ' ') uri++;
+            bool ok = false;
+            for (size_t i = 0; i < app->rt->mcp_servers_len; i++) {
+                fly_mcp_server_t *ms = app->rt->mcp_servers[i];
+                if (strcmp(fly_mcp_server_name(ms), sname) != 0) continue;
+                fly_buf_t rj; fly_buf_init(&rj);
+                if (fly_mcp_server_read_resource(ms, uri, &rj) == FLY_OK && rj.data) {
+                    fly_blocks_push(&app->blocks, FLY_BLK_CODE, uri, rj.data, false);
+                    ok = true;
+                }
+                fly_buf_free(&rj);
+                break;
+            }
+            if (!ok) fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "MCP", "Failed to read resource (check server name and URI).", false);
+        }
+        app->auto_scroll = true;
+        return;
+    }
+    if (strncmp(raw, "/mcp prompts", 12) == 0) {
+        const char *target = raw + 12;
+        while (*target == ' ') target++;
+        fly_buf_t mb; fly_buf_init(&mb);
+        bool any = false;
+        for (size_t i = 0; i < app->rt->mcp_servers_len; i++) {
+            fly_mcp_server_t *ms = app->rt->mcp_servers[i];
+            if (target[0] && strcmp(fly_mcp_server_name(ms), target) != 0) continue;
+            fly_buf_t rj; fly_buf_init(&rj);
+            if (fly_mcp_server_list_prompts(ms, &rj) == FLY_OK && rj.data) {
+                (void)fly_buf_append_fmt(&mb, "### %s prompts\n```json\n%s\n```\n\n", fly_mcp_server_name(ms), rj.data);
+                any = true;
+            }
+            fly_buf_free(&rj);
+        }
+        fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "MCP Prompts",
+                        any && mb.data ? mb.data : "No MCP prompts available.", false);
+        fly_buf_free(&mb);
         app->auto_scroll = true;
         return;
     }
@@ -2895,7 +3260,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             (void)fly_buf_append_cstr(
                 &mb,
                 "No MCP servers connected.\n\n"
-                "Add servers in `~/.fly/config.toml`:\n"
+                "Add servers in `/config` or `~/.fly/config.toml`:\n"
                 "```toml\n"
                 "[mcp]\n"
                 "commands = [\"demo=python3 my_mcp_server.py\"]\n"
@@ -2913,6 +3278,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
                     if (tn) (void)fly_buf_append_fmt(&mb, "  - `%s`\n", tn);
                 }
             }
+            (void)fly_buf_append_cstr(&mb, "\nCommands: `/mcp resources`, `/mcp read <server> <uri>`, `/mcp prompts`, `/mcp reload`.");
         }
         fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "MCP", mb.data ? mb.data : "", false);
         fly_buf_free(&mb);
@@ -3112,7 +3478,12 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         int s = app->grid_active;
         if (s >= 0 && s < 4) {
             if (app->qworkers[s].running) {
-                snprintf(app->status_msg, sizeof(app->status_msg), "Slot %d busy — click another slot to run in parallel", s + 1);
+                if (app->q_queue_len[s] < 8) {
+                    app->q_prompt_queue[s][app->q_queue_len[s]++] = strdup(raw);
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Slot %d queued (%zu)", s + 1, app->q_queue_len[s]);
+                } else {
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Slot %d queue full", s + 1);
+                }
                 return;
             }
             (void)launch_quad_worker(app, s, raw);
@@ -3133,32 +3504,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         }
         return;
     }
-    fly_blocks_push(&app->blocks, FLY_BLK_USER, "You", raw, false);
-    app->active_prose_id = 0;
-    app->active_think_id = 0;
-    app->active_tool_id = 0;
-    app->pending_prompt = strdup(raw);
-    app->worker_img_count = app->pending_img_count;
-    for (size_t i = 0; i < app->pending_img_count; i++) {
-        app->worker_imgs[i].mime_type = strdup(app->pending_img_mimes[i]);
-        app->worker_imgs[i].data_base64 = app->pending_img_b64[i];
-        app->pending_img_b64[i] = nullptr;
-        app->pending_img_names[i][0] = '\0';
-        app->pending_img_mimes[i][0] = '\0';
-    }
-    app->pending_img_count = 0;
-    app->is_streaming = true;
-    app->auto_scroll = true;
-    snprintf(app->status_msg, sizeof(app->status_msg), "Streaming...");
-
-    if (pthread_create(&app->worker, nullptr, worker_thread_main, app) == 0) {
-        app->worker_active = true;
-    } else {
-        free(app->pending_prompt);
-        app->pending_prompt = nullptr;
-        app->is_streaming = false;
-        fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Thread Error", "Failed to spawn agent worker thread", false);
-    }
+    launch_single_prompt(app, raw);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3228,6 +3574,20 @@ static void open_config_modal(gui_app_t *app) {
     snprintf(app->cfg_model, sizeof(app->cfg_model), "%s", app->rt->model_buf);
     app->cfg_model_len = strlen(app->cfg_model);
     app->cfg_model_caret = app->cfg_model_len;
+    app->cfg_aux[0] = '\0';
+    if (app->rt->active_profile[0]) {
+        for (size_t pi = 0; pi < app->rt->profile_count; pi++) {
+            if (strcmp(app->rt->profiles[pi].name, app->rt->active_profile) == 0) {
+                snprintf(app->cfg_aux, sizeof(app->cfg_aux), "%s", app->rt->profiles[pi].aux_model);
+                break;
+            }
+        }
+    }
+    app->cfg_aux_len = strlen(app->cfg_aux);
+    app->cfg_aux_caret = app->cfg_aux_len;
+    app->cfg_mcp_cmd[0] = '\0';
+    app->cfg_mcp_cmd_len = 0;
+    app->cfg_mcp_cmd_caret = 0;
     snprintf(app->cfg_url, sizeof(app->cfg_url), "%s", app->rt->base_url_buf);
     app->cfg_url_len = strlen(app->cfg_url);
     app->cfg_url_caret = app->cfg_url_len;
@@ -3237,6 +3597,7 @@ static void open_config_modal(gui_app_t *app) {
     app->cfg_theme_mode = app->theme_mode;
     app->cfg_style_vibe = app->style_vibe;
     app->show_config = true;
+    app->show_models = false;
     app->show_palette = false;
     app->focus = FOCUS_CFG_MODEL;
     caret_reset(app);
@@ -3271,6 +3632,7 @@ static bool persist_config_toml(const fly_runtime_t *rt, const char *prov, const
     if (g_theme_save_str[0]) write_toml_escaped(fp, "theme", g_theme_save_str);
     if (g_style_save_str[0]) write_toml_escaped(fp, "style", g_style_save_str);
     fly_runtime_profiles_write_toml(rt, fp);
+    fly_runtime_mcp_write_toml(rt, fp);
     if (fclose(fp) != 0) {
         remove(tmp_path);
         return false;
@@ -3289,9 +3651,15 @@ static void save_config_modal(gui_app_t *app) {
     const char *prof_name = app->cfg_name_len > 0 ? app->cfg_name : prov;
     if (fly_runtime_profile_upsert(app->rt, prof_name, prov, app->cfg_url, app->cfg_model,
                                    app->cfg_key_len > 0 ? app->cfg_key : nullptr) == FLY_OK) {
-        (void)fly_runtime_profile_use(app->rt, app->rt->profiles[app->rt->profile_count - 1u].name);
-        /* Ensure we switch to exact sanitized matching profile if updating existing entry. */
-        (void)fly_runtime_profile_use(app->rt, prof_name);
+        const char *active_nm = app->rt->profiles[app->rt->profile_count - 1u].name;
+        for (size_t i = 0; i < app->rt->profile_count; i++) {
+            if (strcmp(app->rt->profiles[i].name, prof_name) == 0) {
+                active_nm = app->rt->profiles[i].name;
+                break;
+            }
+        }
+        (void)fly_runtime_profile_set_aux(app->rt, active_nm, app->cfg_aux);
+        (void)fly_runtime_profile_use(app->rt, active_nm);
     } else {
         (void)fly_runtime_set_model(app->rt, prov, app->cfg_model);
         snprintf(app->rt->base_url_buf, sizeof(app->rt->base_url_buf), "%s", app->cfg_url);
@@ -4368,6 +4736,13 @@ static void draw_caret_overlay(gui_app_t *app) {
     } else if (app->show_config) {
         if (app->focus == FOCUS_CFG_NAME) {
             box_id = CLAY_ID("CfgName"); text = app->cfg_name; text_len = app->cfg_name_len; caret = app->cfg_name_caret;
+            pad_x = 10.0f; pad_y = 6.0f; font_size = 13; multiline = false;
+        } else if (app->focus == FOCUS_CFG_AUX) {
+            box_id = CLAY_ID("CfgAux"); text = app->cfg_aux; text_len = app->cfg_aux_len; caret = app->cfg_aux_caret;
+            pad_x = 10.0f; pad_y = 5.0f; font_size = 12; multiline = false;
+        } else if (app->focus == FOCUS_CFG_MCP) {
+            box_id = CLAY_ID("CfgMcpCmd"); text = app->cfg_mcp_cmd; text_len = app->cfg_mcp_cmd_len; caret = app->cfg_mcp_cmd_caret;
+            pad_x = 8.0f; pad_y = 4.0f; font_size = 11; multiline = false;
         } else if (app->focus == FOCUS_CFG_MODEL) {
             box_id = CLAY_ID("CfgModel"); text = app->cfg_model; text_len = app->cfg_model_len; caret = app->cfg_model_caret;
             pad_x = 10.0f; pad_y = 6.0f; font_size = 13; multiline = false;
@@ -4383,6 +4758,14 @@ static void draw_caret_overlay(gui_app_t *app) {
             text = dots; text_len = dn; caret = app->cfg_key_caret <= dn ? app->cfg_key_caret : dn;
             pad_x = 10.0f; pad_y = 6.0f; font_size = 13; multiline = false;
         }
+    } else if (app->show_models) {
+        box_id = CLAY_ID("ModelsInput");
+        text = app->models_filter;
+        text_len = app->models_filter_len;
+        caret = app->models_filter_caret;
+        pad_x = 12.0f; pad_y = 7.0f;
+        font_size = 13;
+        multiline = false;
     } else if (app->show_palette) {
         box_id = CLAY_ID("PaletteInput");
         text = app->palette_buf;
@@ -4835,7 +5218,9 @@ static int collect_slash_items(const fly_runtime_t *rt, const char *query, slash
         { "/provider",        "/provider <name>",               "Switch to a saved provider profile",         "model",   true  },
         { "/models",          "/models",                        "Fetch live /v1/models list from provider",   "model",   false },
         { "/skills",          "/skills",                        "List discovered SKILL.md skills",            "ext",     false },
-        { "/mcp",             "/mcp",                           "Show connected MCP servers & tools",         "ext",     false },
+        { "/changes",        "/changes",                       "Review workspace git diff hunks",            "git",     false },
+        { "/queue",          "/queue <prompt>",                "Queue follow-up turn while streaming",       "chat",    true  },
+        { "/mcp",            "/mcp [resources|prompts|reload]","MCP servers, resources, prompts & reload",   "ext",     false },
         { "/trust",           "/trust [allow|deny]",            "View/set project trust in SQLite",           "safety",  false },
         { "/delete-session",  "/delete-session",                "Delete current session from SQLite",         "session", false },
         { "/split",           "/split",                         "Toggle 2x2 split-session workspace",         "ui",      false },
@@ -4929,10 +5314,10 @@ static int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_it
         { "Summarize Session Title (LLM)",   "/title",   "/title" },
         { "Cycle Theme (System/Dark/Light)", "/theme",   "/theme" },
         { "Toggle Visual Vibe (Crisp/Warm)", "/vibe",    "/vibe" },
-        { "Fetch Live Models (/v1/models)",  "/models",  "/models" },
-        { "List Saved Provider Profiles",    "/providers", "/providers" },
-        { "List Discovered Skills",          "/skills",  "/skills" },
+        { "Review Workspace Changes",        "/changes", "/changes" },
+        { "Open Model & Provider Picker",    "/models",  "/models" },
         { "Show Connected MCP Servers",      "/mcp",     "/mcp" },
+        { "Reload MCP Servers",              "/mcp reload", "/mcp reload" },
         { "Project Trust Status",            "/trust",   "/trust" },
         { "Delete Current Session",          "/delete-session", "/delete-session" },
         { "Toggle 2x2 Session Split",        "/split",   "/split" },
@@ -4996,11 +5381,11 @@ static void exec_palette_cmd(gui_app_t *app, const char *cmd) {
     if (!cmd || !cmd[0]) return;
     if (strcmp(cmd, "@sidebar") == 0) { app->show_sidebar = !app->show_sidebar; return; }
             if (strcmp(cmd, "@drawer") == 0) {
-        if (app->show_drawer && !app->drawer_mode_tour) {
+        if (app->show_drawer && app->drawer_mode == 0) {
             app->show_drawer = false;
         } else {
             app->show_drawer = true;
-            app->drawer_mode_tour = false;
+            app->drawer_mode = 0;
         }
         return;
     }
@@ -5386,7 +5771,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                 size_t ttot = fly_tour_step_count();
                 if (tdone > 0 && tdone < ttot) snprintf(tour_lbl, sizeof(tour_lbl), "Tour %zu/%zu", tdone, ttot);
                 else snprintf(tour_lbl, sizeof(tour_lbl), "Tour");
-                bool tour_on = app->show_drawer && app->drawer_mode_tour;
+                bool tour_on = app->show_drawer && app->drawer_mode == 1;
                 CLAY({
                     .id = CLAY_ID("TourBtn"),
                     .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 5, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 9, 9, 5, 5 } },
@@ -5396,6 +5781,18 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                     emit_ui_icon(app, FLY_ICON_COMPASS, 12.0f, tour_on ? accent : text_dim);
                     CLAY_TEXT(str_arena_cstr(&app->sarena, tour_lbl),
                               CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = tour_on ? accent : text_dim }));
+                }
+            }
+            {
+                bool chg_on = app->show_drawer && app->drawer_mode == 2;
+                CLAY({
+                    .id = CLAY_ID("ChangesBtn"),
+                    .layout = { .padding = { 9, 9, 5, 5 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                    .backgroundColor = chg_on ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                    .cornerRadius = CLAY_CORNER_RADIUS(6),
+                }) {
+                    CLAY_TEXT(CLAY_STRING("Changes"),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = chg_on ? accent : text_dim }));
                 }
             }
             CLAY({
@@ -5410,12 +5807,12 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
             CLAY({
                 .id = CLAY_ID("DrawerToggle"),
                 .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 5, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 9, 9, 5, 5 } },
-                .backgroundColor = (app->show_drawer && !app->drawer_mode_tour) ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                .backgroundColor = (app->show_drawer && app->drawer_mode == 0) ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
                 .cornerRadius = CLAY_CORNER_RADIUS(6),
             }) {
-                emit_ui_icon(app, FLY_ICON_PIN, 12.0f, (app->show_drawer && !app->drawer_mode_tour) ? accent : text_dim);
+                emit_ui_icon(app, FLY_ICON_PIN, 12.0f, (app->show_drawer && app->drawer_mode == 0) ? accent : text_dim);
                 CLAY_TEXT(CLAY_STRING("Drawer"),
-                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = (app->show_drawer && !app->drawer_mode_tour) ? accent : text_dim }));
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = (app->show_drawer && app->drawer_mode == 0) ? accent : text_dim }));
             }
             {
                 char fav_lbl[32];
@@ -5435,11 +5832,13 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
             }
 
             CLAY({
+                .id = CLAY_ID("ModelPill"),
                 .layout = { .padding = { 8, 8, 5, 5 } },
+                .backgroundColor = app->show_models ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
                 .cornerRadius = CLAY_CORNER_RADIUS(6),
             }) {
                 CLAY_TEXT(str_arena_cstr(&app->sarena, model_pill),
-                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = app->show_models ? accent : text_dim }));
             }
             CLAY({
                 .id = CLAY_ID("ThinkPill"),
@@ -5473,14 +5872,29 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                               CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = cc }));
                 }
             }
-            CLAY({
-                .layout = { .padding = { 10, 10, 4, 4 } },
-                .backgroundColor = app->is_streaming ? accent_bg : bg,
-                .cornerRadius = CLAY_CORNER_RADIUS(6),
-                .border = { .color = app->is_streaming ? accent : border, .width = { 1, 1, 1, 1, 0 } },
-            }) {
-                CLAY_TEXT(str_arena_cstr(&app->sarena, app->is_streaming ? "streaming" : (app->status_msg[0] ? app->status_msg : "ready")),
-                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = app->is_streaming ? accent : green }));
+            {
+                char sp_lbl[64];
+                if (app->is_streaming && app->stream_start_ms > 0) {
+                    uint64_t el_ms = fly_now_ms() - app->stream_start_ms;
+                    double sec = (double)el_ms / 1000.0;
+                    if (sec >= 0.4 && app->stream_chars > 0) {
+                        double tps = ((double)app->stream_chars * 0.25) / sec;
+                        snprintf(sp_lbl, sizeof(sp_lbl), "%.1fs · %.0f tok/s", sec, tps);
+                    } else {
+                        snprintf(sp_lbl, sizeof(sp_lbl), "streaming %.1fs", sec);
+                    }
+                } else {
+                    snprintf(sp_lbl, sizeof(sp_lbl), "%s", app->is_streaming ? "streaming" : (app->status_msg[0] ? app->status_msg : "ready"));
+                }
+                CLAY({
+                    .layout = { .padding = { 10, 10, 4, 4 } },
+                    .backgroundColor = app->is_streaming ? accent_bg : bg,
+                    .cornerRadius = CLAY_CORNER_RADIUS(6),
+                    .border = { .color = app->is_streaming ? accent : border, .width = { 1, 1, 1, 1, 0 } },
+                }) {
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, sp_lbl),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = app->is_streaming ? accent : green }));
+                }
             }
         }
 
@@ -5604,7 +6018,11 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                         }
                     } else {
                         char hdr[64];
-                        snprintf(hdr, sizeof(hdr), "Sessions (%zu)", app->session_count);
+                        if (app->session_total > app->session_count) {
+                            snprintf(hdr, sizeof(hdr), "Sessions (%zu/%zu)", app->session_count, app->session_total);
+                        } else {
+                            snprintf(hdr, sizeof(hdr), "Sessions (%zu)", app->session_count);
+                        }
                         CLAY_TEXT(str_arena_cstr(&app->sarena, hdr),
                                   CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
                         for (size_t i = 0; i < app->session_count; i++) {
@@ -5648,6 +6066,21 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                   CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = (srun || is_primary) ? bg : accent }));
                                     }
                                 }
+                            }
+                        }
+                        if (app->session_count < app->session_total) {
+                            char lml[48];
+                            size_t rem = app->session_total - app->session_count;
+                            size_t step = rem < 50 ? rem : 50;
+                            snprintf(lml, sizeof(lml), "Load %zu more (%zu left)", step, rem);
+                            CLAY({
+                                .id = CLAY_ID("LoadMoreSessions"),
+                                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 8, 8, 6, 6 }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER } },
+                                .backgroundColor = Clay_Hovered() ? card_hi : card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) {
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, lml),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = accent }));
                             }
                         }
                     }
@@ -6104,6 +6537,26 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = blk->show_raw ? accent : text_dim }));
                                         }
                                     }
+                                    if (blk->kind == FLY_BLK_USER && blk->text && blk->len > 0) {
+                                        CLAY({
+                                            .id = CLAY_IDI("EditUserBtn", blk->id),
+                                            .layout = { .padding = { 6, 7, 2, 2 } },
+                                            .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        }) {
+                                            CLAY_TEXT(CLAY_STRING("Edit"),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                        }
+                                        CLAY({
+                                            .id = CLAY_IDI("RegenUserBtn", blk->id),
+                                            .layout = { .padding = { 6, 7, 2, 2 } },
+                                            .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        }) {
+                                            CLAY_TEXT(CLAY_STRING("Regen"),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = accent }));
+                                        }
+                                    }
                                     if (blk->text && blk->len > 0) {
                                         bool is_fav = (blk->fav_id > 0);
                                         CLAY({
@@ -6377,6 +6830,38 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                     }
                 }
 
+                /* --- Queued Follow-Up Prompts Strip --- */
+                if (app->prompt_queue_len > 0) {
+                    CLAY({
+                        .layout = {
+                            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                            .childGap = 8,
+                            .padding = { 2, 2, 2, 2 },
+                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                        },
+                    }) {
+                        char qhdr[32];
+                        snprintf(qhdr, sizeof(qhdr), "Queued (%zu):", app->prompt_queue_len);
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, qhdr),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = amber }));
+                        for (size_t qi = 0; qi < app->prompt_queue_len && qi < 4; qi++) {
+                            char qsnip[48];
+                            snprintf(qsnip, sizeof(qsnip), "%.32s%s", app->prompt_queue[qi], strlen(app->prompt_queue[qi]) > 32 ? "..." : "");
+                            CLAY({
+                                .id = CLAY_IDI("QueueChip", (uint32_t)qi),
+                                .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 5, .padding = { 7, 7, 2, 2 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                                .backgroundColor = card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(5),
+                            }) {
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, qsnip),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                emit_ui_icon(app, FLY_ICON_CLOSE, 9.0f, text_dim);
+                            }
+                        }
+                    }
+                }
+
                 /* --- Composer Bar --- */
                 CLAY({
                     .id = CLAY_ID("ComposerRow"),
@@ -6425,6 +6910,21 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                         }
                     }
 
+                    if (app->is_streaming) {
+                        CLAY({
+                            .id = CLAY_ID("QueueBtn"),
+                            .layout = {
+                                .sizing = { CLAY_SIZING_FIXED(64), CLAY_SIZING_FIXED(42) },
+                                .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER },
+                            },
+                            .backgroundColor = Clay_Hovered() ? card_hi : card,
+                            .cornerRadius = CLAY_CORNER_RADIUS(9),
+                            .border = { .color = border, .width = { 1, 1, 1, 1, 0 } },
+                        }) {
+                            CLAY_TEXT(CLAY_STRING("Queue"),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = accent }));
+                        }
+                    }
                     CLAY({
                         .id = CLAY_ID("SendStopBtn"),
                         .layout = {
@@ -6456,7 +6956,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                     .border = { .color = border, .width = { 1, 0, 0, 0, 0 } },
                     .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
                 }) {
-                    if (app->drawer_mode_tour) {
+                    if (app->drawer_mode == 1) {
                         size_t ttot = fly_tour_step_count();
                         size_t tdone = fly_tour_done_count(app->tour_done_mask);
                         float frac = ttot > 0 ? ((float)tdone / (float)ttot) : 0.0f;
@@ -6594,6 +7094,107 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    } else if (app->drawer_mode == 2) {
+                        CLAY({
+                            .layout = {
+                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                .childGap = 6,
+                            },
+                        }) {
+                            CLAY_TEXT(CLAY_STRING("Workspace Changes"),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 14, .textColor = accent }));
+                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                            CLAY({
+                                .id = CLAY_ID("WsRefreshBtn"),
+                                .layout = { .padding = { 7, 7, 4, 4 } },
+                                .backgroundColor = Clay_Hovered() ? card_hi : card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(5),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("Refresh"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                            }
+                            CLAY({
+                                .id = CLAY_ID("TourCloseBtn"),
+                                .layout = { .padding = { 6, 6, 5, 5 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                                .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                .cornerRadius = CLAY_CORNER_RADIUS(5),
+                            }) {
+                                emit_ui_icon(app, FLY_ICON_CLOSE, 11.0f, text_dim);
+                            }
+                        }
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, app->changes_msg[0] ? app->changes_msg : "git diff"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                        if (!app->changes_diff || app->changes_diff_len == 0) {
+                            CLAY_TEXT(CLAY_STRING("No unstaged git diff hunks found in workspace."),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
+                        } else {
+                            const char *cur = app->changes_diff;
+                            const char *end = app->changes_diff + app->changes_diff_len;
+                            uint32_t hglobal = 0;
+                            while (cur < end && hglobal < 48) {
+                                const char *next = strstr(cur + 1, "\ndiff --git ");
+                                const char *sec_end = next ? (next + 1) : end;
+                                size_t slen = (size_t)(sec_end - cur);
+                                char fpath[512] = "";
+                                (void)fly_diff_extract_path(cur, slen, fpath, sizeof(fpath));
+                                if (fpath[0]) {
+                                    CLAY_TEXT(str_arena_cstr(&app->sarena, fpath),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = accent }));
+                                }
+                                fly_diff_pair_t *pairs = nullptr;
+                                size_t pcount = 0;
+                                fly_diff_build_split(cur, slen, &pairs, &pcount);
+                                int cur_h = -1;
+                                for (size_t pi = 0; pi < pcount && hglobal < 48; pi++) {
+                                    if (pairs[pi].is_hunk && pairs[pi].hunk_idx != cur_h) {
+                                        cur_h = pairs[pi].hunk_idx;
+                                        uint32_t idx = hglobal++;
+                                        bool rev = (app->changes_hunk_state[idx] == 1);
+                                        CLAY({
+                                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 6, 6, 4, 4 }, .childGap = 6, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                                            .backgroundColor = card,
+                                            .cornerRadius = CLAY_CORNER_RADIUS(5),
+                                        }) {
+                                            char hl[24];
+                                            snprintf(hl, sizeof(hl), "Hunk #%d", cur_h + 1);
+                                            CLAY_TEXT(str_arena_cstr(&app->sarena, hl),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = rev ? green : text_hi }));
+                                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                                            if (!rev && fpath[0]) {
+                                                CLAY({
+                                                    .id = CLAY_IDI("WsRevertBtn", idx),
+                                                    .layout = { .padding = { 7, 7, 2, 2 } },
+                                                    .backgroundColor = Clay_Hovered() ? err_bg : bg,
+                                                    .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                                }) {
+                                                    CLAY_TEXT(CLAY_STRING("Revert"),
+                                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = red }));
+                                                }
+                                            } else if (rev) {
+                                                CLAY_TEXT(CLAY_STRING("Reverted"),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green }));
+                                            }
+                                        }
+                                    } else if (!pairs[pi].is_hunk && pi < 220) {
+                                        if (pairs[pi].left_kind == FLY_DIFF_DEL && pairs[pi].left_len > 0) {
+                                            char ln[128];
+                                            snprintf(ln, sizeof(ln), "- %.*s", (int)(pairs[pi].left_len < 120 ? pairs[pi].left_len : 120), pairs[pi].left_ptr);
+                                            CLAY_TEXT(str_arena_cstr(&app->sarena, ln),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = red }));
+                                        } else if (pairs[pi].right_kind == FLY_DIFF_ADD && pairs[pi].right_len > 0) {
+                                            char ln[128];
+                                            snprintf(ln, sizeof(ln), "+ %.*s", (int)(pairs[pi].right_len < 120 ? pairs[pi].right_len : 120), pairs[pi].right_ptr);
+                                            CLAY_TEXT(str_arena_cstr(&app->sarena, ln),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green }));
+                                        }
+                                    }
+                                }
+                                free(pairs);
+                                cur = sec_end;
                             }
                         }
                     } else {
@@ -6903,6 +7504,16 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                     CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_model_len ? app->cfg_model : "claude-sonnet-4-5"),
                               CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = app->cfg_model_len ? text_hi : text_dim }));
                 }
+                CLAY_TEXT(CLAY_STRING("Aux Model (optional — auto-title & /compact)"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                CLAY({
+                    .id = CLAY_ID("CfgAux"),
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(32) }, .padding = { 10, 10, 5, 5 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                    .backgroundColor = bg, .cornerRadius = CLAY_CORNER_RADIUS(6),
+                    .border = { .color = (app->focus == FOCUS_CFG_AUX) ? accent : border, .width = { 1, 1, 1, 1, 0 } },
+                }) {
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_aux_len ? app->cfg_aux : "(same as Model ID)"),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = app->cfg_aux_len ? text_hi : text_dim }));
+                }
                 CLAY_TEXT(CLAY_STRING("Base URL (optional)"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
                 CLAY({
                     .id = CLAY_ID("CfgUrl"),
@@ -6923,6 +7534,51 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                 }) {
                     CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_key_len ? masked : "sk-..."),
                               CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_key_len ? text_hi : text_dim }));
+                }
+                CLAY_TEXT(CLAY_STRING("MCP Servers (alias=cmd)"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                if (app->rt->mcp_commands_len > 0) {
+                    CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = 4, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                        for (size_t mi = 0; mi < app->rt->mcp_commands_len && mi < 4; mi++) {
+                            char mlbl[96];
+                            snprintf(mlbl, sizeof(mlbl), "%.64s", app->rt->mcp_commands[mi]);
+                            CLAY({
+                                .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } },
+                            }) {
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, mlbl),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                                CLAY({
+                                    .id = CLAY_IDI("CfgMcpDel", (uint32_t)mi),
+                                    .layout = { .padding = { 6, 6, 2, 2 } },
+                                    .backgroundColor = Clay_Hovered() ? err_bg : bg,
+                                    .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                }) { CLAY_TEXT(CLAY_STRING("Remove"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = red })); }
+                            }
+                        }
+                    }
+                }
+                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                    CLAY({
+                        .id = CLAY_ID("CfgMcpCmd"),
+                        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(30) }, .padding = { 8, 8, 4, 4 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                        .backgroundColor = bg, .cornerRadius = CLAY_CORNER_RADIUS(6),
+                        .border = { .color = (app->focus == FOCUS_CFG_MCP) ? accent : border, .width = { 1, 1, 1, 1, 0 } },
+                    }) {
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_mcp_cmd_len ? app->cfg_mcp_cmd : "demo=python3 server.py"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = app->cfg_mcp_cmd_len ? text_hi : text_dim }));
+                    }
+                    CLAY({
+                        .id = CLAY_ID("CfgMcpAdd"),
+                        .layout = { .padding = { 8, 8, 6, 6 } },
+                        .backgroundColor = Clay_Hovered() ? card_hi : bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(6),
+                    }) { CLAY_TEXT(CLAY_STRING("+ Add"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green })); }
+                    CLAY({
+                        .id = CLAY_ID("CfgMcpReload"),
+                        .layout = { .padding = { 8, 8, 6, 6 } },
+                        .backgroundColor = Clay_Hovered() ? accent_bg : bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(6),
+                    }) { CLAY_TEXT(CLAY_STRING("Reload"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = accent })); }
                 }
                 CLAY_TEXT(CLAY_STRING("Theme & Visual Style"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
                 CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8 } }) {
@@ -7334,6 +7990,82 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
         }
 
         /* --- G4: Cmd+K Command Palette Overlay --- */
+        /* --- Provider & Model Picker Overlay (TopBar pill & /models) --- */
+        if (app->show_models) {
+            model_pick_item_t mitems[48];
+            int mcount = collect_model_pick_items(app, mitems, 48);
+            int mlim = mcount < 12 ? mcount : 12;
+            if (app->models_sel >= mlim) app->models_sel = mlim > 0 ? mlim - 1 : 0;
+            if (app->models_sel < 0) app->models_sel = 0;
+
+            CLAY({
+                .id = CLAY_ID("ModelsOverlay"),
+                .layout = {
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                    .sizing = { CLAY_SIZING_FIXED(540), CLAY_SIZING_FIT(0) },
+                    .padding = { 14, 14, 14, 14 },
+                    .childGap = 8,
+                },
+                .backgroundColor = card,
+                .cornerRadius = CLAY_CORNER_RADIUS(12),
+                .border = { .color = accent, .width = { 1, 1, 1, 1, 0 } },
+                .floating = {
+                    .attachTo = CLAY_ATTACH_TO_ROOT,
+                    .attachPoints = { .element = CLAY_ATTACH_POINT_CENTER_TOP, .parent = CLAY_ATTACH_POINT_CENTER_TOP },
+                    .offset = { 0, 84 },
+                    .zIndex = 105,
+                },
+            }) {
+                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+                    CLAY_TEXT(CLAY_STRING("Switch Provider / Model"),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = accent }));
+                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->models_msg[0] ? app->models_msg : "Saved profiles + /v1/models"),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                }
+                CLAY({
+                    .id = CLAY_ID("ModelsInput"),
+                    .layout = {
+                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(36) },
+                        .padding = { 12, 12, 7, 7 },
+                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                    },
+                    .backgroundColor = bg,
+                    .cornerRadius = CLAY_CORNER_RADIUS(7),
+                    .border = { .color = accent, .width = { 1, 1, 1, 1, 0 } },
+                }) {
+                    const char *ft = app->models_filter_len > 0 ? app->models_filter : "Filter saved profiles or fetched models...";
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, ft),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = app->models_filter_len > 0 ? text_hi : text_dim }));
+                }
+                if (mcount == 0) {
+                    CLAY_TEXT(CLAY_STRING("No matches. Add profiles in /config or fetch /v1/models."),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                }
+                for (int i = 0; i < mlim; i++) {
+                    bool sel = (i == app->models_sel);
+                    bool act = (strcmp(mitems[i].hint, "active") == 0);
+                    CLAY({
+                        .id = CLAY_IDI("ModelRow", (uint32_t)i),
+                        .layout = {
+                            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                            .padding = { 10, 10, 7, 7 },
+                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                        },
+                        .backgroundColor = sel ? accent_bg : (Clay_Hovered() ? card_hi : bg),
+                        .cornerRadius = CLAY_CORNER_RADIUS(6),
+                    }) {
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, mitems[i].label),
+                                  CLAY_TEXT_CONFIG({ .fontId = act ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 12, .textColor = sel ? text_hi : text_dim }));
+                        CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, mitems[i].hint),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = act ? green : (mitems[i].is_profile ? accent : text_dim) }));
+                    }
+                }
+            }
+        }
+
         if (app->show_palette) {
             palette_item_t items[24];
             int pcount = collect_palette_items(app, items, 24);
@@ -7425,12 +8157,18 @@ static edit_field_t active_edit_field(gui_app_t *app) {
     if (app->show_config) {
         if (app->focus == FOCUS_CFG_NAME)
             return (edit_field_t){ app->cfg_name, &app->cfg_name_len, &app->cfg_name_caret, sizeof(app->cfg_name), false };
+        if (app->focus == FOCUS_CFG_AUX)
+            return (edit_field_t){ app->cfg_aux, &app->cfg_aux_len, &app->cfg_aux_caret, sizeof(app->cfg_aux), false };
+        if (app->focus == FOCUS_CFG_MCP)
+            return (edit_field_t){ app->cfg_mcp_cmd, &app->cfg_mcp_cmd_len, &app->cfg_mcp_cmd_caret, sizeof(app->cfg_mcp_cmd), false };
         if (app->focus == FOCUS_CFG_URL)
             return (edit_field_t){ app->cfg_url, &app->cfg_url_len, &app->cfg_url_caret, sizeof(app->cfg_url), false };
         if (app->focus == FOCUS_CFG_KEY)
             return (edit_field_t){ app->cfg_key, &app->cfg_key_len, &app->cfg_key_caret, sizeof(app->cfg_key), false };
         return (edit_field_t){ app->cfg_model, &app->cfg_model_len, &app->cfg_model_caret, sizeof(app->cfg_model), false };
     }
+    if (app->show_models)
+        return (edit_field_t){ app->models_filter, &app->models_filter_len, &app->models_filter_caret, sizeof(app->models_filter), false };
     if (app->show_palette)
         return (edit_field_t){ app->palette_buf, &app->palette_len, &app->palette_caret, sizeof(app->palette_buf), false };
     if (app->focus == FOCUS_SEARCH)
@@ -7589,6 +8327,7 @@ static void delete_cluster_after_caret(char *buf, size_t *len, size_t *caret) {
 
 static void on_field_mutated(gui_app_t *app) {
     if (app->show_palette) app->palette_sel = 0;
+    else if (app->show_models) app->models_sel = 0;
     else if (app->focus == FOCUS_SEARCH) run_fts_search(app);
     else if (app->focus == FOCUS_COMPOSER) {
         app->slash_dismissed = false;
@@ -8001,6 +8740,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     { "SlashPopup",      slash_menu_active(&app) },
                     { "FilePopup",       file_menu_active(&app) },
                     { "PaletteOverlay",  app.show_palette },
+                    { "ModelsOverlay",   app.show_models },
                     { "ConfigOverlay",   app.show_config },
                     { "ExportOverlay",   app.show_export },
                     { "ApprovalOverlay", app.show_approval },
@@ -8272,7 +9012,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             } else {
                                 app.pinned_block_id = cb->id;
                                 app.show_drawer = true;
-                                app.drawer_mode_tour = false;
+                                app.drawer_mode = 0;
                             }
                         } else if (cb && cb->kind == FLY_BLK_TABLE && cb->viz_data && Clay_PointerOver(CLAY_ID("CtxChart"))) {
                             fly_viz_chart_t *nc = fly_viz_chart_from_table((const fly_viz_table_t *)cb->viz_data, FLY_CHART_BAR);
@@ -8418,10 +9158,20 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 app.cfg_provider_idx = (strcmp(pp->api, "openai-completions") == 0) ? 1 : (strcmp(pp->api, "openai-responses") == 0 ? 2 : 0);
                                 snprintf(app.cfg_model, sizeof(app.cfg_model), "%s", pp->model);
                                 app.cfg_model_len = strlen(app.cfg_model); app.cfg_model_caret = app.cfg_model_len;
+                                snprintf(app.cfg_aux, sizeof(app.cfg_aux), "%s", pp->aux_model);
+                                app.cfg_aux_len = strlen(app.cfg_aux); app.cfg_aux_caret = app.cfg_aux_len;
                                 snprintf(app.cfg_url, sizeof(app.cfg_url), "%s", pp->base_url);
                                 app.cfg_url_len = strlen(app.cfg_url); app.cfg_url_caret = app.cfg_url_len;
                                 app.cfg_key[0] = '\0'; app.cfg_key_len = 0; app.cfg_key_caret = 0;
                                 input_sel_clear(&app);
+                            }
+                        }
+                        for (size_t mi = 0; mi < app.rt->mcp_commands_len && mi < 4; mi++) {
+                            if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgMcpDel"), (uint32_t)mi))) {
+                                (void)fly_runtime_mcp_command_remove(app.rt, mi);
+                                (void)persist_config_toml(app.rt, app.rt->provider_buf, app.rt->model_buf, app.rt->base_url_buf);
+                                snprintf(app.status_msg, sizeof(app.status_msg), "Removed MCP server");
+                                break;
                             }
                         }
                         if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgNewProf")))) {
@@ -8455,6 +9205,19 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         }
                         if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgName")))) { app.focus = FOCUS_CFG_NAME; input_sel_clear(&app); }
                         else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgModel")))) { app.focus = FOCUS_CFG_MODEL; input_sel_clear(&app); }
+                        else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgAux")))) { app.focus = FOCUS_CFG_AUX; input_sel_clear(&app); }
+                        else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgMcpCmd")))) { app.focus = FOCUS_CFG_MCP; input_sel_clear(&app); }
+                        else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgMcpAdd"))) && app.cfg_mcp_cmd_len > 0) {
+                            (void)fly_runtime_mcp_command_add(app.rt, app.cfg_mcp_cmd);
+                            (void)persist_config_toml(app.rt, app.rt->provider_buf, app.rt->model_buf, app.rt->base_url_buf);
+                            app.cfg_mcp_cmd[0] = '\0'; app.cfg_mcp_cmd_len = 0; app.cfg_mcp_cmd_caret = 0;
+                            snprintf(app.status_msg, sizeof(app.status_msg), "Added MCP server (click Reload)");
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgMcpReload")))) {
+                            size_t conn = 0;
+                            fly_status_t rs = fly_runtime_mcp_reload(app.rt, &conn);
+                            snprintf(app.status_msg, sizeof(app.status_msg),
+                                     rs == FLY_OK ? "MCP reloaded (%zu connected)" : "MCP blocked by trust", conn);
+                        }
                         else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgUrl")))) { app.focus = FOCUS_CFG_URL; input_sel_clear(&app); }
                         else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgKey")))) { app.focus = FOCUS_CFG_KEY; input_sel_clear(&app); }
                         else if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgTheme"), 0))) { app.cfg_theme_mode = 0; }
@@ -8468,6 +9231,22 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.show_config = false;
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
+                        }
+                    } else if (app.show_models) {
+                        model_pick_item_t mitems[48];
+                        int mcount = collect_model_pick_items(&app, mitems, 48);
+                        int mlim = mcount < 12 ? mcount : 12;
+                        bool hit_m = false;
+                        for (int i = 0; i < mlim; i++) {
+                            if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("ModelRow"), (uint32_t)i))) {
+                                apply_model_pick_item(&app, &mitems[i]);
+                                hit_m = true;
+                                break;
+                            }
+                        }
+                        if (!hit_m && !Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ModelsOverlay")))) {
+                            app.show_models = false;
+                            app.focus = FOCUS_COMPOSER;
                         }
                     } else if (app.show_palette) {
                         palette_item_t pitems[24];
@@ -8513,19 +9292,41 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ConfigBtn")))) {
                         open_config_modal(&app);
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("TourBtn")))) {
-                        if (app.show_drawer && app.drawer_mode_tour) {
+                        if (app.show_drawer && app.drawer_mode == 1) {
                             app.show_drawer = false;
                         } else {
                             tour_open(&app);
                         }
-                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("GridToggle")))) {
-                        grid_toggle(&app);
-                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("DrawerToggle")))) {
-                        if (app.show_drawer && !app.drawer_mode_tour) {
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ChangesBtn")))) {
+                        if (app.show_drawer && app.drawer_mode == 2) {
                             app.show_drawer = false;
                         } else {
                             app.show_drawer = true;
-                            app.drawer_mode_tour = false;
+                            app.drawer_mode = 2;
+                            refresh_workspace_changes(&app);
+                        }
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsRefreshBtn")))) {
+                        refresh_workspace_changes(&app);
+                        snprintf(app.status_msg, sizeof(app.status_msg), "%s", app.changes_msg);
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ModelPill")))) {
+                        open_models_overlay(&app, app.models_count == 0);
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("LoadMoreSessions")))) {
+                        app.session_limit += 50;
+                        refresh_sessions(&app);
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("QueueBtn"))) && app.is_streaming && app.input_len > 0) {
+                        if (prompt_queue_push(&app, app.input_buf)) {
+                            snprintf(app.status_msg, sizeof(app.status_msg), "Queued (%zu)", app.prompt_queue_len);
+                            app.input_buf[0] = '\0'; app.input_len = 0; app.input_caret = 0;
+                            input_sel_clear(&app);
+                        }
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("GridToggle")))) {
+                        grid_toggle(&app);
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("DrawerToggle")))) {
+                        if (app.show_drawer && app.drawer_mode == 0) {
+                            app.show_drawer = false;
+                        } else {
+                            app.show_drawer = true;
+                            app.drawer_mode = 0;
                         }
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("TourResetBtn")))) {
                         app.tour_done_mask = 0u;
@@ -8533,7 +9334,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         fly_tour_save_progress(0u);
                         snprintf(app.status_msg, sizeof(app.status_msg), "Tour reset");
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("TourPinnedBtn")))) {
-                        app.drawer_mode_tour = false;
+                        app.drawer_mode = 0;
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("DrawerTourBtn")))) {
                         tour_open(&app);
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("TourCloseBtn")))) {
@@ -8629,14 +9430,66 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 submit_prompt(&app, chips[i]);
                             }
                         }
+                        /* Remove queued follow-up prompt chip */
+                        for (size_t qi = 0; qi < app.prompt_queue_len && qi < 4; qi++) {
+                            if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("QueueChip"), (uint32_t)qi))) {
+                                free(app.prompt_queue[qi]);
+                                if (qi + 1u < app.prompt_queue_len) {
+                                    memmove(&app.prompt_queue[qi], &app.prompt_queue[qi + 1u],
+                                            (app.prompt_queue_len - qi - 1u) * sizeof(char *));
+                                }
+                                app.prompt_queue_len--;
+                                dirty = true;
+                                break;
+                            }
+                        }
                         /* Interactive Tour step selection rows inside ArtifactDrawer */
-                        if (app.show_drawer && app.drawer_mode_tour) {
+                        if (app.show_drawer && app.drawer_mode == 1) {
                             size_t ttot = fly_tour_step_count();
                             for (size_t ti = 0; ti < ttot; ti++) {
                                 if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("TourStepRow"), (uint32_t)ti))) {
                                     app.tour_active_idx = ti;
                                     break;
                                 }
+                            }
+                        }
+                        /* Workspace Changes hunk revert buttons inside ArtifactDrawer */
+                        if (app.show_drawer && app.drawer_mode == 2 && app.changes_diff) {
+                            const char *cur = app.changes_diff;
+                            const char *end = app.changes_diff + app.changes_diff_len;
+                            uint32_t hglobal = 0;
+                            bool ws_hit = false;
+                            while (cur < end && hglobal < 48 && !ws_hit) {
+                                const char *next = strstr(cur + 1, "\ndiff --git ");
+                                const char *sec_end = next ? (next + 1) : end;
+                                size_t slen = (size_t)(sec_end - cur);
+                                char fpath[512] = "";
+                                (void)fly_diff_extract_path(cur, slen, fpath, sizeof(fpath));
+                                fly_diff_pair_t *pairs = nullptr;
+                                size_t pcount = 0;
+                                fly_diff_build_split(cur, slen, &pairs, &pcount);
+                                int cur_h = -1;
+                                for (size_t pi = 0; pi < pcount && hglobal < 48; pi++) {
+                                    if (!pairs[pi].is_hunk || pairs[pi].hunk_idx == cur_h) continue;
+                                    cur_h = pairs[pi].hunk_idx;
+                                    uint32_t idx = hglobal++;
+                                    if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WsRevertBtn"), idx))) {
+                                        char abs_p[1600];
+                                        if (fpath[0] == '/') snprintf(abs_p, sizeof(abs_p), "%s", fpath);
+                                        else snprintf(abs_p, sizeof(abs_p), "%s/%s", app.rt->cwd, fpath);
+                                        char err[256] = "";
+                                        if (fly_diff_apply_hunk(abs_p, cur, slen, cur_h, true, err, sizeof(err))) {
+                                            app.changes_hunk_state[idx] = 1;
+                                            snprintf(app.status_msg, sizeof(app.status_msg), "Reverted %s #%d", fpath, cur_h + 1);
+                                        } else {
+                                            snprintf(app.status_msg, sizeof(app.status_msg), "Revert failed: %s", err[0] ? err : "mismatch");
+                                        }
+                                        ws_hit = true;
+                                        break;
+                                    }
+                                }
+                                free(pairs);
+                                cur = sec_end;
                             }
                         }
                         /* Interactive declarative widgets */
@@ -8853,6 +9706,29 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 }
                                 if (hunk_hit) continue;
                             }
+                            if (blk->kind == FLY_BLK_USER && blk->text && blk->len > 0) {
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("EditUserBtn"), blk->id))) {
+                                    snprintf(app.input_buf, sizeof(app.input_buf), "%s", blk->text);
+                                    app.input_len = strlen(app.input_buf);
+                                    app.input_caret = app.input_len;
+                                    app.focus = FOCUS_COMPOSER;
+                                    caret_reset(&app);
+                                    snprintf(app.status_msg, sizeof(app.status_msg), "Editing prompt — press Enter");
+                                    block_ui_hit = true;
+                                    continue;
+                                }
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("RegenUserBtn"), blk->id))) {
+                                    if (!app.is_streaming) {
+                                        char *dup = strdup(blk->text);
+                                        if (dup) { submit_prompt(&app, dup); free(dup); }
+                                    } else {
+                                        (void)prompt_queue_push(&app, blk->text);
+                                        snprintf(app.status_msg, sizeof(app.status_msg), "Queued regen (%zu)", app.prompt_queue_len);
+                                    }
+                                    block_ui_hit = true;
+                                    continue;
+                                }
+                            }
                             if (blk->kind != FLY_BLK_USER && blk->kind != FLY_BLK_PROSE) {
                                 if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("PinBtn"), blk->id))) {
                                     if (app.pinned_block_id == blk->id) {
@@ -8860,7 +9736,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                     } else {
                                         app.pinned_block_id = blk->id;
                                         app.show_drawer = true;
-                                        app.drawer_mode_tour = false;
+                                        app.drawer_mode = 0;
                                     }
                                     block_ui_hit = true;
                                     continue;
@@ -9094,15 +9970,39 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         dirty = true;
                         break;
                     }
+                    if (app.show_models) {
+                        model_pick_item_t mitems[48];
+                        int mcount = collect_model_pick_items(&app, mitems, 48);
+                        int mlim = mcount < 12 ? mcount : 12;
+                        if (key == SDLK_ESCAPE) {
+                            app.show_models = false;
+                            app.focus = FOCUS_COMPOSER;
+                            input_sel_clear(&app);
+                        } else if ((key == SDLK_DOWN || (ctrl && !cmd && key == SDLK_N)) && mlim > 0) {
+                            app.models_sel = (app.models_sel + 1) % mlim;
+                        } else if ((key == SDLK_UP || (ctrl && !cmd && key == SDLK_P)) && mlim > 0) {
+                            app.models_sel = (app.models_sel - 1 + mlim) % mlim;
+                        } else if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) && mlim > 0) {
+                            input_sel_clear(&app);
+                            apply_model_pick_item(&app, &mitems[app.models_sel]);
+                        } else {
+                            (void)handle_edit_key(&app, key, mod);
+                        }
+                        dirty = true;
+                        break;
+                    }
                     if (app.show_config) {
                         if (key == SDLK_ESCAPE) {
                             app.show_config = false;
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         } else if (key == SDLK_TAB) {
-                            if (app.focus == FOCUS_CFG_MODEL) app.focus = FOCUS_CFG_URL;
+                            if (app.focus == FOCUS_CFG_NAME) app.focus = FOCUS_CFG_MODEL;
+                            else if (app.focus == FOCUS_CFG_MODEL) app.focus = FOCUS_CFG_AUX;
+                            else if (app.focus == FOCUS_CFG_AUX) app.focus = FOCUS_CFG_URL;
                             else if (app.focus == FOCUS_CFG_URL) app.focus = FOCUS_CFG_KEY;
-                            else app.focus = FOCUS_CFG_MODEL;
+                            else if (app.focus == FOCUS_CFG_KEY) app.focus = FOCUS_CFG_MCP;
+                            else app.focus = FOCUS_CFG_NAME;
                             input_sel_clear(&app);
                         } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
                             input_sel_clear(&app);
@@ -9283,6 +10183,12 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
             pthread_mutex_destroy(&app.qworkers[s].mu);
             app.qworkers[s].mu_init = false;
         }
+    }
+    free_models_list(&app);
+    free(app.changes_diff);
+    for (size_t qi = 0; qi < app.prompt_queue_len; qi++) free(app.prompt_queue[qi]);
+    for (int s = 0; s < 4; s++) {
+        for (size_t qi = 0; qi < app.q_queue_len[s]; qi++) free(app.q_prompt_queue[s][qi]);
     }
     if (app.approval_sync_init) {
         rt->approve_tool_fn = nullptr;

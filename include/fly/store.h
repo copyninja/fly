@@ -99,9 +99,17 @@ void                       fly_store_close(fly_store_t *store);
 );
 [[nodiscard]] fly_status_t fly_store_session_get(fly_store_t *store, const char *session_id, fly_session_record_t *out_session);
 [[nodiscard]] fly_status_t fly_store_session_latest_for_cwd(fly_store_t *store, const char *cwd, fly_session_record_t *out_session);
+[[nodiscard]] fly_status_t fly_store_session_count(fly_store_t *store, size_t *out_total);
 [[nodiscard]] fly_status_t fly_store_session_list(
     fly_store_t           *store,
     size_t                 limit,
+    fly_session_record_t **out_sessions,
+    size_t                *out_count
+);
+[[nodiscard]] fly_status_t fly_store_session_list_page(
+    fly_store_t           *store,
+    size_t                 limit,
+    size_t                 offset,
     fly_session_record_t **out_sessions,
     size_t                *out_count
 );

@@ -28,16 +28,17 @@ tool_deny        = ""                   # optional CSV globs always blocked (e.g
 # Optional named provider profiles (add/switch/delete in /config or /provider <name>; keys live in SQLite auth)
 # active_profile = "openrouter"
 # [providers.openrouter]
-# api      = "openai-completions"
-# base_url = "https://openrouter.ai/api/v1"
-# model    = "openai/gpt-4o-mini"
+# api       = "openai-completions"
+# base_url  = "https://openrouter.ai/api/v1"
+# model     = "openai/gpt-4o-mini"
+# aux_model = "openai/gpt-4o-mini"   # optional per-profile fast model for auto-title & /compact
 #
 # [providers.ollama]
 # api      = "openai-completions"
 # base_url = "http://127.0.0.1:11434/v1"
 # model    = "llama3.2"
 
-# Optional MCP servers (JSON-RPC 2.0 over stdio; prefix optional "alias=command")
+# Optional MCP servers (JSON-RPC 2.0 over stdio; prefix optional "alias=command", editable in /config)
 # [mcp]
 # commands = ["demo=python3 my_mcp_server.py"]
 
