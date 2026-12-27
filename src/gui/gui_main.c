@@ -3903,9 +3903,10 @@ static void open_config_modal(gui_app_t *app) {
     app->cfg_syntax_theme = app->syntax_theme;
     app->cfg_pick_target = 0;
     app->show_config = true;
+    app->show_favorites = false;
     app->show_models = false;
     app->show_palette = false;
-    app->focus = FOCUS_CFG_MODEL;
+    app->focus = (app->cfg_tab == 0) ? FOCUS_CFG_MODEL : ((app->cfg_tab == 3) ? FOCUS_CFG_MCP : FOCUS_COMPOSER);
     caret_reset(app);
     if (app->models_count == 0) start_cfg_models_fetch(app);
 }
@@ -5070,19 +5071,19 @@ static void draw_caret_overlay(gui_app_t *app) {
     } else if (app->show_config) {
         if (app->focus == FOCUS_CFG_NAME) {
             box_id = CLAY_ID("CfgName"); text = app->cfg_name; text_len = app->cfg_name_len; caret = app->cfg_name_caret;
-            pad_x = 10.0f; pad_y = 6.0f; font_size = 13; multiline = false;
+            pad_x = 12.0f; pad_y = 8.0f; font_size = 14; multiline = false;
         } else if (app->focus == FOCUS_CFG_AUX) {
             box_id = CLAY_ID("CfgAux"); text = app->cfg_aux; text_len = app->cfg_aux_len; caret = app->cfg_aux_caret;
-            pad_x = 10.0f; pad_y = 5.0f; font_size = 12; multiline = false;
+            pad_x = 12.0f; pad_y = 8.0f; font_size = 14; multiline = false;
         } else if (app->focus == FOCUS_CFG_MCP) {
             box_id = CLAY_ID("CfgMcpCmd"); text = app->cfg_mcp_cmd; text_len = app->cfg_mcp_cmd_len; caret = app->cfg_mcp_cmd_caret;
-            pad_x = 8.0f; pad_y = 4.0f; font_size = 11; multiline = false;
+            pad_x = 12.0f; pad_y = 8.0f; font_size = 13; multiline = false;
         } else if (app->focus == FOCUS_CFG_MODEL) {
             box_id = CLAY_ID("CfgModel"); text = app->cfg_model; text_len = app->cfg_model_len; caret = app->cfg_model_caret;
-            pad_x = 10.0f; pad_y = 6.0f; font_size = 13; multiline = false;
+            pad_x = 12.0f; pad_y = 8.0f; font_size = 14; multiline = false;
         } else if (app->focus == FOCUS_CFG_URL) {
             box_id = CLAY_ID("CfgUrl"); text = app->cfg_url; text_len = app->cfg_url_len; caret = app->cfg_url_caret;
-            pad_x = 10.0f; pad_y = 6.0f; font_size = 13; multiline = false;
+            pad_x = 12.0f; pad_y = 8.0f; font_size = 14; multiline = false;
         } else if (app->focus == FOCUS_CFG_KEY) {
             box_id = CLAY_ID("CfgKey");
             /* Key is masked with bullets — compute caret x against masked dots */
@@ -5090,7 +5091,7 @@ static void draw_caret_overlay(gui_app_t *app) {
             size_t dn = app->cfg_key_len < 255 ? app->cfg_key_len : 255;
             memset(dots, '*', dn); dots[dn] = '\0';
             text = dots; text_len = dn; caret = app->cfg_key_caret <= dn ? app->cfg_key_caret : dn;
-            pad_x = 10.0f; pad_y = 6.0f; font_size = 13; multiline = false;
+            pad_x = 12.0f; pad_y = 8.0f; font_size = 14; multiline = false;
         }
     } else if (app->show_models) {
         box_id = CLAY_ID("ModelsInput");
@@ -6572,7 +6573,10 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                     },
                     .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
                 }) {
-                    if (app->show_favorites) {
+                    if (app->show_config) {
+                        gui_theme_t _sth = { .bg = bg, .sidebar_bg = sidebar_bg, .card = card, .card_hi = card_hi, .user_bg = user_bg, .err_bg = err_bg, .border = border, .accent = accent, .accent_bg = accent_bg, .green = green, .amber = amber, .red = red, .text_hi = text_hi, .text_dim = text_dim };
+                        gui_draw_settings_page(app, &_sth, stream_inner_w);
+                    } else if (app->show_favorites) {
                         /* Reverse-chronological /favorites summary page */
                         CLAY({
                             .layout = {
@@ -8465,7 +8469,28 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         }
-                    } else if (app.show_config) {
+                    } else if (app.show_config && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SettingsPage")))) {
+                        for (int t = 0; t < 4; t++) {
+                            if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgTab"), (uint32_t)t))) {
+                                app.cfg_tab = t;
+                                app.cfg_pick_target = 0;
+                                app.focus = (t == 0) ? FOCUS_CFG_MODEL : ((t == 3) ? FOCUS_CFG_MCP : FOCUS_COMPOSER);
+                                input_sel_clear(&app);
+                                dirty = true;
+                                break;
+                            }
+                        }
+                        if (app.cfg_tab == 2) {
+                            static const char *const k_tm[3] = { "auto", "ask", "readonly" };
+                            for (int i = 0; i < 3; i++) {
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgToolMode"), (uint32_t)i))) {
+                                    (void)fly_runtime_set_tool_mode(app.rt, k_tm[i]);
+                                    snprintf(app.status_msg, sizeof(app.status_msg), "Tool mode: %s", k_tm[i]);
+                                    dirty = true;
+                                    break;
+                                }
+                            }
+                        }
                         static const struct { const char *name; int api; const char *url; const char *model; } k_pre[6] = {
                             { "openai",     1, "https://api.openai.com/v1",                        "gpt-4o" },
                             { "openrouter", 1, "https://openrouter.ai/api/v1",                     "openai/gpt-4o-mini" },
@@ -8608,8 +8633,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             }
                         }
                         if (!hit_syn && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgSave")))) { input_sel_clear(&app); save_config_modal(&app); }
-                        else if (!hit_syn && (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgCancel"))) ||
-                                 !Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ConfigOverlay"))))) {
+                        else if (!hit_syn && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgCancel")))) {
                             app.show_config = false;
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
@@ -8679,7 +8703,13 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         app.focus = FOCUS_PALETTE;
                         app.palette_sel = 0;
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ConfigBtn")))) {
-                        open_config_modal(&app);
+                        if (app.show_config) {
+                            app.show_config = false;
+                            app.focus = FOCUS_COMPOSER;
+                            input_sel_clear(&app);
+                        } else {
+                            open_config_modal(&app);
+                        }
                     } else if (app.find.open && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("FindBar")))) {
                         if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("FindCloseBtn")))) {
                             app.find.open = false;

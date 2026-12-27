@@ -301,6 +301,7 @@ typedef struct gui_app {
     char                  models_msg[128];
     char                  models_fetch_key[1200];
     int                   cfg_pick_target; /* 0=closed, 1=Model ID, 2=Aux Model */
+    int                   cfg_tab;         /* 0=Models, 1=Visuals, 2=Tools & Safety, 3=MCP */
     int                   cfg_pick_sel;
     /* Non-blocking background /v1/models fetch worker */
     pthread_t             models_worker;
@@ -502,5 +503,6 @@ int  find_at_mention_start(const char *buf, size_t caret, char *out_query, size_
 
 void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h);
 void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner_w);
+void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_inner_w);
 
 #endif /* FLY_GUI_INTERNAL_H */
