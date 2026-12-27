@@ -113,6 +113,7 @@ void fly_macos_menu_install(fly_menu_callback_t cb, void *ctx) {
         add_action(viewMenu, @"Workspace Changes", @"", 0, FLY_MENU_CHANGES);
         add_action(viewMenu, @"Favorites", @"", 0, FLY_MENU_FAVORITES);
         add_action(viewMenu, @"Session Branch Tree", @"", 0, FLY_MENU_TREE);
+        add_action(viewMenu, @"Debug Logs", @"", 0, FLY_MENU_DEBUG_LOGS);
         [viewMenu addItem:[NSMenuItem separatorItem]];
         add_action(viewMenu, @"Toggle 2×2 Split", @"", 0, FLY_MENU_TOGGLE_SPLIT);
         add_action(viewMenu, @"Maximize / Restore Active Pane", @"\r", cmd | shift, FLY_MENU_MAXIMIZE_PANE);

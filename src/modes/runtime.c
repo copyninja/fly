@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "fly/auth.h"
+#include "fly/log.h"
 #include "fly/prompt.h"
 #include "fly/http.h"
 #include "fly/runtime.h"
@@ -128,6 +129,7 @@ static fly_status_t rt_before_tool_call(
         /* Configurable [guardrails] rules (destructive bash, protected paths). */
         char gr_reason[256] = { 0 };
         if (!fly_guardrails_check_tool(&rt->config, tc->name, aj, gr_reason, sizeof(gr_reason))) {
+            FLY_LOGW("guard", "blocked %s: %s", tc->name, gr_reason[0] ? gr_reason : "rule");
             out->block = true;
             out->reason = fly_heap_strdup(gr_reason[0] ? gr_reason : "Blocked by [guardrails].");
             return FLY_OK;
@@ -589,11 +591,13 @@ static fly_status_t tool_subagent_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_
     };
 
     fly_runtime_t sub;
+    FLY_LOGI("subagent", "start depth=%d readonly=%d model=%s", sopts.subagent_depth, readonly ? 1 : 0, sopts.model_id);
     fly_status_t st = fly_runtime_init(&sub, &sopts);
     if (st == FLY_OK) {
         if (readonly) (void)fly_runtime_set_tool_mode(&sub, "readonly");
         st = fly_runtime_run_prompt(&sub, task);
     }
+    FLY_LOGI("subagent", "done status=%s", fly_status_str(st));
     char *res = nullptr;
     if (st == FLY_OK && sub.last_assistant_text && sub.last_assistant_text[0]) {
         res = fly_heap_strdup(sub.last_assistant_text);
@@ -979,6 +983,7 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
                 }
                 fly_lsp_server_t *lsrv = nullptr;
                 if (fly_lsp_server_spawn(lang, cmd, root_uri, 5000u, &lsrv) == FLY_OK) {
+                    FLY_LOGI("lsp", "connected %s (%s)", lang, cmd);
                     fly_lsp_server_t **g = realloc(rt->lsp_servers, (rt->lsp_servers_len + 1u) * sizeof(fly_lsp_server_t *));
                     if (g) {
                         rt->lsp_servers = g;
@@ -986,6 +991,8 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
                     } else {
                         fly_lsp_server_close(lsrv);
                     }
+                } else {
+                    FLY_LOGW("lsp", "failed to spawn %s (%s)", lang, cmd);
                 }
             }
         }
@@ -2362,9 +2369,11 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
     fly_buf_t body;
     fly_buf_init(&body);
     char err[256] = { 0 };
+    FLY_LOGI("models", "GET %s auth=%s", url, (rt->api_key && rt->api_key[0]) ? "yes" : "no");
     fly_status_t st = fly_http_request_stream(
         rt->prov_rt.tls_ctx, &req, nullptr, nullptr, models_chunk_cb, &body, err, sizeof(err));
     if (st != FLY_OK || body.len == 0) {
+        FLY_LOGW("models", "failed status=%s bytes=%zu err=%s", fly_status_str(st), body.len, err[0] ? err : "(none)");
         fly_buf_free(&body);
         return st != FLY_OK ? st : FLY_ERR_NOT_FOUND;
     }
@@ -2416,7 +2425,12 @@ fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, siz
     }
     fly_arena_destroy(&pa);
     fly_buf_free(&body);
-    if (n == 0) { free(list); return FLY_ERR_NOT_FOUND; }
+    if (n == 0) {
+        FLY_LOGW("models", "parsed 0 models from %s", url);
+        free(list);
+        return FLY_ERR_NOT_FOUND;
+    }
+    FLY_LOGI("models", "loaded %zu models (first=%s)", n, list[0] ? list[0] : "");
     *out_models = list;
     *out_count = n;
     return FLY_OK;

@@ -60,6 +60,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/memory [search <q> | set <key> <val> | del <key>]` — list, FTS5-search, save, or delete cross-session persistent memories (`memories` / `memories_fts`)
 - `/lsp` — list connected LSP servers configured under `[lsp] commands`
 - `/guardrails` — inspect active `[guardrails]` bash deny patterns, protected paths, and secret redaction status
+- `/logs` (or `/debug`) — open the live right slide-out Debug Logs drawer (level filters, copy, clear; also under **View → Debug Logs**)
 - `/mcp [resources|read <server> <uri>|prompts|reload]` — list connected MCP (JSON-RPC 2.0 over stdio) servers & tools, inspect resources/prompts, or reload configured `[mcp]` servers (also editable in `/config`)
 - `/trust [allow|deny]` — view or set SQLite project trust decision for the active workspace
 - `/delete-session` — delete the current session from SQLite and switch to the latest remaining one

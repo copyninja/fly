@@ -1,6 +1,7 @@
 #ifndef FLY_GUI_INTERNAL_H
 #define FLY_GUI_INTERNAL_H
 
+#include "fly/log.h"
 #include "fly/runtime.h"
 #include "fly/store.h"
 
@@ -302,6 +303,8 @@ typedef struct gui_app {
     char                  models_fetch_key[1200];
     int                   cfg_pick_target; /* 0=closed, 1=Model ID, 2=Aux Model */
     int                   cfg_tab;         /* 0=Models, 1=Visuals, 2=Tools & Safety, 3=MCP */
+    int                   log_filter;      /* 0=All, 1=Warn+, 2=Error */
+    uint64_t              last_log_seq;
     int                   cfg_pick_sel;
     /* Non-blocking background /v1/models fetch worker */
     pthread_t             models_worker;

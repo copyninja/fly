@@ -3,6 +3,7 @@
 #include "gui_tour.h"
 
 #include <stdio.h>
+#include <time.h>
 
 void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) {
     const Clay_Color bg = th->bg, sidebar_bg = th->sidebar_bg, card = th->card, card_hi = th->card_hi;
@@ -24,7 +25,106 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                     .backgroundColor = sidebar_bg,
                     .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
                 }) {
-                    if (app->drawer_mode == 3) {
+                    if (app->drawer_mode == 4) {
+                        /* --- Debug Logs slide-out panel (newest first) --- */
+                        fly_log_entry_t logs[FLY_LOG_RING_CAP];
+                        size_t lcnt = fly_log_snapshot(logs, FLY_LOG_RING_CAP);
+                        size_t shown = 0;
+                        CLAY({
+                            .layout = {
+                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                .childGap = 6,
+                            },
+                        }) {
+                            CLAY_TEXT(CLAY_STRING("Debug Logs"),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 18, .textColor = text_hi }));
+                            char cb[24];
+                            snprintf(cb, sizeof(cb), "(%zu)", lcnt);
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, cb),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                            CLAY({
+                                .id = CLAY_ID("LogCopyBtn"),
+                                .layout = { .padding = { 8, 8, 4, 4 } },
+                                .backgroundColor = Clay_Hovered() ? card_hi : card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("Copy"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
+                            }
+                            CLAY({
+                                .id = CLAY_ID("LogClearBtn"),
+                                .layout = { .padding = { 8, 8, 4, 4 } },
+                                .backgroundColor = Clay_Hovered() ? err_bg : card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("Clear"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = red }));
+                            }
+                            CLAY({
+                                .id = CLAY_ID("LogCloseBtn"),
+                                .layout = { .padding = { 8, 8, 4, 4 } },
+                                .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("x"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                            }
+                        }
+                        CLAY({
+                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } },
+                        }) {
+                            static const char *const k_lf[3] = { "All", "Warn+", "Error" };
+                            for (int f = 0; f < 3; f++) {
+                                bool act = (app->log_filter == f);
+                                CLAY({
+                                    .id = CLAY_IDI("LogFilter", (uint32_t)f),
+                                    .layout = { .padding = { 10, 10, 4, 4 } },
+                                    .backgroundColor = act ? accent_bg : card,
+                                    .cornerRadius = CLAY_CORNER_RADIUS(6),
+                                }) {
+                                    CLAY_TEXT(str_arena_cstr(&app->sarena, k_lf[f]),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = act ? accent : text_dim }));
+                                }
+                            }
+                        }
+                        for (size_t i = 0; i < lcnt; i++) {
+                            const fly_log_entry_t *le = &logs[i];
+                            if (app->log_filter == 1 && le->level < FLY_LOG_WARN) continue;
+                            if (app->log_filter == 2 && le->level < FLY_LOG_ERROR) continue;
+                            shown++;
+                            Clay_Color lc = (le->level == FLY_LOG_ERROR) ? red
+                                          : (le->level == FLY_LOG_WARN)  ? amber
+                                          : (le->level == FLY_LOG_INFO)  ? green : text_dim;
+                            time_t sec = (time_t)(le->ts_ms / 1000u);
+                            struct tm ltm;
+                            localtime_r(&sec, &ltm);
+                            char hdr[64];
+                            snprintf(hdr, sizeof(hdr), "%02d:%02d:%02d %s [%s]",
+                                     ltm.tm_hour, ltm.tm_min, ltm.tm_sec,
+                                     fly_log_level_str(le->level), le->tag);
+                            CLAY({
+                                .layout = {
+                                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                    .padding = { 10, 10, 7, 7 },
+                                    .childGap = 3,
+                                },
+                                .backgroundColor = card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(7),
+                            }) {
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, hdr),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = lc }));
+                                emit_wrapped_text(app, le->msg, strlen(le->msg), FLY_FONT_MONO, 12, d_inner_w - 20.0f, text_hi);
+                            }
+                        }
+                        if (shown == 0) {
+                            CLAY_TEXT(CLAY_STRING("No log entries match this filter."),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = text_dim }));
+                        }
+                    } else if (app->drawer_mode == 3) {
                         gui_draw_settings_page(app, th, d_inner_w);
                     } else if (app->drawer_mode == 1) {
                         size_t ttot = fly_tour_step_count();

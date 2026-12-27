@@ -599,7 +599,19 @@ int fly_gui_self_test(void) {
         g_ok = b_deny && b_allow && p_deny && (red == 1) && (strstr(secret_buf, "1234567890") == nullptr);
         eco_ok = p_ok && m_ok && t_ok && g_ok;
     }
+    bool log_ok = false;
+    {
+        fly_log_clear();
+        FLY_LOGI("test", "first");
+        FLY_LOGW("test", "second");
+        fly_log_entry_t lsnap[4];
+        size_t ln = fly_log_snapshot(lsnap, 4);
+        log_ok = (ln == 2 && lsnap[0].level == FLY_LOG_WARN && strcmp(lsnap[0].msg, "second") == 0 && strcmp(lsnap[1].msg, "first") == 0);
+        fly_log_clear();
+    }
     printf("  ecosystem   plan/memory FTS5/TOML/guardrails %s\n", eco_ok ? "ok" : "FAILED");
+    printf("  debug_log   ring buffer newest-first/clear %s\n", log_ok ? "ok" : "FAILED");
+    if (!log_ok) failed++;
     if (!eco_ok) failed++;
 
     fly_doc_hit_t *dhits = nullptr;
@@ -2360,6 +2372,7 @@ static void handle_menu_action(gui_app_t *app, fly_menu_action_t action) {
         case FLY_MENU_THEME_LIGHT:      submit_prompt(app, "/theme light"); break;
         case FLY_MENU_VIBE_CRISP:       submit_prompt(app, "/vibe crisp"); break;
         case FLY_MENU_VIBE_WARM:        submit_prompt(app, "/vibe warm"); break;
+        case FLY_MENU_DEBUG_LOGS:       submit_prompt(app, "/logs"); break;
         case FLY_MENU_MODELS:           submit_prompt(app, "/models"); break;
         case FLY_MENU_COMPACT:          submit_prompt(app, "/compact"); break;
         case FLY_MENU_TITLE:            submit_prompt(app, "/title"); break;
@@ -2501,11 +2514,17 @@ static void drain_agent_events(gui_app_t *app) {
                     (strcmp(e->name, "edit") == 0 || strcmp(e->name, "write") == 0 || strcmp(e->name, "bash") == 0)) {
                     refresh_workspace_changes(app);
                 }
+                if (e->is_error) {
+                    FLY_LOGW("tool", "%s failed: %.160s", e->name, e->text ? e->text : "");
+                } else {
+                    FLY_LOGD("tool", "%s ok", e->name);
+                }
                 app->active_tool_id = 0;
                 app->auto_scroll = true;
                 break;
             }
             case UI_EV_ERROR:
+                FLY_LOGE("agent", "%s", e->text ? e->text : "Unknown error");
                 fly_blocks_push(&app->blocks, FLY_BLK_ERROR, e->name[0] ? e->name : "Error", e->text ? e->text : "Unknown error", false);
                 app->auto_scroll = true;
                 break;
@@ -3652,6 +3671,18 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             app->show_palette = true;
             app->focus = FOCUS_PALETTE;
             app->palette_sel = 0;
+        }
+        return;
+    }
+    if (strcmp(raw, "/logs") == 0 || strcmp(raw, "/debug") == 0) {
+        app->show_config = false;
+        if (app->show_drawer && app->drawer_mode == 4) {
+            app->show_drawer = false;
+        } else {
+            app->show_drawer = true;
+            app->drawer_mode = 4;
+            if (app->drawer_w < 480.0f) app->drawer_w = 480.0f;
+            app->last_log_seq = fly_log_seq();
         }
         return;
     }
@@ -5573,6 +5604,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/memory",          "/memory [search|set|del]",       "Cross-session SQLite FTS5 memory store",     "memory",  false },
         { "/lsp",             "/lsp",                           "Show connected LSP servers & status",        "code",    false },
         { "/guardrails",      "/guardrails",                    "Show active bash/path/secret guardrails",    "safety",  false },
+        { "/logs",            "/logs",                          "Open live slide-out Debug Logs drawer",      "debug",   false },
         { "/changes",        "/changes",                       "Git staging, hunks & commit panel",          "git",     false },
         { "/tree",           "/tree",                          "Visual DAG of session branches & forks",     "session", false },
         { "/sessions",       "/sessions [bar]",                "Switch sessions via Cmd+K (or toggle bar)",  "session", false },
@@ -5685,6 +5717,7 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Cross-Session Memory",            "/memory",  "/memory" },
         { "Connected LSP Servers",           "/lsp",     "/lsp" },
         { "Active Guardrails Rules",         "/guardrails", "/guardrails" },
+        { "Open Debug Logs Drawer",          "/logs",       "/logs" },
         { "Delete Current Session",          "/delete-session", "/delete-session" },
         { "Toggle 2x2 Session Split",        "/split",   "/split" },
         { "Clear Visible Blocks",            "/clear",   "/clear" },
@@ -7926,6 +7959,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     app.drag_scroll_idx = -1;
     caret_reset(&app);
     snprintf(app.status_msg, sizeof(app.status_msg), "ready");
+    FLY_LOGI("gui", "started cwd=%s provider=%s model=%s", rt->cwd, rt->provider_buf, rt->model_buf);
 
     app.dpi = SDL_GetWindowDisplayScale(window);
     if (app.dpi < 0.5f) app.dpi = 1.0f;
@@ -8127,6 +8161,10 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
         bool got_ev = (wait_ms >= 0) ? SDL_WaitEventTimeout(&ev, wait_ms) : SDL_WaitEvent(&ev);
         if (!got_ev) {
             if (app.is_streaming) dirty = true;
+            if (app.show_drawer && app.drawer_mode == 4 && fly_log_seq() != app.last_log_seq) {
+                app.last_log_seq = fly_log_seq();
+                dirty = true;
+            }
             if (app.window_focused && SDL_GetTicks() - app.caret_last_ms >= 530) {
                 app.caret_visible = !app.caret_visible;
                 app.caret_last_ms = SDL_GetTicks();
@@ -8469,6 +8507,38 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         }
+                    } else if (app.show_drawer && app.drawer_mode == 4 &&
+                               Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ArtifactDrawer")))) {
+                        if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("LogCloseBtn")))) {
+                            app.show_drawer = false;
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("LogClearBtn")))) {
+                            fly_log_clear();
+                            snprintf(app.status_msg, sizeof(app.status_msg), "Logs cleared");
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("LogCopyBtn")))) {
+                            fly_log_entry_t logs[FLY_LOG_RING_CAP];
+                            size_t lcnt = fly_log_snapshot(logs, FLY_LOG_RING_CAP);
+                            fly_buf_t lb;
+                            fly_buf_init(&lb);
+                            for (size_t i = lcnt; i > 0; i--) {
+                                const fly_log_entry_t *le = &logs[i - 1u];
+                                if (app.log_filter == 1 && le->level < FLY_LOG_WARN) continue;
+                                if (app.log_filter == 2 && le->level < FLY_LOG_ERROR) continue;
+                                (void)fly_buf_append_fmt(&lb, "[%s][%s] %s\n",
+                                                         fly_log_level_str(le->level), le->tag, le->msg);
+                            }
+                            if (lb.data) SDL_SetClipboardText(lb.data);
+                            fly_buf_free(&lb);
+                            snprintf(app.status_msg, sizeof(app.status_msg), "Copied logs");
+                        } else {
+                            for (int f = 0; f < 3; f++) {
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("LogFilter"), (uint32_t)f))) {
+                                    app.log_filter = f;
+                                    break;
+                                }
+                            }
+                        }
+                        dirty = true;
+                        break;
                     } else if (app.show_config && app.show_drawer && app.drawer_mode == 3 &&
                                Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SettingsPage")))) {
                         for (int t = 0; t < 4; t++) {

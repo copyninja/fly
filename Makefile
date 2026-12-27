@@ -42,6 +42,7 @@ LIB_SRCS := \
 	src/base/map.c \
 	src/base/cancel.c \
 	src/base/id.c \
+	src/base/log.c \
 	src/base/json.c \
 	src/base/schema.c \
 	src/base/toml.c \
