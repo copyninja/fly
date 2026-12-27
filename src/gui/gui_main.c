@@ -6629,12 +6629,11 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                             if (app->grid_sids[s][0]) {
                                                 CLAY({
                                                     .id = CLAY_IDI("GridMax", (uint32_t)s),
-                                                    .layout = { .padding = { 6, 6, 2, 2 } },
+                                                    .layout = { .padding = { 5, 5, 4, 4 }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
                                                     .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
                                                     .cornerRadius = CLAY_CORNER_RADIUS(4),
                                                 }) {
-                                                    CLAY_TEXT(CLAY_STRING("1x1"),
-                                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                                    emit_ui_icon(app, FLY_ICON_MAXIMIZE, 12.0f, Clay_Hovered() ? text_hi : text_dim);
                                                 }
                                             } else {
                                                 CLAY({

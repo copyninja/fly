@@ -248,6 +248,10 @@ bool fly_svg_rasterize_icon(fly_ui_icon_id_t id, uint32_t px, uint8_t **out_rgba
         "<circle cx='12' cy='12' r='9' fill='none' stroke='#ffffff' stroke-width='2'/>"
         "<polygon points='15.8,8.2 13.4,13.4 8.2,15.8 10.6,10.6' fill='none' stroke='#ffffff' stroke-width='1.9' stroke-linejoin='round'/>"
         "</svg>",
+        /* FLY_ICON_MAXIMIZE */
+        "<svg viewBox='0 0 24 24' width='24' height='24'>"
+        "<path d='M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6' fill='none' stroke='#ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>",
     };
     *out_rgba = nullptr;
     if ((int)id < 0 || id >= FLY_ICON_COUNT) return false;

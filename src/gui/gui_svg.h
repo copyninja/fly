@@ -33,6 +33,7 @@ typedef enum : uint8_t {
     FLY_ICON_CHECK,
     FLY_ICON_CIRCLE,
     FLY_ICON_COMPASS,
+    FLY_ICON_MAXIMIZE,
     FLY_ICON_COUNT
 } fly_ui_icon_id_t;
 
