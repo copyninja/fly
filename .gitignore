@@ -1,0 +1,38 @@
+# Build outputs & temp files
+build/
+*.o
+*.a
+*.dSYM/
+*.app/
+*.new
+*.flytmp
+
+# Generated benchmark output
+bench/results/
+
+# Local SQLite databases & journals
+.fly.db*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Local config / exports
+.fly/
+*.docx
+
+# Python test/bench caches
+__pycache__/
+*.py[cod]
+
+# OS & editor files
+.DS_Store
+._*
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+compile_commands.json

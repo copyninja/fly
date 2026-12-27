@@ -1,0 +1,23 @@
+# fly compile-time module manifest
+# Format: <c_symbol> <relative_source_path>
+#
+# Built-in v1 default tools
+tool_read       src/modules/tools/read.c
+tool_bash       src/modules/tools/bash.c
+tool_edit       src/modules/tools/edit.c
+tool_write      src/modules/tools/write.c
+tool_web        src/modules/tools/web.c
+tool_docs       src/modules/tools/docs.c
+tool_search     src/modules/tools/search.c
+
+# Built-in v1 providers (M2)
+prov_anthropic  src/modules/providers/anthropic.c
+prov_openai     src/modules/providers/openai_compat.c
+prov_responses  src/modules/providers/openai_responses.c
+
+# Runtime escape hatches: JSONL-over-stdio & pure-C MCP client over stdio
+ext_stdio_tools src/modules/ext/stdio_tools.c
+ext_mcp_client  src/modules/ext/mcp_client.c
+
+# Example user compile-time extension (uncomment and rebuild to enable)
+# example_hello ext/example_hello.c

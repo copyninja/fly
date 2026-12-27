@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "suites": [
+    {
+      "id": "startup",
+      "milestone": "M0",
+      "description": "CLI cold startup latency (min/p50/p95/max ms) and peak RSS (MB).",
+      "cases": [
+        {
+          "name": "--version",
+          "fly": ["--version"],
+          "pi": ["--version"],
+          "caveat": "M0 fly initializes static module registry only; pi boots Node + bundle."
+        },
+        {
+          "name": "--help",
+          "fly": ["--help"],
+          "pi": ["--help"],
+          "caveat": "M0 fly prints minimal usage; pi formats full CLI help."
+        },
+        {
+          "name": "fly --list-modules",
+          "fly": ["--list-modules"],
+          "pi": null,
+          "caveat": "fly-only compile-time module inspection baseline."
+        },
+        {
+          "name": "fly --build-info",
+          "fly": ["--build-info"],
+          "pi": null,
+          "caveat": "fly-only embedded build recipe inspection baseline."
+        }
+      ]
+    },
+    {
+      "id": "core-parse",
+      "milestone": "M2",
+      "description": "JSON parse, schema validation+coercion, and SSE parsing throughput (fly C23 vs Node.js)."
+    },
+    {
+      "id": "rpc-latency",
+      "milestone": "M4",
+      "description": "Time to first get_state response and steady-state command RTT over JSONL RPC.",
+      "requires_fly_flag": "--mode"
+    },
+    {
+      "id": "session-load",
+      "milestone": "M3",
+      "description": "1,000-entry tree projection + FTS5 search (fly SQLite vs Node.js JSONL)."
+    },
+    {
+      "id": "tool-exec",
+      "milestone": "M3",
+      "description": "Built-in read/edit/write tool execution throughput on a temp workspace."
+    },
+    {
+      "id": "json-stream",
+      "milestone": "M4",
+      "description": "End-to-end 200-delta streaming turn through fly --mode json against local SSE mock."
+    }
+  ]
+}

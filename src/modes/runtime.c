@@ -1,0 +1,1754 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "fly/auth.h"
+#include "fly/prompt.h"
+#include "fly/http.h"
+#include "fly/runtime.h"
+
+#include <fnmatch.h>
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static fly_thinking_level_t parse_thinking(const char *s) {
+    if (s == nullptr) return FLY_THINKING_MEDIUM;
+    if (strcmp(s, "off") == 0) return FLY_THINKING_OFF;
+    if (strcmp(s, "minimal") == 0) return FLY_THINKING_MINIMAL;
+    if (strcmp(s, "low") == 0) return FLY_THINKING_LOW;
+    if (strcmp(s, "medium") == 0) return FLY_THINKING_MEDIUM;
+    if (strcmp(s, "high") == 0) return FLY_THINKING_HIGH;
+    if (strcmp(s, "xhigh") == 0) return FLY_THINKING_XHIGH;
+    if (strcmp(s, "max") == 0) return FLY_THINKING_MAX;
+    return FLY_THINKING_MEDIUM;
+}
+
+static fly_stream_fn select_stream_fn(const char *provider, const char **out_api) {
+    if (strcmp(provider, "openai") == 0 || strcmp(provider, "openai-completions") == 0) {
+        *out_api = "openai-completions";
+        return fly_provider_openai_completions_stream;
+    }
+    if (strcmp(provider, "openai-responses") == 0) {
+        *out_api = "openai-responses";
+        return fly_provider_openai_responses_stream;
+    }
+    *out_api = "anthropic-messages";
+    return fly_provider_anthropic_stream;
+}
+
+static fly_tls_ctx_t *rt_ensure_tls(void *ctx) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx;
+    if (rt->tls_mu_init) pthread_mutex_lock(&rt->tls_mu);
+    fly_tls_ctx_t *tctx = rt->tls_ctx;
+    if (tctx == nullptr) {
+        if (fly_tls_ctx_create(&tctx) == FLY_OK) {
+            size_t certs = 0;
+            (void)fly_tls_load_system_ca(tctx, &certs);
+            rt->tls_ctx = tctx;
+            rt->prov_rt.tls_ctx = tctx;
+        }
+    }
+    if (rt->tls_mu_init) pthread_mutex_unlock(&rt->tls_mu);
+    return tctx;
+}
+
+static const char *rt_get_api_key(const char *provider, void *ctx) {
+    (void)provider;
+    fly_runtime_t *rt = (fly_runtime_t *)ctx;
+    return rt->api_key;
+}
+
+static bool is_mutating_tool(const char *name) {
+    if (name == nullptr) return false;
+    return strcmp(name, "bash") == 0 || strcmp(name, "write") == 0 || strcmp(name, "edit") == 0;
+}
+
+bool fly_runtime_tool_pattern_match(const char *csv_patterns, const char *tool_name, const char *args_json) {
+    if (csv_patterns == nullptr || csv_patterns[0] == '\0' || tool_name == nullptr) return false;
+    const char *p = csv_patterns;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (*p == '\0') break;
+        const char *end = p;
+        while (*end != '\0' && *end != ',') end++;
+        size_t plen = (size_t)(end - p);
+        while (plen > 0 && (p[plen - 1] == ' ' || p[plen - 1] == '\t')) plen--;
+        if (plen > 0 && plen < 128u) {
+            char pat[128];
+            memcpy(pat, p, plen);
+            pat[plen] = '\0';
+            /* Support exact tool name / glob (e.g. "bash", "web_*") or "tool:substr" (e.g. "bash:rm "). */
+            char *colon = strchr(pat, ':');
+            if (colon != nullptr) {
+                *colon = '\0';
+                const char *needle = colon + 1;
+                if (fnmatch(pat, tool_name, 0) == 0 && args_json != nullptr && strstr(args_json, needle) != nullptr) {
+                    return true;
+                }
+            } else if (fnmatch(pat, tool_name, 0) == 0) {
+                return true;
+            }
+        }
+        p = end;
+    }
+    return false;
+}
+
+static fly_status_t rt_before_tool_call(
+    const fly_tool_call_t    *tc,
+    const fly_json_t         *args,
+    fly_before_tool_result_t *out,
+    void                     *ctx
+) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx;
+    if (tc != nullptr && tc->name != nullptr) {
+        const char *aj = (tc->args_json != nullptr) ? tc->args_json : "{}";
+        /* Explicit config.toml tool_deny always blocks first. */
+        const char *deny_csv = fly_toml_get_str(&rt->config, "tool_deny", "");
+        if (deny_csv[0] != '\0' && fly_runtime_tool_pattern_match(deny_csv, tc->name, aj)) {
+            out->block = true;
+            out->reason = fly_heap_strdup("Blocked by tool_deny rule in ~/.fly/config.toml.");
+            return FLY_OK;
+        }
+        if (is_mutating_tool(tc->name)) {
+            const char *allow_csv = fly_toml_get_str(&rt->config, "tool_allow", "");
+            bool explicitly_allowed = (allow_csv[0] != '\0' && fly_runtime_tool_pattern_match(allow_csv, tc->name, aj));
+            if (rt->tool_mode == 2 && !explicitly_allowed) {
+                out->block = true;
+                out->reason = fly_heap_strdup("Blocked by readonly mode (switch via /mode auto|ask).");
+                return FLY_OK;
+            }
+            if (rt->tool_mode == 1 && !explicitly_allowed && rt->approve_tool_fn != nullptr) {
+                if (!rt->approve_tool_fn(tc->name, aj, rt->approve_tool_ctx)) {
+                    out->block = true;
+                    out->reason = fly_heap_strdup("Denied by user.");
+                    return FLY_OK;
+                }
+            }
+        }
+    }
+    if (rt->ext_state == nullptr) return FLY_OK;
+    fly_tool_call_event_t ev = { .tool_call = tc, .args = args };
+    fly_status_t st = fly_host_dispatch(rt->ext_state, FLY_EV_TOOL_CALL, &ev);
+    out->block = ev.block;
+    out->reason = ev.reason;
+    out->terminate = ev.terminate;
+    return st;
+}
+
+static fly_status_t rt_after_tool_call(
+    const fly_tool_call_t     *tc,
+    const fly_json_t          *args,
+    const fly_tool_result_t   *result,
+    fly_after_tool_override_t *out,
+    void                      *ctx
+) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx;
+    if (rt->ext_state == nullptr) return FLY_OK;
+    fly_tool_result_event_t ev = { .tool_call = tc, .args = args, .result = result };
+    fly_status_t st = fly_host_dispatch(rt->ext_state, FLY_EV_TOOL_RESULT, &ev);
+    out->replace_is_error = ev.replace_is_error;
+    out->is_error = ev.is_error;
+    out->replace_terminate = ev.replace_terminate;
+    out->terminate = ev.terminate;
+    return st;
+}
+
+static void rt_persist_message(fly_runtime_t *rt, const fly_message_t *msg) {
+    if (rt->store == nullptr || msg == nullptr) return;
+    if (msg->role != FLY_ROLE_USER && msg->role != FLY_ROLE_ASSISTANT && msg->role != FLY_ROLE_TOOL_RESULT) {
+        return;
+    }
+    fly_entry_record_t e = {};
+    snprintf(e.session_id, sizeof(e.session_id), "%s", rt->session.id);
+    snprintf(e.parent_id, sizeof(e.parent_id), "%s", rt->last_entry_id);
+    e.kind = FLY_ENTRY_MESSAGE;
+    e.ts_ms = msg->timestamp_ms > 0 ? msg->timestamp_ms : fly_now_ms();
+    e.role = msg->role;
+    e.stop_reason = msg->stop_reason;
+    e.thinking_level = msg->thinking_level;
+    e.is_error = msg->is_error;
+    e.usage = msg->usage;
+    if (msg->tool_call_id != nullptr) e.tool_call_id = fly_heap_strdup(msg->tool_call_id);
+    if (msg->tool_name != nullptr) e.tool_name = fly_heap_strdup(msg->tool_name);
+    if (msg->provider != nullptr) e.provider = fly_heap_strdup(msg->provider);
+    if (msg->model != nullptr) e.model = fly_heap_strdup(msg->model);
+
+    fly_buf_t txt;
+    fly_buf_init(&txt);
+    bool has_tool_call = false;
+    for (size_t i = 0; i < msg->content_len; ++i) {
+        if (msg->content[i].kind == FLY_CONTENT_TEXT && msg->content[i].as.text.text != nullptr) {
+            if (txt.len > 0) (void)fly_buf_append_ch(&txt, '\n');
+            (void)fly_buf_append_cstr(&txt, msg->content[i].as.text.text);
+        } else if (msg->content[i].kind == FLY_CONTENT_TOOL_CALL) {
+            has_tool_call = true;
+        }
+    }
+    if (txt.len > 0) e.text_body = fly_buf_detach(&txt);
+    else fly_buf_free(&txt);
+
+    /* Persist structured tool_call blocks as JSON strictly in e.payload so replay keeps full tool memory. */
+    if (msg->role == FLY_ROLE_ASSISTANT && has_tool_call) {
+        fly_buf_t pl;
+        fly_buf_init(&pl);
+        (void)fly_buf_append_ch(&pl, '[');
+        size_t wrote = 0;
+        for (size_t i = 0; i < msg->content_len; ++i) {
+            const fly_content_block_t *cb = &msg->content[i];
+            if (cb->kind == FLY_CONTENT_TEXT && cb->as.text.text != nullptr && cb->as.text.text[0] != '\0') {
+                if (wrote++ > 0) (void)fly_buf_append_ch(&pl, ',');
+                (void)fly_buf_append_cstr(&pl, "{\"k\":\"text\",\"t\":");
+                (void)fly_json_write_escaped_string(&pl, cb->as.text.text, strlen(cb->as.text.text));
+                (void)fly_buf_append_ch(&pl, '}');
+            } else if (cb->kind == FLY_CONTENT_TOOL_CALL && cb->as.tool_call.id != nullptr && cb->as.tool_call.name != nullptr) {
+                if (wrote++ > 0) (void)fly_buf_append_ch(&pl, ',');
+                (void)fly_buf_append_cstr(&pl, "{\"k\":\"tool_call\",\"id\":");
+                (void)fly_json_write_escaped_string(&pl, cb->as.tool_call.id, strlen(cb->as.tool_call.id));
+                (void)fly_buf_append_cstr(&pl, ",\"name\":");
+                (void)fly_json_write_escaped_string(&pl, cb->as.tool_call.name, strlen(cb->as.tool_call.name));
+                (void)fly_buf_append_cstr(&pl, ",\"args\":");
+                const char *aj = (cb->as.tool_call.args_json != nullptr && cb->as.tool_call.args_json[0] != '\0')
+                                     ? cb->as.tool_call.args_json : "{}";
+                (void)fly_json_write_escaped_string(&pl, aj, strlen(aj));
+                (void)fly_buf_append_ch(&pl, '}');
+            }
+        }
+        (void)fly_buf_append_ch(&pl, ']');
+        if (wrote > 0) e.payload = fly_buf_detach(&pl);
+        else fly_buf_free(&pl);
+    }
+
+    if (fly_store_entry_append(rt->store, &e) == FLY_OK) {
+        snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", e.id);
+        snprintf(rt->session.leaf_id, sizeof(rt->session.leaf_id), "%s", e.id);
+    }
+    fly_entry_record_free(&e);
+}
+
+static void rt_event_listener(const fly_agent_event_t *ev, void *ctx) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx;
+    if (ev->kind == FLY_AGENT_EV_MESSAGE_END && ev->message != nullptr) {
+        rt_persist_message(rt, ev->message);
+        if (ev->message->role == FLY_ROLE_ASSISTANT) {
+            rt->session_usage.input       += ev->message->usage.input;
+            rt->session_usage.output      += ev->message->usage.output;
+            rt->session_usage.cache_read  += ev->message->usage.cache_read;
+            rt->session_usage.cache_write += ev->message->usage.cache_write;
+            rt->session_usage.total_tokens += ev->message->usage.total_tokens;
+            rt->session_usage.cost.total  += ev->message->usage.cost.total;
+            fly_buf_t txt;
+            fly_buf_init(&txt);
+            for (size_t i = 0; i < ev->message->content_len; ++i) {
+                if (ev->message->content[i].kind == FLY_CONTENT_TEXT && ev->message->content[i].as.text.text != nullptr) {
+                    (void)fly_buf_append_cstr(&txt, ev->message->content[i].as.text.text);
+                }
+            }
+            free(rt->last_assistant_text);
+            rt->last_assistant_text = fly_buf_detach(&txt);
+        }
+    }
+
+    if (rt->opts.mode == FLY_MODE_JSON || rt->opts.mode == FLY_MODE_RPC) {
+        fly_json_write_agent_event(stdout, ev);
+    }
+    if (rt->event_hook != nullptr) {
+        rt->event_hook(ev, rt->event_hook_ctx);
+    }
+}
+
+void fly_runtime_set_event_hook(fly_runtime_t *rt, fly_agent_event_fn fn, void *ctx) {
+    if (rt == nullptr) return;
+    rt->event_hook = fn;
+    rt->event_hook_ctx = ctx;
+}
+
+static void ensure_fly_home(const char *home) {
+    if (home == nullptr || home[0] == '\0') return;
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s/.fly", home);
+    (void)mkdir(dir, 0700);
+}
+
+static bool csv_contains(const char *csv, const char *name) {
+    size_t nlen = strlen(name);
+    const char *p = csv;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == ',') ++p;
+        const char *end = p;
+        while (*end != '\0' && *end != ',') ++end;
+        size_t len = (size_t)(end - p);
+        while (len > 0 && p[len - 1] == ' ') --len;
+        if (len == nlen && memcmp(p, name, nlen) == 0) return true;
+        p = end;
+    }
+    return false;
+}
+
+fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts) {
+    memset(rt, 0, sizeof(*rt));
+    rt->opts = *opts;
+
+    if (opts->cwd != nullptr && opts->cwd[0] != '\0') {
+        snprintf(rt->cwd, sizeof(rt->cwd), "%s", opts->cwd);
+    } else if (getcwd(rt->cwd, sizeof(rt->cwd)) == nullptr) {
+        snprintf(rt->cwd, sizeof(rt->cwd), ".");
+    }
+
+    const char *home = getenv("HOME");
+    if (home != nullptr && home[0] != '\0') {
+        char cfg_path[1024];
+        snprintf(cfg_path, sizeof(cfg_path), "%s/.fly/config.toml", home);
+        char cerr[128];
+        (void)fly_toml_parse_file(&rt->config, cfg_path, cerr, sizeof(cerr));
+    }
+
+    /* Open SQLite store (:memory: for --no-session, else ~/.fly/fly.db or --db). */
+    if (opts->no_session) {
+        snprintf(rt->db_path, sizeof(rt->db_path), ":memory:");
+    } else if (opts->db_path != nullptr && opts->db_path[0] != '\0') {
+        snprintf(rt->db_path, sizeof(rt->db_path), "%s", opts->db_path);
+    } else if (home != nullptr && home[0] != '\0') {
+        ensure_fly_home(home);
+        snprintf(rt->db_path, sizeof(rt->db_path), "%s/.fly/fly.db", home);
+    } else {
+        snprintf(rt->db_path, sizeof(rt->db_path), ".fly.db");
+    }
+    fly_status_t st = fly_store_open(rt->db_path, &rt->store);
+    if (st != FLY_OK) return st;
+
+    /* Defer Mbed TLS init & CA bundle parsing until the first https:// request. */
+    if (pthread_mutex_init(&rt->tls_mu, nullptr) == 0) rt->tls_mu_init = true;
+    const char *provider = opts->provider ? opts->provider : fly_toml_get_str(&rt->config, "default_provider", "anthropic");
+    const char *model_id = opts->model_id ? opts->model_id : fly_toml_get_str(&rt->config, "default_model", "claude-sonnet-4-5");
+    const char *base_url = opts->base_url ? opts->base_url : fly_toml_get_str(&rt->config, "base_url", "");
+    snprintf(rt->provider_buf, sizeof(rt->provider_buf), "%s", provider);
+    snprintf(rt->model_buf, sizeof(rt->model_buf), "%s", model_id);
+    snprintf(rt->base_url_buf, sizeof(rt->base_url_buf), "%s", base_url);
+
+    /* Optional fast auxiliary model for auto-titling & compaction. */
+    const char *aux_prov = fly_toml_get_str(&rt->config, "aux_provider", "");
+    const char *aux_model = fly_toml_get_str(&rt->config, "aux_model", "");
+    const char *aux_url = fly_toml_get_str(&rt->config, "aux_base_url", "");
+    snprintf(rt->aux_provider_buf, sizeof(rt->aux_provider_buf), "%s", aux_prov);
+    snprintf(rt->aux_model_buf, sizeof(rt->aux_model_buf), "%s", aux_model);
+    snprintf(rt->aux_base_url_buf, sizeof(rt->aux_base_url_buf), "%s", aux_url);
+    if (rt->aux_provider_buf[0] != '\0' && rt->aux_model_buf[0] != '\0') {
+        if (fly_auth_resolve_key(rt->aux_provider_buf, nullptr, nullptr, &rt->aux_api_key) != FLY_OK) {
+            (void)fly_store_auth_get(rt->store, rt->aux_provider_buf, &rt->aux_api_key);
+        }
+    }
+
+    rt->prov_rt = (fly_provider_runtime_t){
+        .tls_ctx = nullptr,
+        .ensure_tls = rt_ensure_tls,
+        .ensure_tls_ctx = rt,
+        .max_retries = 3u,
+        .base_delay_ms = 2000u,
+        .max_delay_ms = 60000u,
+    };
+
+    /* Resolve API key: CLI override -> env -> SQLite auth table -> fallback file. */
+    if (fly_auth_resolve_key(rt->provider_buf, opts->api_key, nullptr, &rt->api_key) != FLY_OK) {
+        (void)fly_store_auth_get(rt->store, rt->provider_buf, &rt->api_key);
+    }
+
+    /* Select or create session. */
+    if (opts->continue_last && fly_store_session_latest_for_cwd(rt->store, rt->cwd, &rt->session) == FLY_OK) {
+        snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", rt->session.leaf_id);
+    } else if (opts->session_id != nullptr && fly_store_session_get(rt->store, opts->session_id, &rt->session) == FLY_OK) {
+        snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", rt->session.leaf_id);
+    } else {
+        st = fly_store_session_create(rt->store, rt->cwd, opts->session_id, opts->fork_from_id, &rt->session);
+        if (st != FLY_OK) return st;
+    }
+    if (opts->session_name != nullptr && opts->session_name[0] != '\0') {
+        (void)fly_store_session_set_name(rt->store, rt->session.id, opts->session_name);
+        snprintf(rt->session.name, sizeof(rt->session.name), "%s", opts->session_name);
+    }
+
+    /* Load saved named provider profiles ([providers.<name>] in config.toml). */
+    fly_runtime_profiles_load(rt);
+    if (rt->active_profile[0] == '\0') {
+        snprintf(rt->active_profile, sizeof(rt->active_profile), "%s", rt->provider_buf);
+    }
+
+    /* Configure agent + 4 default built-in tools. */
+    const char *api = nullptr;
+    fly_stream_fn sfn = select_stream_fn(rt->provider_buf, &api);
+    fly_agent_config_t acfg = {
+        .model = {
+            .id = rt->model_buf,
+            .name = rt->model_buf,
+            .api = api,
+            .provider = rt->provider_buf,
+            .base_url = rt->base_url_buf,
+            .reasoning = true,
+            .context_window = 200000u,
+            .max_tokens = 8192u,
+        },
+        .thinking_level = parse_thinking(opts->thinking ? opts->thinking : fly_toml_get_str(&rt->config, "thinking_level", "medium")),
+        .tool_execution = FLY_TOOL_EXEC_PARALLEL,
+        .steering_mode = FLY_QUEUE_ONE_AT_A_TIME,
+        .follow_up_mode = FLY_QUEUE_ONE_AT_A_TIME,
+        .session_id = rt->session.id,
+        .system_prompt = nullptr,
+        .stream_fn = sfn,
+        .stream_ctx = &rt->prov_rt,
+        .hooks = {
+            .ctx = rt,
+            .get_api_key = rt_get_api_key,
+            .before_tool_call = rt_before_tool_call,
+            .after_tool_call = rt_after_tool_call,
+        },
+    };
+    st = fly_agent_init(&rt->agent, &acfg);
+    if (st != FLY_OK) return st;
+    fly_agent_subscribe(&rt->agent, rt_event_listener, rt);
+    fly_runtime_rebuild_system_prompt(rt);
+    if (rt->session.leaf_id[0] != '\0') {
+        (void)fly_runtime_replay_session(rt);
+    }
+
+    rt->ext_state = opts->ext_state;
+    if (rt->ext_state != nullptr) {
+        fly_host_ext_bind_runtime(rt->ext_state, rt);
+    }
+
+    /* Enforce SQLite project_trust before spawning stdio_tools / MCP servers. */
+    char trust_dec[16] = "";
+    bool project_denied = (rt->store != nullptr && rt->cwd[0] != '\0' &&
+                           fly_store_trust_get(rt->store, rt->cwd, trust_dec) == FLY_OK &&
+                           strcmp(trust_dec, "deny") == 0);
+
+    /* Connect optional out-of-process stdio tool servers from TOML config. */
+    if (opts->api != nullptr && !project_denied) {
+        const fly_toml_val_t *scmds = fly_toml_get(&rt->config, "stdio_tools.commands");
+        if (scmds != nullptr && scmds->kind == FLY_TOML_ARRAY) {
+            for (size_t i = 0; i < scmds->as.array.len; ++i) {
+                if (scmds->as.array.items[i].kind != FLY_TOML_STRING) continue;
+                fly_stdio_server_t *srv = nullptr;
+                if (fly_stdio_server_spawn(scmds->as.array.items[i].as.string.ptr, &srv) == FLY_OK) {
+                    size_t added = 0;
+                    (void)fly_stdio_server_register_tools(srv, opts->api, &added);
+                    fly_stdio_server_t **g = realloc(rt->stdio_servers, (rt->stdio_servers_len + 1) * sizeof(fly_stdio_server_t *));
+                    if (g != nullptr) {
+                        rt->stdio_servers = g;
+                        rt->stdio_servers[rt->stdio_servers_len++] = srv;
+                    } else {
+                        fly_stdio_server_close(srv);
+                    }
+                }
+            }
+        }
+        /* Connect optional MCP (JSON-RPC 2.0 over stdio) servers from [mcp] commands = ["name=cmd", ...]. */
+        const fly_toml_val_t *mcmds = fly_toml_get(&rt->config, "mcp.commands");
+        if (mcmds != nullptr && mcmds->kind == FLY_TOML_ARRAY) {
+            for (size_t i = 0; i < mcmds->as.array.len; ++i) {
+                if (mcmds->as.array.items[i].kind != FLY_TOML_STRING) continue;
+                const char *entry = mcmds->as.array.items[i].as.string.ptr;
+                if (!entry || !entry[0]) continue;
+                char alias[64] = { 0 };
+                const char *cmd = entry;
+                const char *eq = strchr(entry, '=');
+                const char *sp = strchr(entry, ' ');
+                if (eq != nullptr && (sp == nullptr || eq < sp) && (size_t)(eq - entry) < sizeof(alias)) {
+                    memcpy(alias, entry, (size_t)(eq - entry));
+                    alias[eq - entry] = '\0';
+                    cmd = eq + 1;
+                }
+                fly_mcp_server_t *msrv = nullptr;
+                if (fly_mcp_server_spawn(alias[0] ? alias : nullptr, cmd, 0u, &msrv) == FLY_OK) {
+                    size_t added = 0;
+                    if (fly_mcp_server_register_tools(msrv, opts->api, &added) == FLY_OK) {
+                        fly_mcp_server_t **g = realloc(rt->mcp_servers, (rt->mcp_servers_len + 1u) * sizeof(fly_mcp_server_t *));
+                        if (g != nullptr) {
+                            rt->mcp_servers = g;
+                            rt->mcp_servers[rt->mcp_servers_len++] = msrv;
+                        } else {
+                            fly_mcp_server_close(msrv);
+                        }
+                    } else {
+                        fly_mcp_server_close(msrv);
+                    }
+                }
+            }
+        }
+    }
+
+    rt->mutation_queue = fly_mutation_queue_create();
+    rt->tool_env = (fly_tool_env_t){
+        .cwd = rt->cwd,
+        .mutation_queue = rt->mutation_queue,
+        .ensure_tls = rt_ensure_tls,
+        .tls_ctx_owner = rt,
+        .config = &rt->config,
+        .store = rt->store,
+    };
+    const char *tmode = fly_toml_get_str(&rt->config, "tool_mode", "auto");
+    if (strcmp(tmode, "ask") == 0) rt->tool_mode = 1;
+    else if (strcmp(tmode, "readonly") == 0) rt->tool_mode = 2;
+    else rt->tool_mode = 0;
+
+    if (!opts->no_tools) {
+        fly_agent_tool_t all[10] = {
+            fly_tool_read_make(&rt->tool_env),
+            fly_tool_bash_make(&rt->tool_env),
+            fly_tool_edit_make(&rt->tool_env),
+            fly_tool_write_make(&rt->tool_env),
+            fly_tool_glob_make(&rt->tool_env),
+            fly_tool_grep_make(&rt->tool_env),
+            fly_tool_ls_make(&rt->tool_env),
+            fly_tool_web_search_make(&rt->tool_env),
+            fly_tool_web_fetch_make(&rt->tool_env),
+            fly_tool_docs_make(&rt->tool_env),
+        };
+        size_t ext_n = fly_host_tool_count(rt->ext_state);
+        fly_agent_tool_t *chosen = calloc(10 + ext_n, sizeof(fly_agent_tool_t));
+        size_t n = 0;
+        if (chosen != nullptr) {
+            for (size_t i = 0; i < 10; ++i) {
+                if (opts->tools_csv == nullptr || csv_contains(opts->tools_csv, all[i].name)) {
+                    chosen[n++] = all[i];
+                }
+            }
+            for (size_t i = 0; i < ext_n; ++i) {
+                const fly_agent_tool_t *et = fly_host_tool_at(rt->ext_state, i);
+                if (et != nullptr && (opts->tools_csv == nullptr || csv_contains(opts->tools_csv, et->name))) {
+                    chosen[n++] = *et;
+                }
+            }
+            (void)fly_agent_set_tools(&rt->agent, chosen, n);
+            free(chosen);
+        }
+    }
+
+    if (rt->ext_state != nullptr) {
+        (void)fly_host_dispatch(rt->ext_state, FLY_EV_SESSION_START, rt);
+    }
+
+    return FLY_OK;
+}
+
+void fly_runtime_destroy(fly_runtime_t *rt) {
+    if (rt == nullptr) return;
+    if (rt->ext_state != nullptr) {
+        (void)fly_host_dispatch(rt->ext_state, FLY_EV_SESSION_SHUTDOWN, rt);
+        fly_host_ext_bind_runtime(rt->ext_state, nullptr);
+    }
+    for (size_t i = 0; i < rt->stdio_servers_len; ++i) {
+        fly_stdio_server_close(rt->stdio_servers[i]);
+    }
+    free(rt->stdio_servers);
+    rt->stdio_servers = nullptr;
+    rt->stdio_servers_len = 0;
+    for (size_t i = 0; i < rt->mcp_servers_len; ++i) {
+        fly_mcp_server_close(rt->mcp_servers[i]);
+    }
+    free(rt->mcp_servers);
+    rt->mcp_servers = nullptr;
+    rt->mcp_servers_len = 0;
+    fly_agent_destroy(&rt->agent);
+    fly_mutation_queue_destroy(rt->mutation_queue);
+    rt->mutation_queue = nullptr;
+    if (rt->tls_ctx != nullptr) {
+        fly_tls_ctx_destroy(rt->tls_ctx);
+        rt->tls_ctx = nullptr;
+    }
+    if (rt->tls_mu_init) {
+        pthread_mutex_destroy(&rt->tls_mu);
+        rt->tls_mu_init = false;
+    }
+    if (rt->store != nullptr) {
+        fly_store_close(rt->store);
+        rt->store = nullptr;
+    }
+    fly_toml_destroy(&rt->config);
+    free(rt->api_key);
+    free(rt->aux_api_key);
+    free(rt->profiles);
+    rt->profiles = nullptr;
+    rt->profile_count = 0;
+    rt->api_key = nullptr;
+    free(rt->last_assistant_text);
+    rt->last_assistant_text = nullptr;
+    free(rt->system_prompt_buf);
+    rt->system_prompt_buf = nullptr;
+}
+
+static fly_provider_profile_t *find_profile_mut(fly_runtime_t *rt, const char *name) {
+    if (!rt || !name || !name[0]) return nullptr;
+    for (size_t i = 0; i < rt->profile_count; i++) {
+        if (strcmp(rt->profiles[i].name, name) == 0) return &rt->profiles[i];
+    }
+    return nullptr;
+}
+
+static fly_provider_profile_t *ensure_profile_mut(fly_runtime_t *rt, const char *name) {
+    fly_provider_profile_t *p = find_profile_mut(rt, name);
+    if (p) return p;
+    fly_provider_profile_t *arr = realloc(rt->profiles, (rt->profile_count + 1u) * sizeof(fly_provider_profile_t));
+    if (!arr) return nullptr;
+    rt->profiles = arr;
+    p = &rt->profiles[rt->profile_count++];
+    memset(p, 0, sizeof(*p));
+    snprintf(p->name, sizeof(p->name), "%s", name);
+    snprintf(p->api, sizeof(p->api), "openai-completions");
+    return p;
+}
+
+static void refresh_profile_key_flag(fly_runtime_t *rt, fly_provider_profile_t *p) {
+    if (!rt || !p) return;
+    p->has_key = false;
+    if (rt->store) {
+        char *sk = nullptr;
+        if (fly_store_auth_get(rt->store, p->name, &sk) == FLY_OK && sk && sk[0]) {
+            p->has_key = true;
+        }
+        free(sk);
+    }
+    if (!p->has_key) {
+        char *ek = nullptr;
+        if (fly_auth_resolve_key(p->api, nullptr, nullptr, &ek) == FLY_OK && ek && ek[0]) {
+            p->has_key = true;
+        }
+        free(ek);
+    }
+}
+
+void fly_runtime_profiles_load(fly_runtime_t *rt) {
+    if (!rt) return;
+    free(rt->profiles);
+    rt->profiles = nullptr;
+    rt->profile_count = 0;
+
+    /* Scan TOML flat dotted keys: "providers.<name>.<field>" */
+    for (size_t i = 0; i < rt->config.len; i++) {
+        const char *k = rt->config.entries[i].key;
+        const fly_toml_val_t *v = &rt->config.entries[i].val;
+        if (!k || strncmp(k, "providers.", 10) != 0 || v->kind != FLY_TOML_STRING) continue;
+        const char *rest = k + 10;
+        const char *dot = strchr(rest, '.');
+        if (!dot || dot == rest || (size_t)(dot - rest) >= 64u) continue;
+        char pname[64];
+        memcpy(pname, rest, (size_t)(dot - rest));
+        pname[dot - rest] = '\0';
+        const char *field = dot + 1;
+        fly_provider_profile_t *p = ensure_profile_mut(rt, pname);
+        if (!p) continue;
+        if (strcmp(field, "api") == 0) {
+            snprintf(p->api, sizeof(p->api), "%.*s", (int)v->as.string.len, v->as.string.ptr);
+        } else if (strcmp(field, "base_url") == 0) {
+            snprintf(p->base_url, sizeof(p->base_url), "%.*s", (int)v->as.string.len, v->as.string.ptr);
+        } else if (strcmp(field, "model") == 0) {
+            snprintf(p->model, sizeof(p->model), "%.*s", (int)v->as.string.len, v->as.string.ptr);
+        }
+    }
+    for (size_t i = 0; i < rt->profile_count; i++) {
+        refresh_profile_key_flag(rt, &rt->profiles[i]);
+    }
+    /* Match active_profile if active provider/base_url corresponds to one. */
+    const char *ap = fly_toml_get_str(&rt->config, "active_profile", "");
+    if (ap[0] && find_profile_mut(rt, ap) != nullptr) {
+        snprintf(rt->active_profile, sizeof(rt->active_profile), "%s", ap);
+        (void)fly_runtime_profile_use(rt, ap);
+    }
+}
+
+fly_status_t fly_runtime_profile_upsert(
+    fly_runtime_t *rt,
+    const char    *name,
+    const char    *api,
+    const char    *base_url,
+    const char    *model,
+    const char    *api_key
+) {
+    if (!rt || !name || !name[0]) return FLY_ERR_INVALID_ARG;
+    /* Sanitize alias characters to safe TOML bare key / SQLite lookup key. */
+    char clean[64];
+    size_t cl = 0;
+    for (const char *s = name; *s && cl < sizeof(clean) - 1; s++) {
+        char c = *s;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            clean[cl++] = c;
+        }
+    }
+    clean[cl] = '\0';
+    if (cl == 0) return FLY_ERR_INVALID_ARG;
+
+    fly_provider_profile_t *p = ensure_profile_mut(rt, clean);
+    if (!p) return FLY_ERR_NO_MEMORY;
+    snprintf(p->api, sizeof(p->api), "%s", (api && api[0]) ? api : "openai-completions");
+    snprintf(p->base_url, sizeof(p->base_url), "%s", base_url ? base_url : "");
+    snprintf(p->model, sizeof(p->model), "%s", model ? model : "");
+    if (api_key && api_key[0] && rt->store) {
+        (void)fly_store_auth_set(rt->store, clean, "api_key", api_key);
+    }
+    refresh_profile_key_flag(rt, p);
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_profile_delete(fly_runtime_t *rt, const char *name) {
+    if (!rt || !name || !name[0]) return FLY_ERR_INVALID_ARG;
+    for (size_t i = 0; i < rt->profile_count; i++) {
+        if (strcmp(rt->profiles[i].name, name) != 0) continue;
+        if (rt->store) (void)fly_store_auth_del(rt->store, name);
+        if (i + 1 < rt->profile_count) {
+            memmove(&rt->profiles[i], &rt->profiles[i + 1],
+                    (rt->profile_count - i - 1u) * sizeof(fly_provider_profile_t));
+        }
+        rt->profile_count--;
+        if (strcmp(rt->active_profile, name) == 0) rt->active_profile[0] = '\0';
+        return FLY_OK;
+    }
+    return FLY_ERR_NOT_FOUND;
+}
+
+fly_status_t fly_runtime_profile_use(fly_runtime_t *rt, const char *name) {
+    if (!rt || !name || !name[0]) return FLY_ERR_INVALID_ARG;
+    fly_provider_profile_t *p = find_profile_mut(rt, name);
+    if (!p) return FLY_ERR_NOT_FOUND;
+    snprintf(rt->active_profile, sizeof(rt->active_profile), "%s", p->name);
+    snprintf(rt->provider_buf, sizeof(rt->provider_buf), "%s", p->api[0] ? p->api : "openai-completions");
+    snprintf(rt->model_buf, sizeof(rt->model_buf), "%s", p->model);
+    snprintf(rt->base_url_buf, sizeof(rt->base_url_buf), "%s", p->base_url);
+    const char *api = nullptr;
+    rt->agent.config.stream_fn = select_stream_fn(rt->provider_buf, &api);
+    rt->agent.config.model.provider = rt->provider_buf;
+    rt->agent.config.model.id = rt->model_buf;
+    rt->agent.config.model.name = rt->model_buf;
+    rt->agent.config.model.api = api;
+    rt->agent.config.model.base_url = rt->base_url_buf;
+
+    char *new_key = nullptr;
+    if (rt->store && fly_store_auth_get(rt->store, p->name, &new_key) == FLY_OK && new_key && new_key[0]) {
+        free(rt->api_key);
+        rt->api_key = new_key;
+    } else {
+        free(new_key);
+        char *env_key = nullptr;
+        if (fly_auth_resolve_key(rt->provider_buf, nullptr, nullptr, &env_key) == FLY_OK && env_key) {
+            free(rt->api_key);
+            rt->api_key = env_key;
+        } else {
+            free(env_key);
+            free(rt->api_key);
+            rt->api_key = nullptr;
+        }
+    }
+    return FLY_OK;
+}
+
+static void write_toml_str_line(FILE *fp, const char *k, const char *v) {
+    fprintf(fp, "%s = \"", k);
+    for (const char *s = v ? v : ""; *s; s++) {
+        if (*s == '\\' || *s == '"') fputc('\\', fp);
+        else if (*s == '\n' || *s == '\r') continue;
+        fputc(*s, fp);
+    }
+    fputs("\"\n", fp);
+}
+
+void fly_runtime_profiles_write_toml(const fly_runtime_t *rt, FILE *fp) {
+    if (!rt || !fp) return;
+    if (rt->active_profile[0]) write_toml_str_line(fp, "active_profile", rt->active_profile);
+    for (size_t i = 0; i < rt->profile_count; i++) {
+        const fly_provider_profile_t *p = &rt->profiles[i];
+        fprintf(fp, "\n[providers.%s]\n", p->name);
+        write_toml_str_line(fp, "api", p->api);
+        write_toml_str_line(fp, "base_url", p->base_url);
+        write_toml_str_line(fp, "model", p->model);
+    }
+}
+
+fly_status_t fly_runtime_set_model(fly_runtime_t *rt, const char *provider, const char *model_id) {
+    if (provider != nullptr && provider[0] != '\0') {
+        snprintf(rt->provider_buf, sizeof(rt->provider_buf), "%s", provider);
+    }
+    if (model_id != nullptr && model_id[0] != '\0') {
+        snprintf(rt->model_buf, sizeof(rt->model_buf), "%s", model_id);
+    }
+    const char *api = nullptr;
+    rt->agent.config.stream_fn = select_stream_fn(rt->provider_buf, &api);
+    rt->agent.config.model.provider = rt->provider_buf;
+    rt->agent.config.model.id = rt->model_buf;
+    rt->agent.config.model.name = rt->model_buf;
+    rt->agent.config.model.api = api;
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_set_thinking(fly_runtime_t *rt, const char *level_str) {
+    if (level_str == nullptr) return FLY_ERR_INVALID_ARG;
+    if (strcmp(level_str, "off") != 0 && strcmp(level_str, "minimal") != 0 && strcmp(level_str, "low") != 0 &&
+        strcmp(level_str, "medium") != 0 && strcmp(level_str, "high") != 0 && strcmp(level_str, "xhigh") != 0 &&
+        strcmp(level_str, "max") != 0) {
+        return FLY_ERR_INVALID_ARG;
+    }
+    rt->agent.config.thinking_level = parse_thinking(level_str);
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_set_tool_mode(fly_runtime_t *rt, const char *mode_str) {
+    if (rt == nullptr || mode_str == nullptr) return FLY_ERR_INVALID_ARG;
+    if (strcmp(mode_str, "auto") == 0) { rt->tool_mode = 0; return FLY_OK; }
+    if (strcmp(mode_str, "ask") == 0) { rt->tool_mode = 1; return FLY_OK; }
+    if (strcmp(mode_str, "readonly") == 0) { rt->tool_mode = 2; return FLY_OK; }
+    return FLY_ERR_INVALID_ARG;
+}
+
+static char *read_capped_file(const char *path, size_t max_bytes, size_t *out_len) {
+    *out_len = 0;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return nullptr;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return nullptr;
+    size_t want = (size_t)st.st_size;
+    if (want > max_bytes) want = max_bytes;
+    char *buf = malloc(want + 1);
+    if (!buf) { fclose(fp); return nullptr; }
+    size_t got = fread(buf, 1, want, fp);
+    fclose(fp);
+    /* Trim back to UTF-8 boundary if truncated mid-character. */
+    if (got == max_bytes && got < (size_t)st.st_size) {
+        while (got > 0 && ((unsigned char)buf[got] & 0xC0u) == 0x80u) got--;
+    }
+    buf[got] = '\0';
+    *out_len = got;
+    return buf;
+}
+
+void fly_runtime_rebuild_system_prompt(fly_runtime_t *rt) {
+    if (rt == nullptr) return;
+    fly_buf_t out;
+    fly_buf_init(&out);
+    (void)fly_buf_append_cstr(
+        &out,
+        "You are a helpful, general-purpose assistant running inside fly. "
+        "Answer general questions directly from your own knowledge without limiting responses to fly or its documentation. "
+        "Only call fly_docs when the user explicitly asks about the fly application itself "
+        "(its commands, configuration, specs, GUI, or C extension API). "
+        "Use file/shell tools (read, edit, write, bash, glob, grep, ls) when working on code or local files, "
+        "and web_search/web_fetch when current or external web information is needed. "
+        "For complex data processing, AST inspection, regex, HTML scraping, CSV/YAML/XML/MessagePack, "
+        "compression, crypto, or image resizing, you can write a small C script using `#include \"fly/script.h\"` "
+        "(bundles tree-sitter C/Py/JS/JSON/TOML, PCRE2, lexbor, yyjson, yxml, libyaml, fly/csv.h, zstd, utf8proc, mpack, Monocypher, miniz, stb) "
+        "and run it via bash with `fly script <file.c> [args...]`."
+    );
+
+    bool real_cwd = (rt->cwd[0] != '\0' && strcmp(rt->cwd, "/") != 0);
+    if (real_cwd) {
+        (void)fly_buf_append_fmt(&out, "\n\n<cwd>\n%s\n</cwd>", rt->cwd);
+    }
+
+    /* Walk upward from cwd (stopping at $HOME or /) and collect AGENTS.md / CLAUDE.md root-first. */
+    rt->project_doc_count = 0;
+    char trust_dec[16] = "";
+    bool project_denied = (rt->store != nullptr && real_cwd &&
+                           fly_store_trust_get(rt->store, rt->cwd, trust_dec) == FLY_OK &&
+                           strcmp(trust_dec, "deny") == 0);
+    if (real_cwd && !project_denied) {
+        const char *home = getenv("HOME");
+        char dirs[16][1024];
+        int ndirs = 0;
+        char cur[1024];
+        snprintf(cur, sizeof(cur), "%s", rt->cwd);
+        while (ndirs < 16 && cur[0] != '\0' && strcmp(cur, "/") != 0) {
+            snprintf(dirs[ndirs++], sizeof(dirs[0]), "%s", cur);
+            if (home != nullptr && home[0] != '\0' && strcmp(cur, home) == 0) break;
+            char *sl = strrchr(cur, '/');
+            if (sl == nullptr || sl == cur) break;
+            *sl = '\0';
+        }
+        fly_buf_t proj;
+        fly_buf_init(&proj);
+        size_t total_proj = 0;
+        static const char *const k_names[2] = { "AGENTS.md", "CLAUDE.md" };
+        for (int i = ndirs - 1; i >= 0 && total_proj < 20480u; i--) {
+            for (int k = 0; k < 2 && total_proj < 20480u; k++) {
+                char fpath[1152];
+                snprintf(fpath, sizeof(fpath), "%s/%s", dirs[i], k_names[k]);
+                size_t flen = 0;
+                size_t cap = 12288u;
+                if (cap > 20480u - total_proj) cap = 20480u - total_proj;
+                char *content = read_capped_file(fpath, cap, &flen);
+                if (content != nullptr && flen > 0) {
+                    if (proj.len > 0) (void)fly_buf_append_cstr(&proj, "\n\n---\n\n");
+                    (void)fly_buf_append_fmt(&proj, "# %s\n\n", fpath);
+                    (void)fly_buf_append(&proj, content, flen);
+                    total_proj += flen;
+                    rt->project_doc_count++;
+                }
+                free(content);
+            }
+        }
+        if (proj.len > 0) {
+            (void)fly_buf_append_cstr(&out, "\n\n<project_context>\n");
+            (void)fly_buf_append(&out, proj.data, proj.len);
+            (void)fly_buf_append_cstr(&out, "\n</project_context>");
+        }
+        fly_buf_free(&proj);
+    }
+
+    free(rt->system_prompt_buf);
+    rt->system_prompt_buf = fly_buf_detach(&out);
+    fly_agent_update_system_prompt(&rt->agent, rt->system_prompt_buf);
+}
+
+fly_status_t fly_runtime_set_cwd(fly_runtime_t *rt, const char *new_cwd) {
+    if (rt == nullptr || new_cwd == nullptr || new_cwd[0] == '\0') return FLY_ERR_INVALID_ARG;
+    struct stat st;
+    if (stat(new_cwd, &st) != 0 || !S_ISDIR(st.st_mode)) return FLY_ERR_NOT_FOUND;
+    char resolved[1024];
+    if (realpath(new_cwd, resolved) != nullptr) {
+        snprintf(rt->cwd, sizeof(rt->cwd), "%s", resolved);
+    } else {
+        snprintf(rt->cwd, sizeof(rt->cwd), "%s", new_cwd);
+    }
+    rt->tool_env.cwd = rt->cwd;
+    if (rt->store != nullptr && rt->session.id[0] != '\0') {
+        (void)fly_store_session_set_cwd(rt->store, rt->session.id, rt->cwd);
+        snprintf(rt->session.cwd, sizeof(rt->session.cwd), "%s", rt->cwd);
+    }
+    fly_runtime_rebuild_system_prompt(rt);
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_replay_session(fly_runtime_t *rt) {
+    if (rt == nullptr || rt->store == nullptr || rt->session.id[0] == '\0') return FLY_ERR_INVALID_ARG;
+    fly_entry_record_t *entries = nullptr;
+    size_t count = 0;
+    fly_status_t st = fly_store_build_context_entries(rt->store, rt->session.id, nullptr, &entries, &count);
+    if (st != FLY_OK) return st;
+
+    fly_message_t *msgs = count > 0 ? calloc(count, sizeof(fly_message_t)) : nullptr;
+    size_t mlen = 0;
+    if (count > 0 && msgs == nullptr) {
+        fly_entry_record_array_free(entries, count);
+        return FLY_ERR_NO_MEMORY;
+    }
+
+    memset(&rt->session_usage, 0, sizeof(rt->session_usage));
+    rt->compact_count = 0;
+
+    /* Track tool_call IDs emitted by the most recent assistant message so matching tool_results replay cleanly. */
+    char pending_tc[32][64];
+    size_t pending_tc_n = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        const fly_entry_record_t *e = &entries[i];
+        if (e->kind == FLY_ENTRY_COMPACTION) rt->compact_count++;
+        if (e->role == FLY_ROLE_ASSISTANT) {
+            rt->session_usage.input        += e->usage.input;
+            rt->session_usage.output       += e->usage.output;
+            rt->session_usage.cache_read   += e->usage.cache_read;
+            rt->session_usage.cache_write  += e->usage.cache_write;
+            rt->session_usage.total_tokens += e->usage.total_tokens;
+            rt->session_usage.cost.total   += e->usage.cost.total;
+        }
+        if (e->kind == FLY_ENTRY_COMPACTION) {
+            pending_tc_n = 0;
+            if (e->text_body != nullptr && e->text_body[0] != '\0' &&
+                fly_message_init_user_text(&msgs[mlen], e->text_body, e->ts_ms) == FLY_OK) {
+                mlen++;
+            }
+            continue;
+        }
+        if (e->kind != FLY_ENTRY_MESSAGE) continue;
+        if (e->role == FLY_ROLE_USER) {
+            pending_tc_n = 0;
+            if (e->text_body != nullptr && e->text_body[0] != '\0' &&
+                fly_message_init_user_text(&msgs[mlen], e->text_body, e->ts_ms) == FLY_OK) {
+                mlen++;
+            }
+        } else if (e->role == FLY_ROLE_ASSISTANT) {
+            pending_tc_n = 0;
+            if (e->payload != nullptr && e->payload[0] == '[') {
+                fly_arena_t pa;
+                fly_arena_init(&pa, 4096u);
+                fly_json_t *arr = nullptr;
+                char jerr[128] = { 0 };
+                if (fly_json_parse(&pa, e->payload, strlen(e->payload), &arr, jerr, sizeof(jerr)) == FLY_OK &&
+                    arr != nullptr && arr->kind == FLY_JSON_ARRAY && arr->as.array.len > 0) {
+                    fly_content_block_t *blks = calloc(arr->as.array.len, sizeof(fly_content_block_t));
+                    size_t bl = 0;
+                    if (blks != nullptr) {
+                        for (size_t bi = 0; bi < arr->as.array.len; bi++) {
+                            const fly_json_t *it = arr->as.array.items[bi];
+                            if (!it || it->kind != FLY_JSON_OBJECT) continue;
+                            const fly_json_t *kv = fly_json_obj_get(it, "k");
+                            if (!kv || kv->kind != FLY_JSON_STRING) continue;
+                            if (kv->as.string.len == 4 && memcmp(kv->as.string.ptr, "text", 4) == 0) {
+                                const fly_json_t *tv = fly_json_obj_get(it, "t");
+                                if (tv && tv->kind == FLY_JSON_STRING) {
+                                    blks[bl].kind = FLY_CONTENT_TEXT;
+                                    blks[bl].as.text.text = fly_heap_strndup(tv->as.string.ptr, tv->as.string.len);
+                                    bl++;
+                                }
+                            } else if (kv->as.string.len == 9 && memcmp(kv->as.string.ptr, "tool_call", 9) == 0) {
+                                const fly_json_t *iv = fly_json_obj_get(it, "id");
+                                const fly_json_t *nv = fly_json_obj_get(it, "name");
+                                const fly_json_t *av = fly_json_obj_get(it, "args");
+                                if (iv && iv->kind == FLY_JSON_STRING && nv && nv->kind == FLY_JSON_STRING) {
+                                    blks[bl].kind = FLY_CONTENT_TOOL_CALL;
+                                    blks[bl].as.tool_call.id = fly_heap_strndup(iv->as.string.ptr, iv->as.string.len);
+                                    blks[bl].as.tool_call.name = fly_heap_strndup(nv->as.string.ptr, nv->as.string.len);
+                                    blks[bl].as.tool_call.args_json = (av && av->kind == FLY_JSON_STRING)
+                                        ? fly_heap_strndup(av->as.string.ptr, av->as.string.len)
+                                        : fly_heap_strdup("{}");
+                                    if (pending_tc_n < 32u) {
+                                        size_t cl = iv->as.string.len < 63u ? iv->as.string.len : 63u;
+                                        memcpy(pending_tc[pending_tc_n], iv->as.string.ptr, cl);
+                                        pending_tc[pending_tc_n][cl] = '\0';
+                                        pending_tc_n++;
+                                    }
+                                    bl++;
+                                }
+                            }
+                        }
+                        if (bl > 0) {
+                            msgs[mlen].role = FLY_ROLE_ASSISTANT;
+                            msgs[mlen].timestamp_ms = e->ts_ms;
+                            msgs[mlen].content = blks;
+                            msgs[mlen].content_len = bl;
+                            msgs[mlen].stop_reason = e->stop_reason;
+                            mlen++;
+                            fly_arena_destroy(&pa);
+                            continue;
+                        }
+                        free(blks);
+                    }
+                }
+                fly_arena_destroy(&pa);
+            }
+            if (e->text_body != nullptr && e->text_body[0] != '\0') {
+                fly_content_block_t *blk = calloc(1, sizeof(fly_content_block_t));
+                if (blk != nullptr) {
+                    blk[0].kind = FLY_CONTENT_TEXT;
+                    blk[0].as.text.text = fly_heap_strdup(e->text_body);
+                    msgs[mlen].role = FLY_ROLE_ASSISTANT;
+                    msgs[mlen].timestamp_ms = e->ts_ms;
+                    msgs[mlen].content = blk;
+                    msgs[mlen].content_len = 1;
+                    msgs[mlen].stop_reason = e->stop_reason;
+                    mlen++;
+                }
+            }
+        } else if (e->role == FLY_ROLE_TOOL_RESULT && e->tool_call_id != nullptr && e->tool_name != nullptr) {
+            bool matched = false;
+            for (size_t ti = 0; ti < pending_tc_n; ti++) {
+                if (strcmp(pending_tc[ti], e->tool_call_id) == 0) { matched = true; break; }
+            }
+            if (!matched) continue; /* Avoid HTTP 400 from orphan tool_result */
+            fly_content_block_t *blk = calloc(1, sizeof(fly_content_block_t));
+            if (blk != nullptr) {
+                blk[0].kind = FLY_CONTENT_TEXT;
+                blk[0].as.text.text = fly_heap_strdup(e->text_body != nullptr ? e->text_body : "");
+                msgs[mlen].role = FLY_ROLE_TOOL_RESULT;
+                msgs[mlen].timestamp_ms = e->ts_ms;
+                msgs[mlen].tool_call_id = fly_heap_strdup(e->tool_call_id);
+                msgs[mlen].tool_name = fly_heap_strdup(e->tool_name);
+                msgs[mlen].is_error = e->is_error;
+                msgs[mlen].content = blk;
+                msgs[mlen].content_len = 1;
+                mlen++;
+            }
+        }
+    }
+
+    st = fly_agent_restore_messages(&rt->agent, msgs, mlen);
+    fly_message_array_free(msgs, mlen);
+    fly_entry_record_array_free(entries, count);
+    return st;
+}
+
+fly_status_t fly_runtime_new_session(fly_runtime_t *rt, const char *custom_id, const char *parent_id) {
+    fly_session_record_t next = {};
+    fly_status_t st = fly_store_session_create(rt->store, rt->cwd, custom_id, parent_id, &next);
+    if (st != FLY_OK) return st;
+    rt->session = next;
+    rt->last_entry_id[0] = '\0';
+    memset(&rt->session_usage, 0, sizeof(rt->session_usage));
+    rt->compact_count = 0;
+    fly_agent_reset(&rt->agent);
+    rt->agent.config.session_id = rt->session.id;
+    fly_runtime_rebuild_system_prompt(rt);
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_switch_session(fly_runtime_t *rt, const char *session_id) {
+    fly_session_record_t target = {};
+    fly_status_t st = fly_store_session_get(rt->store, session_id, &target);
+    if (st != FLY_OK) return st;
+    rt->session = target;
+    snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", target.leaf_id);
+    if (target.cwd[0] != '\0' && strcmp(target.cwd, "/") != 0) {
+        struct stat dst;
+        if (stat(target.cwd, &dst) == 0 && S_ISDIR(dst.st_mode)) {
+            snprintf(rt->cwd, sizeof(rt->cwd), "%s", target.cwd);
+            rt->tool_env.cwd = rt->cwd;
+        }
+    }
+    fly_agent_reset(&rt->agent);
+    rt->agent.config.session_id = rt->session.id;
+    fly_runtime_rebuild_system_prompt(rt);
+    (void)fly_runtime_replay_session(rt);
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_fork_session(
+    fly_runtime_t *rt,
+    const char    *up_to_text,
+    size_t         max_entries
+) {
+    if (rt == nullptr || rt->store == nullptr) return FLY_ERR_INVALID_ARG;
+    char parent_id[64];
+    char parent_name[256];
+    snprintf(parent_id, sizeof(parent_id), "%s", rt->session.id);
+    snprintf(parent_name, sizeof(parent_name), "%s", rt->session.name);
+
+    fly_entry_record_t *entries = nullptr;
+    size_t count = 0;
+    (void)fly_store_build_context_entries(rt->store, parent_id, nullptr, &entries, &count);
+
+    fly_session_record_t child = {};
+    fly_status_t st = fly_store_session_create(rt->store, rt->cwd, nullptr, parent_id, &child);
+    if (st != FLY_OK) {
+        fly_entry_record_array_free(entries, count);
+        return st;
+    }
+
+    char child_name[256];
+    if (parent_name[0] != '\0') snprintf(child_name, sizeof(child_name), "Fork: %.240s", parent_name);
+    else snprintf(child_name, sizeof(child_name), "Fork of %.12s", parent_id);
+    (void)fly_store_session_set_name(rt->store, child.id, child_name);
+    snprintf(child.name, sizeof(child.name), "%s", child_name);
+
+    char prev_id[64] = { 0 };
+    size_t copied = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (max_entries > 0 && copied >= max_entries) break;
+        fly_entry_record_t ne = {};
+        snprintf(ne.session_id, sizeof(ne.session_id), "%s", child.id);
+        snprintf(ne.parent_id, sizeof(ne.parent_id), "%s", prev_id);
+        ne.kind = entries[i].kind;
+        ne.ts_ms = entries[i].ts_ms;
+        ne.role = entries[i].role;
+        ne.is_error = entries[i].is_error;
+        ne.stop_reason = entries[i].stop_reason;
+        ne.thinking_level = entries[i].thinking_level;
+        ne.usage = entries[i].usage;
+        ne.tokens_before = entries[i].tokens_before;
+        if (entries[i].custom_type) ne.custom_type = fly_heap_strdup(entries[i].custom_type);
+        if (entries[i].tool_call_id) ne.tool_call_id = fly_heap_strdup(entries[i].tool_call_id);
+        if (entries[i].tool_name) ne.tool_name = fly_heap_strdup(entries[i].tool_name);
+        if (entries[i].provider) ne.provider = fly_heap_strdup(entries[i].provider);
+        if (entries[i].model) ne.model = fly_heap_strdup(entries[i].model);
+        if (entries[i].label) ne.label = fly_heap_strdup(entries[i].label);
+        if (entries[i].text_body) ne.text_body = fly_heap_strdup(entries[i].text_body);
+        if (entries[i].payload) ne.payload = fly_heap_strdup(entries[i].payload);
+        if (fly_store_entry_append(rt->store, &ne) == FLY_OK) {
+            snprintf(prev_id, sizeof(prev_id), "%s", ne.id);
+            snprintf(child.leaf_id, sizeof(child.leaf_id), "%s", ne.id);
+            copied++;
+        }
+        bool matched = (up_to_text != nullptr && up_to_text[0] != '\0' &&
+                        entries[i].text_body != nullptr && strcmp(entries[i].text_body, up_to_text) == 0);
+        fly_entry_record_free(&ne);
+        if (matched) break;
+    }
+    fly_entry_record_array_free(entries, count);
+
+    rt->session = child;
+    snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", child.leaf_id);
+    fly_agent_reset(&rt->agent);
+    rt->agent.config.session_id = rt->session.id;
+    fly_runtime_rebuild_system_prompt(rt);
+    (void)fly_runtime_replay_session(rt);
+    return FLY_OK;
+}
+
+uint64_t fly_runtime_estimate_context_tokens(const fly_runtime_t *rt) {
+    if (rt == nullptr) return 0;
+    uint64_t total = 0;
+    for (size_t i = 0; i < rt->agent.messages_len; i++) {
+        const fly_message_t *m = &rt->agent.messages[i];
+        for (size_t c = 0; c < m->content_len; c++) {
+            const fly_content_block_t *b = &m->content[c];
+            if (b->kind == FLY_CONTENT_TEXT && b->as.text.text != nullptr) {
+                total += fly_estimate_text_tokens(b->as.text.text, strlen(b->as.text.text));
+            } else if (b->kind == FLY_CONTENT_TOOL_CALL && b->as.tool_call.args_json != nullptr) {
+                total += fly_estimate_text_tokens(b->as.tool_call.args_json, strlen(b->as.tool_call.args_json));
+            } else if (b->kind == FLY_CONTENT_IMAGE) {
+                total += 1200u; /* rough multimodal image token estimate */
+            }
+        }
+    }
+    return total;
+}
+
+static int compact_sink_cb(const fly_assistant_event_t *ev, void *sink_ctx) {
+    fly_buf_t *acc = (fly_buf_t *)sink_ctx;
+    if (ev->kind == FLY_AEV_TEXT_DELTA && ev->delta != nullptr && acc->len < 8192u) {
+        (void)fly_buf_append_cstr(acc, ev->delta);
+    }
+    return 0;
+}
+
+void fly_runtime_resolve_aux(
+    const fly_runtime_t *rt,
+    const char         **out_provider,
+    const char         **out_model,
+    const char         **out_base_url,
+    const char         **out_api_key
+) {
+    bool has_aux = (rt != nullptr && rt->aux_model_buf[0] != '\0');
+    const char *p = (has_aux && rt->aux_provider_buf[0] != '\0') ? rt->aux_provider_buf : (rt ? rt->provider_buf : "");
+    const char *m = has_aux ? rt->aux_model_buf : (rt ? rt->model_buf : "");
+    const char *u = (has_aux && rt->aux_base_url_buf[0] != '\0') ? rt->aux_base_url_buf : (rt ? rt->base_url_buf : "");
+    const char *k = (has_aux && rt->aux_api_key != nullptr && rt->aux_api_key[0] != '\0')
+                        ? rt->aux_api_key : (rt ? rt->api_key : nullptr);
+    if (out_provider) *out_provider = p;
+    if (out_model)    *out_model = m;
+    if (out_base_url) *out_base_url = u;
+    if (out_api_key)  *out_api_key = k;
+}
+
+fly_status_t fly_runtime_compact(
+    fly_runtime_t *rt,
+    const char    *custom_instructions,
+    uint64_t       keep_recent_tokens,
+    char         **out_summary
+) {
+    if (out_summary != nullptr) *out_summary = nullptr;
+    if (rt == nullptr) return FLY_ERR_INVALID_ARG;
+    if (keep_recent_tokens == 0) keep_recent_tokens = 12000u;
+
+    /* Find first non-system message index. */
+    size_t start = 0;
+    while (start < rt->agent.messages_len && rt->agent.messages[start].role == FLY_ROLE_SYSTEM) {
+        start++;
+    }
+    size_t avail = (rt->agent.messages_len > start) ? (rt->agent.messages_len - start) : 0;
+    if (avail < 2) return FLY_ERR_NOT_FOUND;
+
+    uint64_t tokens_before = fly_runtime_estimate_context_tokens(rt);
+    size_t rel_cut = fly_compaction_find_cut_index(rt->agent.messages + start, avail, keep_recent_tokens);
+    /* Force compacting at least the older half on explicit/small-context compaction. */
+    if (rel_cut == 0) rel_cut = avail / 2;
+    size_t cut = start + rel_cut;
+    if (cut <= start) return FLY_ERR_NOT_FOUND;
+
+    /* Collect excerpt + file ops from older slice. */
+    fly_file_ops_t fops;
+    fly_compaction_extract_file_ops(rt->agent.messages + start, cut - start, &fops);
+
+    fly_buf_t excerpt;
+    fly_buf_init(&excerpt);
+    for (size_t i = start; i < cut && excerpt.len < 24000u; i++) {
+        const fly_message_t *m = &rt->agent.messages[i];
+        const char *role = (m->role == FLY_ROLE_USER) ? "User" : ((m->role == FLY_ROLE_ASSISTANT) ? "Assistant" : "Tool");
+        for (size_t c = 0; c < m->content_len && excerpt.len < 24000u; c++) {
+            if (m->content[c].kind == FLY_CONTENT_TEXT && m->content[c].as.text.text != nullptr) {
+                (void)fly_buf_append_fmt(&excerpt, "%s: ", role);
+                size_t tl = strlen(m->content[c].as.text.text);
+                if (tl > 1200u) tl = 1200u;
+                while (tl > 0 && ((unsigned char)m->content[c].as.text.text[tl] & 0xC0u) == 0x80u) tl--;
+                (void)fly_buf_append(&excerpt, m->content[c].as.text.text, tl);
+                (void)fly_buf_append_ch(&excerpt, '\n');
+            }
+        }
+    }
+
+    fly_buf_t summary;
+    fly_buf_init(&summary);
+    bool used_llm = false;
+    bool has_auth = false;
+    const char *c_prov = nullptr, *c_model = nullptr, *c_url = nullptr, *c_key = nullptr;
+    fly_runtime_resolve_aux(rt, &c_prov, &c_model, &c_url, &c_key);
+    has_auth = (c_key != nullptr && c_key[0] != '\0') || (c_url != nullptr && c_url[0] != '\0');
+    if (has_auth && excerpt.len > 0) {
+        const char *api = nullptr;
+        fly_stream_fn sfn = select_stream_fn(c_prov, &api);
+        if (sfn != nullptr) {
+            fly_model_t model = {
+                .id = c_model,
+                .name = c_model,
+                .api = api,
+                .provider = c_prov,
+                .base_url = c_url != nullptr ? c_url : "",
+                .reasoning = false,
+                .context_window = rt->agent.config.model.context_window,
+                .max_tokens = 1024u,
+            };
+            fly_buf_t sys;
+            fly_buf_init(&sys);
+            (void)fly_buf_append_cstr(&sys,
+                "Summarize the conversation so far concisely so work can continue seamlessly. "
+                "Preserve key decisions, goals, code changes, bugs, file paths, and open tasks.");
+            if (custom_instructions != nullptr && custom_instructions[0] != '\0') {
+                (void)fly_buf_append_fmt(&sys, " Focus on: %s", custom_instructions);
+            }
+            fly_message_t cmsgs[2] = {};
+            fly_content_block_t sb = { .kind = FLY_CONTENT_TEXT, .as.text.text = sys.data };
+            fly_content_block_t ub = { .kind = FLY_CONTENT_TEXT, .as.text.text = excerpt.data };
+            cmsgs[0].role = FLY_ROLE_SYSTEM; cmsgs[0].content = &sb; cmsgs[0].content_len = 1;
+            cmsgs[1].role = FLY_ROLE_USER;   cmsgs[1].content = &ub; cmsgs[1].content_len = 1;
+            fly_transcript_t tr = { .messages = cmsgs, .messages_len = 2 };
+            fly_stream_opts_t sopts = {
+                .api_key = c_key,
+                .session_id = rt->session.id,
+                .thinking_level = FLY_THINKING_OFF,
+                .max_retry_delay_ms = 2000u,
+            };
+            fly_provider_runtime_t prt = rt->prov_rt;
+            prt.max_retries = 1u;
+            if (sfn(&model, &tr, &sopts, nullptr, compact_sink_cb, &summary, &prt) == FLY_OK && summary.len > 0) {
+                used_llm = true;
+            }
+            fly_buf_free(&sys);
+        }
+    }
+
+    if (!used_llm) {
+        fly_buf_reset(&summary);
+        (void)fly_buf_append_fmt(&summary, "[Compacted %zu earlier messages (~%llu tokens)]\n",
+                                 cut - start, (unsigned long long)tokens_before);
+        if (excerpt.len > 0) {
+            size_t take = excerpt.len > 1600u ? 1600u : excerpt.len;
+            while (take > 0 && ((unsigned char)excerpt.data[take] & 0xC0u) == 0x80u) take--;
+            (void)fly_buf_append(&summary, excerpt.data, take);
+        }
+    } else {
+        fly_buf_t hdr;
+        fly_buf_init(&hdr);
+        (void)fly_buf_append_fmt(&hdr, "[Compacted Context Summary — %zu earlier messages]\n\n", cut - start);
+        (void)fly_buf_append(&hdr, summary.data, summary.len);
+        fly_buf_free(&summary);
+        summary = hdr;
+    }
+
+    if (fops.modified_len > 0 || fops.read_len > 0) {
+        (void)fly_buf_append_cstr(&summary, "\n\nFiles touched:");
+        for (size_t i = 0; i < fops.modified_len; i++) {
+            (void)fly_buf_append_fmt(&summary, "\n- modified: %s", fops.modified_files[i]);
+        }
+        for (size_t i = 0; i < fops.read_len; i++) {
+            (void)fly_buf_append_fmt(&summary, "\n- read: %s", fops.read_files[i]);
+        }
+    }
+    fly_file_ops_free(&fops);
+    fly_buf_free(&excerpt);
+
+    /* Persist compaction entry into SQLite (store_sqlite respects latest FLY_ENTRY_COMPACTION). */
+    if (rt->store != nullptr && rt->session.id[0] != '\0') {
+        fly_entry_record_t ce = {};
+        snprintf(ce.session_id, sizeof(ce.session_id), "%s", rt->session.id);
+        snprintf(ce.parent_id, sizeof(ce.parent_id), "%s", rt->last_entry_id);
+        ce.kind = FLY_ENTRY_COMPACTION;
+        ce.ts_ms = fly_now_ms();
+        ce.tokens_before = tokens_before;
+        ce.text_body = fly_heap_strdup(summary.data != nullptr ? summary.data : "");
+        if (fly_store_entry_append(rt->store, &ce) == FLY_OK) {
+            snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", ce.id);
+            snprintf(rt->session.leaf_id, sizeof(rt->session.leaf_id), "%s", ce.id);
+        }
+        fly_entry_record_free(&ce);
+    }
+
+    /* Rebuild agent->messages: [summary_user_msg, ...kept_recent_msgs] (restore prepends system_prompt). */
+    size_t keep_n = rt->agent.messages_len - cut;
+    size_t new_n = 1u + keep_n;
+    fly_message_t *new_msgs = calloc(new_n, sizeof(fly_message_t));
+    if (new_msgs != nullptr) {
+        (void)fly_message_init_user_text(&new_msgs[0], summary.data != nullptr ? summary.data : "", fly_now_ms());
+        for (size_t i = 0; i < keep_n; i++) {
+            (void)fly_message_clone(&new_msgs[1u + i], &rt->agent.messages[cut + i]);
+        }
+        (void)fly_agent_restore_messages(&rt->agent, new_msgs, new_n);
+        fly_message_array_free(new_msgs, new_n);
+    }
+    rt->compact_count++;
+
+    if (out_summary != nullptr) {
+        *out_summary = fly_buf_detach(&summary);
+    } else {
+        fly_buf_free(&summary);
+    }
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_run_prompt_with_images(
+    fly_runtime_t                *rt,
+    const char                   *text,
+    const fly_image_attachment_t *images,
+    size_t                        image_count
+) {
+    free(rt->last_assistant_text);
+    rt->last_assistant_text = nullptr;
+
+    /* Dispatch registered extension slash commands (e.g. /hello) without hitting the LLM. */
+    if (image_count == 0 && text != nullptr && text[0] == '/' && rt->ext_state != nullptr) {
+        const char *sp = strchr(text + 1, ' ');
+        size_t nlen = sp != nullptr ? (size_t)(sp - (text + 1)) : strlen(text + 1);
+        char cname[128];
+        if (nlen > 0 && nlen < sizeof(cname)) {
+            memcpy(cname, text + 1, nlen);
+            cname[nlen] = '\0';
+            const fly_command_def_t *cmd = fly_host_find_command(rt->ext_state, cname);
+            if (cmd != nullptr) {
+                const char *args = sp != nullptr ? sp + 1 : "";
+                while (*args == ' ') ++args;
+                fly_buf_t out;
+                fly_buf_init(&out);
+                fly_status_t cs = cmd->handler(args, cmd->user_ctx, &out);
+                rt->last_assistant_text = fly_buf_detach(&out);
+                if (rt->opts.mode == FLY_MODE_JSON || rt->opts.mode == FLY_MODE_RPC) {
+                    fly_json_write_agent_settled(stdout, false);
+                }
+                return cs;
+            }
+        }
+    }
+
+    /* Auto-compact when transcript exceeds 80% of the model context window. */
+    uint32_t ctx_win = rt->agent.config.model.context_window > 0 ? rt->agent.config.model.context_window : 200000u;
+    if (fly_runtime_estimate_context_tokens(rt) >= (uint64_t)((double)ctx_win * 0.80)) {
+        (void)fly_runtime_compact(rt, nullptr, 16000u, nullptr);
+    }
+
+    fly_status_t st;
+    if (image_count > 0 && images != nullptr) {
+        fly_message_t msg = {};
+        msg.role = FLY_ROLE_USER;
+        msg.timestamp_ms = fly_now_ms();
+        size_t total_blks = 1u + image_count;
+        msg.content = calloc(total_blks, sizeof(fly_content_block_t));
+        if (msg.content == nullptr) return FLY_ERR_NO_MEMORY;
+        msg.content_len = total_blks;
+        msg.content[0].kind = FLY_CONTENT_TEXT;
+        msg.content[0].as.text.text = fly_heap_strdup(text != nullptr ? text : "");
+        for (size_t i = 0; i < image_count; i++) {
+            msg.content[1u + i].kind = FLY_CONTENT_IMAGE;
+            msg.content[1u + i].as.image.mime_type = fly_heap_strdup(images[i].mime_type != nullptr ? images[i].mime_type : "image/png");
+            msg.content[1u + i].as.image.data_base64 = fly_heap_strdup(images[i].data_base64 != nullptr ? images[i].data_base64 : "");
+        }
+        st = fly_agent_prompt_message(&rt->agent, &msg);
+        fly_message_free(&msg);
+    } else {
+        st = fly_agent_prompt_text(&rt->agent, text);
+    }
+    if (rt->opts.mode == FLY_MODE_JSON || rt->opts.mode == FLY_MODE_RPC) {
+        fly_json_write_agent_settled(stdout, fly_cancel_is_cancelled(&rt->agent.cancel));
+    }
+    return st;
+}
+
+fly_status_t fly_runtime_run_prompt(fly_runtime_t *rt, const char *text) {
+    return fly_runtime_run_prompt_with_images(rt, text, nullptr, 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Session title summarization helpers (pure C23, provider-agnostic).        */
+/* ------------------------------------------------------------------------- */
+
+static bool is_ws_ascii(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+}
+
+static bool is_title_trim_ch(unsigned char c) {
+    return is_ws_ascii(c) || c == '"' || c == '\'' || c == '`' || c == '#' || c == '*';
+}
+
+static size_t utf8_clamp_cp_bytes(const char *s, size_t len, size_t max_bytes, size_t max_cps) {
+    size_t i = 0;
+    size_t cps = 0;
+    while (i < len && cps < max_cps) {
+        unsigned char c = (unsigned char)s[i];
+        size_t step = 1;
+        if ((c & 0xE0u) == 0xC0u) step = 2;
+        else if ((c & 0xF0u) == 0xE0u) step = 3;
+        else if ((c & 0xF8u) == 0xF0u) step = 4;
+        if (i + step > len || i + step > max_bytes) break;
+        i += step;
+        cps++;
+    }
+    return i;
+}
+
+static bool starts_with_ci(const char *s, const char *prefix) {
+    while (*prefix != '\0') {
+        unsigned char a = (unsigned char)*s++;
+        unsigned char b = (unsigned char)*prefix++;
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+fly_status_t fly_title_sanitize(const char *raw, char *out, size_t out_cap) {
+    if (raw == nullptr || out == nullptr || out_cap < 4) return FLY_ERR_INVALID_ARG;
+    out[0] = '\0';
+
+    /* Find first non-empty line, collapsing whitespace and trimming quotes/markdown. */
+    const char *p = raw;
+    char tmp[512];
+    size_t tlen = 0;
+
+    while (*p != '\0') {
+        while (*p != '\0' && is_title_trim_ch((unsigned char)*p)) p++;
+        if (*p == '\0') break;
+
+        tlen = 0;
+        bool prev_space = false;
+        while (*p != '\0' && *p != '\n' && *p != '\r') {
+            unsigned char c = (unsigned char)*p++;
+            if (is_ws_ascii(c)) {
+                if (tlen > 0 && !prev_space && tlen + 1 < sizeof(tmp)) {
+                    tmp[tlen++] = ' ';
+                    prev_space = true;
+                }
+            } else if (c == '*' || c == '`') {
+                continue;
+            } else if (c < 0x20u) {
+                continue;
+            } else {
+                if (tlen + 1 < sizeof(tmp)) {
+                    tmp[tlen++] = (char)c;
+                    prev_space = false;
+                }
+            }
+        }
+        tmp[tlen] = '\0';
+
+        /* Trim trailing quotes, whitespace, and sentence punctuation. */
+        while (tlen > 0) {
+            unsigned char c = (unsigned char)tmp[tlen - 1];
+            if (is_title_trim_ch(c) || c == '.' || c == ':' || c == ';') {
+                tmp[--tlen] = '\0';
+            } else {
+                break;
+            }
+        }
+
+        if (tlen > 0) break;
+    }
+
+    if (tlen == 0) return FLY_ERR_NOT_FOUND;
+
+    const char *start = tmp;
+    if (starts_with_ci(start, "title:")) {
+        start += 6;
+        while (*start != '\0' && is_title_trim_ch((unsigned char)*start)) start++;
+    } else if (starts_with_ci(start, "session title:")) {
+        start += 14;
+        while (*start != '\0' && is_title_trim_ch((unsigned char)*start)) start++;
+    }
+    size_t slen = strlen(start);
+    while (slen > 0) {
+        unsigned char c = (unsigned char)start[slen - 1];
+        if (is_title_trim_ch(c) || c == '.' || c == ':' || c == ';') slen--;
+        else break;
+    }
+    if (slen == 0) return FLY_ERR_NOT_FOUND;
+
+    size_t keep = utf8_clamp_cp_bytes(start, slen, out_cap - 1, 56u);
+    if (keep < slen) {
+        /* Prefer breaking on a word boundary if reasonably far along. */
+        size_t ws = keep;
+        while (ws > keep / 2 && start[ws] != ' ') ws--;
+        if (start[ws] == ' ' && ws > 0) keep = ws;
+    }
+    memcpy(out, start, keep);
+    out[keep] = '\0';
+    return keep > 0 ? FLY_OK : FLY_ERR_NOT_FOUND;
+}
+
+static int title_sink_cb(const fly_assistant_event_t *ev, void *sink_ctx) {
+    fly_buf_t *acc = (fly_buf_t *)sink_ctx;
+    if (ev->kind == FLY_AEV_TEXT_DELTA && ev->delta != nullptr) {
+        size_t dlen = strlen(ev->delta);
+        if (acc->len < 512u) {
+            size_t take = (acc->len + dlen <= 512u) ? dlen : (512u - acc->len);
+            (void)fly_buf_append(acc, ev->delta, take);
+        }
+    }
+    return 0;
+}
+
+static int models_chunk_cb(const char *data, size_t len, void *ctx) {
+    fly_buf_t *b = (fly_buf_t *)ctx;
+    if (b->len + len > 2u * 1024u * 1024u) return -1;
+    return fly_buf_append(b, data, len) == FLY_OK ? 0 : -1;
+}
+
+fly_status_t fly_runtime_fetch_models(fly_runtime_t *rt, char ***out_models, size_t *out_count) {
+    if (out_models) *out_models = nullptr;
+    if (out_count) *out_count = 0;
+    if (rt == nullptr || out_models == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+
+    char url[1200];
+    bool is_anthropic = (strcmp(rt->provider_buf, "anthropic") == 0);
+    if (rt->base_url_buf[0] != '\0') {
+        size_t bl = strlen(rt->base_url_buf);
+        while (bl > 0 && rt->base_url_buf[bl - 1] == '/') bl--;
+        if (bl >= 3 && strcmp(rt->base_url_buf + bl - 3, "/v1") == 0) {
+            snprintf(url, sizeof(url), "%.*s/models", (int)bl, rt->base_url_buf);
+        } else {
+            snprintf(url, sizeof(url), "%.*s/v1/models", (int)bl, rt->base_url_buf);
+        }
+    } else if (is_anthropic) {
+        snprintf(url, sizeof(url), "https://api.anthropic.com/v1/models");
+    } else {
+        snprintf(url, sizeof(url), "https://api.openai.com/v1/models");
+    }
+
+    fly_http_header_t hdrs[4];
+    size_t nh = 0;
+    char auth_hdr[512];
+    if (rt->api_key != nullptr && rt->api_key[0] != '\0') {
+        if (is_anthropic) {
+            hdrs[nh++] = (fly_http_header_t){ "x-api-key", rt->api_key };
+            hdrs[nh++] = (fly_http_header_t){ "anthropic-version", "2023-06-01" };
+        } else {
+            snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", rt->api_key);
+            hdrs[nh++] = (fly_http_header_t){ "authorization", auth_hdr };
+        }
+    }
+    if (strncmp(url, "https://", 8) == 0 && rt->prov_rt.ensure_tls != nullptr) {
+        (void)rt->prov_rt.ensure_tls(rt->prov_rt.ensure_tls_ctx);
+    }
+
+    fly_http_request_t req = {
+        .method = "GET",
+        .url = url,
+        .headers = hdrs,
+        .headers_len = nh,
+        .connect_timeout_ms = 8000u,
+        .read_timeout_ms = 12000u,
+    };
+    fly_buf_t body;
+    fly_buf_init(&body);
+    char err[256] = { 0 };
+    fly_status_t st = fly_http_request_stream(
+        rt->prov_rt.tls_ctx, &req, nullptr, nullptr, models_chunk_cb, &body, err, sizeof(err));
+    if (st != FLY_OK || body.len == 0) {
+        fly_buf_free(&body);
+        return st != FLY_OK ? st : FLY_ERR_NOT_FOUND;
+    }
+
+    fly_arena_t pa;
+    fly_arena_init(&pa, 8192u);
+    fly_json_t *root = nullptr;
+    char jerr[128] = { 0 };
+    if (fly_json_parse(&pa, body.data, body.len, &root, jerr, sizeof(jerr)) != FLY_OK || root == nullptr) {
+        fly_arena_destroy(&pa);
+        fly_buf_free(&body);
+        return FLY_ERR_PARSE;
+    }
+    const fly_json_t *arr = (root->kind == FLY_JSON_OBJECT) ? fly_json_obj_get(root, "data") : root;
+    if (arr == nullptr || arr->kind != FLY_JSON_ARRAY) {
+        fly_arena_destroy(&pa);
+        fly_buf_free(&body);
+        return FLY_ERR_NOT_FOUND;
+    }
+    size_t max_n = arr->as.array.len < 200u ? arr->as.array.len : 200u;
+    char **list = calloc(max_n > 0 ? max_n : 1u, sizeof(char *));
+    size_t n = 0;
+    if (list != nullptr) {
+        for (size_t i = 0; i < arr->as.array.len && n < max_n; i++) {
+            const fly_json_t *it = arr->as.array.items[i];
+            if (!it || it->kind != FLY_JSON_OBJECT) continue;
+            const fly_json_t *idv = fly_json_obj_get(it, "id");
+            if (idv && idv->kind == FLY_JSON_STRING && idv->as.string.len > 0) {
+                list[n++] = fly_heap_strndup(idv->as.string.ptr, idv->as.string.len);
+            }
+        }
+    }
+    fly_arena_destroy(&pa);
+    fly_buf_free(&body);
+    if (n == 0) { free(list); return FLY_ERR_NOT_FOUND; }
+    *out_models = list;
+    *out_count = n;
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_summarize_title(
+    const fly_runtime_t *rt,
+    const char          *provider,
+    const char          *model_id,
+    const char          *base_url,
+    const char          *api_key,
+    const char          *session_id,
+    const char          *excerpt,
+    fly_cancel_t        *cancel,
+    char                *out_title,
+    size_t               out_cap
+) {
+    if (rt == nullptr || provider == nullptr || model_id == nullptr ||
+        excerpt == nullptr || excerpt[0] == '\0' || out_title == nullptr || out_cap < 4) {
+        return FLY_ERR_INVALID_ARG;
+    }
+    out_title[0] = '\0';
+
+    const char *api = nullptr;
+    fly_stream_fn sfn = select_stream_fn(provider, &api);
+    if (sfn == nullptr) return FLY_ERR_INVALID_ARG;
+
+    fly_model_t model = {
+        .id = model_id,
+        .name = model_id,
+        .api = api,
+        .provider = provider,
+        .base_url = base_url != nullptr ? base_url : "",
+        .reasoning = false,
+        .context_window = 200000u,
+        .max_tokens = 64u,
+    };
+
+    const char *sys_prompt =
+        "Summarize this conversation into a concise, descriptive title of 3 to 6 words. "
+        "Return ONLY the title text, with no quotes, no markdown, no prefixes, and no trailing punctuation. "
+        "Match the primary language of the conversation.";
+
+    fly_message_t msgs[2] = {};
+    fly_content_block_t sys_blk = {
+        .kind = FLY_CONTENT_TEXT,
+        .as.text.text = (char *)sys_prompt,
+    };
+    msgs[0].role = FLY_ROLE_SYSTEM;
+    msgs[0].content = &sys_blk;
+    msgs[0].content_len = 1;
+
+    fly_content_block_t usr_blk = {
+        .kind = FLY_CONTENT_TEXT,
+        .as.text.text = (char *)excerpt,
+    };
+    msgs[1].role = FLY_ROLE_USER;
+    msgs[1].content = &usr_blk;
+    msgs[1].content_len = 1;
+
+    fly_transcript_t tr = { .messages = msgs, .messages_len = 2 };
+    fly_stream_opts_t sopts = {
+        .api_key = api_key,
+        .session_id = session_id,
+        .thinking_level = FLY_THINKING_OFF,
+        .max_retry_delay_ms = 2000u,
+    };
+    fly_provider_runtime_t prt = rt->prov_rt;
+    prt.max_retries = 1u;
+
+    fly_buf_t acc;
+    fly_buf_init(&acc);
+    fly_status_t st = sfn(&model, &tr, &sopts, cancel, title_sink_cb, &acc, &prt);
+    if (st == FLY_OK && acc.len > 0 && acc.data != nullptr) {
+        st = fly_title_sanitize(acc.data, out_title, out_cap);
+    } else if (st == FLY_OK) {
+        st = FLY_ERR_NOT_FOUND;
+    }
+    fly_buf_free(&acc);
+    return st;
+}

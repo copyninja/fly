@@ -1,0 +1,183 @@
+#ifndef FLY_STORE_H
+#define FLY_STORE_H
+
+#include "fly/ai.h"
+#include "fly/base.h"
+
+/*
+ * Minimal C23 SQLite boundary ("SQLite where we can, JSON where we must").
+ * vendor/sqlite/sqlite3.h stays strictly inside src/session/store_sqlite.c.
+ */
+typedef struct fly_store fly_store_t;
+
+typedef enum : uint8_t {
+    FLY_ENTRY_MESSAGE = 0,
+    FLY_ENTRY_MODEL_CHANGE,
+    FLY_ENTRY_THINKING_CHANGE,
+    FLY_ENTRY_USAGE,
+    FLY_ENTRY_COMPACTION,
+    FLY_ENTRY_CONTEXT_EDIT,
+    FLY_ENTRY_BRANCH_SUMMARY,
+    FLY_ENTRY_CUSTOM,
+    FLY_ENTRY_CUSTOM_MESSAGE,
+    FLY_ENTRY_LABEL,
+    FLY_ENTRY_SESSION_INFO,
+} fly_entry_kind_t;
+
+typedef struct fly_session_record {
+    char     id[64];
+    char     cwd[1024];
+    char     parent_session_id[64];
+    char     name[256];
+    char     leaf_id[64];
+    char     model_provider[128];
+    char     model_id[256];
+    char     thinking_level[32];
+    uint64_t created_at_ms;
+    uint64_t updated_at_ms;
+} fly_session_record_t;
+
+typedef struct fly_entry_record {
+    char                id[64];
+    char                session_id[64];
+    char                parent_id[64]; /* empty string = root */
+    int64_t             seq;
+    fly_entry_kind_t    kind;
+    uint64_t            ts_ms;
+    fly_role_t          role;
+    char               *custom_type;
+    char               *tool_call_id;
+    char               *tool_name;
+    bool                is_error;
+    fly_stop_reason_t   stop_reason;
+    fly_thinking_level_t thinking_level;
+    char               *provider;
+    char               *model;
+    char               *target_id;
+    char               *first_kept_entry_id;
+    char               *from_id;
+    uint64_t            tokens_before;
+    char               *label;
+    char               *text_body; /* searchable plain text / summary / message body */
+    char               *payload;   /* JSON payload strictly where structured wire data is needed */
+    fly_usage_t         usage;
+} fly_entry_record_t;
+
+void fly_entry_record_free(fly_entry_record_t *e);
+void fly_entry_record_array_free(fly_entry_record_t *entries, size_t count);
+
+typedef struct fly_fts_hit {
+    char entry_id[64];
+    char session_id[64];
+    char snippet[256];
+} fly_fts_hit_t;
+
+typedef struct fly_favorite_record {
+    int64_t  id;
+    char     session_id[64];
+    char     session_name[256];
+    char     block_kind[32];
+    char     title[128];
+    char     snippet[320];
+    char    *full_text;
+    uint64_t created_at_ms;
+} fly_favorite_record_t;
+
+void fly_favorite_record_array_free(fly_favorite_record_t *items, size_t count);
+
+/* Lifecycle (db_path = ":memory:" or path to ~/.fly/fly.db). */
+[[nodiscard]] fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store);
+void                       fly_store_close(fly_store_t *store);
+
+/* Sessions. */
+[[nodiscard]] fly_status_t fly_store_session_create(
+    fly_store_t          *store,
+    const char           *cwd,
+    const char           *custom_id,         /* nullptr = UUIDv7 */
+    const char           *parent_session_id, /* nullptr = none */
+    fly_session_record_t *out_session
+);
+[[nodiscard]] fly_status_t fly_store_session_get(fly_store_t *store, const char *session_id, fly_session_record_t *out_session);
+[[nodiscard]] fly_status_t fly_store_session_latest_for_cwd(fly_store_t *store, const char *cwd, fly_session_record_t *out_session);
+[[nodiscard]] fly_status_t fly_store_session_list(
+    fly_store_t           *store,
+    size_t                 limit,
+    fly_session_record_t **out_sessions,
+    size_t                *out_count
+);
+[[nodiscard]] fly_status_t fly_store_session_set_leaf(fly_store_t *store, const char *session_id, const char *leaf_id);
+[[nodiscard]] fly_status_t fly_store_session_set_name(fly_store_t *store, const char *session_id, const char *name);
+[[nodiscard]] fly_status_t fly_store_session_set_cwd(fly_store_t *store, const char *session_id, const char *cwd);
+[[nodiscard]] fly_status_t fly_store_session_delete(fly_store_t *store, const char *session_id);
+
+/* Entries & tree projection (honors latest compaction + context_edit). */
+[[nodiscard]] fly_status_t fly_store_entry_append(fly_store_t *store, fly_entry_record_t *entry);
+[[nodiscard]] fly_status_t fly_store_build_context_entries(
+    fly_store_t         *store,
+    const char          *session_id,
+    const char          *leaf_id,      /* nullptr = session's current leaf_id */
+    fly_entry_record_t **out_entries,
+    size_t              *out_count
+);
+
+/* Full-text search across all sessions (FTS5). */
+[[nodiscard]] fly_status_t fly_store_search_fts(
+    fly_store_t    *store,
+    const char     *query,
+    size_t          limit,
+    fly_fts_hit_t **out_hits,
+    size_t         *out_count
+);
+
+/* Content-addressed raw binary blob storage (avoids base64 bloat). */
+[[nodiscard]] fly_status_t fly_store_blob_put(
+    fly_store_t *store,
+    const char  *mime_type,
+    const void  *data,
+    size_t       len,
+    char         out_sha256[65]
+);
+[[nodiscard]] fly_status_t fly_store_blob_get(
+    fly_store_t  *store,
+    const char   *sha256,
+    char        **out_mime,
+    uint8_t     **out_data,
+    size_t       *out_len
+);
+
+/* Project trust & auth credentials in SQLite. */
+[[nodiscard]] fly_status_t fly_store_trust_get(fly_store_t *store, const char *cwd, char out_decision[16]);
+[[nodiscard]] fly_status_t fly_store_trust_set(fly_store_t *store, const char *cwd, const char *decision);
+[[nodiscard]] fly_status_t fly_store_auth_get(fly_store_t *store, const char *provider, char **out_secret);
+[[nodiscard]] fly_status_t fly_store_auth_set(fly_store_t *store, const char *provider, const char *kind, const char *secret);
+[[nodiscard]] fly_status_t fly_store_auth_del(fly_store_t *store, const char *provider);
+
+/* Favorited responses (reverse-chronological summary page). */
+[[nodiscard]] fly_status_t fly_store_fav_add(
+    fly_store_t *store,
+    const char  *session_id,
+    const char  *session_name,
+    const char  *block_kind,
+    const char  *title,
+    const char  *snippet,
+    const char  *full_text,
+    int64_t     *out_id
+);
+[[nodiscard]] fly_status_t fly_store_fav_remove(fly_store_t *store, int64_t fav_id);
+[[nodiscard]] fly_status_t fly_store_fav_list(
+    fly_store_t            *store,
+    size_t                  limit,
+    fly_favorite_record_t **out_items,
+    size_t                 *out_count
+);
+[[nodiscard]] fly_status_t fly_store_fav_find(
+    fly_store_t *store,
+    const char  *session_id,
+    const char  *full_text,
+    int64_t     *out_id
+);
+
+/* Explicit JSONL export for human inspection / interoperability. */
+[[nodiscard]] fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out);
+
+#endif /* FLY_STORE_H */

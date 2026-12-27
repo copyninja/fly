@@ -1,0 +1,94 @@
+# fly Commands & Shortcuts
+
+## CLI Usage
+
+```sh
+fly [options] [prompt...]
+fly --docs                         # list embedded docs
+fly --docs search <query>          # FTS5 ranked search across embedded docs
+fly --docs <doc-name>              # print a specific embedded doc
+fly search <fts5-query> [--db p]   # search session history in SQLite FTS5
+fly export <session-id> [--format jsonl|markdown|html|json|docx] [--out <path>] [--db <path>]
+fly script [--cc ftlc|cc] <file.c> [args...]  # run pure-C script (ftlc run -O0; cc + libfly_script.a for fly/script.h)
+fly rebuild [--dry-run]            # rebuild binary from fly.modules
+fly --list-modules [--json]        # list compiled-in C modules
+fly --build-info [--json]          # show compiler, target, manifest hash
+```
+
+Common flags:
+- `-p, --print` — run one prompt and print the final response
+- `--mode <print|json|rpc|gui>` — output/UI mode (defaults to `gui` when built with GUI support)
+- `--provider <name>` / `--model <id>` / `--base-url <url>` / `--api-key <key>`
+- `--thinking <off|minimal|low|medium|high|xhigh|max>`
+- `--tools <csv>` / `--no-tools` — restrict or disable built-in tools
+- `-c, --continue` / `--session <id>` / `--fork <id>` / `-n, --name <name>`
+
+## GUI Slash Commands
+
+Typing `/` at the start of the prompt box opens the live slash-command autocomplete popup (`Up`/`Down`, `Tab` autocomplete, `Enter` run, `Esc` dismiss).
+
+- `/help` — show commands and shortcuts
+- `/tour [reset]` — open the interactive feature tour inside the side drawer (or reset saved progress)
+- `/config` (or `/settings`) — open Settings & API key modal (persists to `~/.fly/config.toml` and SQLite `auth`)
+- `/docs [search <query> | <name>]` — browse or search embedded documentation offline
+- `/export [markdown|html|json|docx] [path]` — open the Export dialog (format pills, folder picker, rename) or write directly when `[path]` is given
+- `/favorites` (or `/favs`) — reverse-chronological summary page of starred blocks with `Jump`, `Copy`, and `Remove`
+- `/new` — start a new SQLite session
+- `/cwd [folder]` — switch active workspace folder (opens folder picker if omitted), update session `cwd`, and load `AGENTS.md`/`CLAUDE.md`
+- `/fork` — fork the current session into a new branch (also available via right-click → **Fork from here**)
+- `/compact [focus notes]` — summarize older conversation turns into a compaction entry (also runs automatically at 80% of context window)
+- `/stats` — display session token usage, context %, compactions, and reported cost (also click the top-bar `ctx` pill)
+- `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit`, or block mutations)
+- `@file` — type `@` in the prompt box to fuzzy-insert a workspace file path
+- `/title [custom name]` — summarize the session into a short title using the active LLM, or set a custom name (unnamed sessions also auto-title after 2 interactions)
+- `/theme [system|dark|light]` — follow OS appearance or lock dark/light mode (persisted in `~/.fly/config.toml`)
+- `/vibe [crisp|warm]` — switch between Crisp (Linear/Raycast cool slate) and Warm (Claude/Craft editorial) visual styles (persisted as `style` in `~/.fly/config.toml`)
+- `/clear` — clear visible blocks from the stream
+- `/model <provider> <model>` — switch active provider and model
+- `/providers` — list all saved named provider profiles
+- `/provider <name>` — switch to a saved provider profile (add/edit/delete in `/config`)
+- `/models` — fetch live model IDs from the active provider's `/v1/models` endpoint
+- `/skills` — discover `SKILL.md` skills in `~/.fly/skills/` and `.fly/skills/`
+- `/mcp` — list connected MCP (JSON-RPC 2.0 over stdio) servers and registered tools
+- `/trust [allow|deny]` — view or set SQLite project trust decision for the active workspace
+- `/delete-session` — delete the current session from SQLite and switch to the latest remaining one
+- `/split` (or `/2x2`) — toggle the 2x2 split-session workspace (right-click sidebar sessions to Rename, Fork, or Delete)
+- `/thinking <level>` — change thinking level
+- `/widget`, `/chart`, `/viz`, `/charts`, `/graph`, `/table` — insert interactive visual blocks (`As Chart` converts tables to native charts; `Bar`/`Line` toggles chart mode)
+- `/svg`, `/image`, `/md`, `/indic`, `/diff` — insert media, rich Markdown, 9-script Indic, or diff demos
+
+## Keyboard Shortcuts (GUI)
+
+- `Cmd+K` — open Command Palette
+- `Cmd+1`–`Cmd+4` — switch to 2x2 session pane 1–4 (opens 2x2 grid if single view)
+- `Cmd+F` — open sidebar and focus SQLite FTS5 search
+- `Cmd+N` — start a new SQLite session
+- `Cmd+A` — select all in active input (or select active block if prompt is empty)
+- `Cmd+C` / `Cmd+X` / `Cmd+V` — copy / cut / paste (exact selection slice supported in stream and inputs)
+- `Shift` + arrows / line / word jumps — extend selection
+- `Ctrl+A` / `Cmd+Left` / `Home` — start of line
+- `Ctrl+E` / `Cmd+Right` / `End` — end of line
+- `Cmd+Up` / `Cmd+Down` — start / end of buffer
+- `Option+Left` / `Option+Right` — previous / next word boundary
+- `Ctrl+B` / `Ctrl+F` — previous / next grapheme cluster (Indic-safe)
+- `Up` / `Down` / `Ctrl+P` / `Ctrl+N` — vertical wrapped-line movement or prompt history
+- `Ctrl+K` — kill to end of line
+- `Ctrl+U` / `Cmd+Backspace` — kill to start of line
+- `Ctrl+W` / `Option+Backspace` — delete previous word
+- `Option+Delete` — delete next word
+- `Ctrl+Y` — yank kill-ring text
+- `Ctrl+D` / `Ctrl+H` — forward delete / backspace
+- `Ctrl+L` — clear visible stream
+- `Shift+Enter` — insert newline in prompt box
+- `Enter` — send prompt (or accept slash popup item)
+- `Esc` — dismiss popup/modal, abort active stream, or quit
+
+## Interactions
+
+- **Clickable URLs & file paths:** `http://`, `https://`, `file://`, Markdown `[label](url)` links, inline code pills, and existing local paths (`~/`, `/abs/`, relative) open via `SDL_OpenURL()` on click (drag-select still works without opening).
+- **Drag-and-drop:** Drop `.png`/`.jpg`/`.jpeg`/`.bmp`/`.gif`/`.tga` images (decoded via `stb_image`, persisted in SQLite `blobs`), `.svg` files (rendered via NanoSVG), `.docx`/`.xlsx`/`.pptx`/`.zip` archives (text/listing extracted via `miniz`), or any other file (inserts its path into the prompt).
+- **Clipboard image paste:** Pressing `Cmd+V` inside the prompt box decodes PNG/JPEG/BMP/GIF clipboard images into SQLite `blobs` and renders them inline.
+- **Right-click block menu:** Right-click any stream block for **Copy text**, **Favorite / Unfavorite**, **Pin to drawer**, **Render as chart** (for tables), or **Delete block**.
+- **Resizable panes & native cursors:** Drag the right edge of the Sidebar or left edge of the Artifact Drawer to resize; cursors switch automatically between arrow, I-beam, hand, and resize arrows.
+- **Favorites:** Click `Fav` on any text-bearing block header to star/unstar it into SQLite `favorites`.
+- **Actionable diffs:** `edit` tool calls render as unified/split diff cards; `Reject` reverts the hunk on disk atomically and `Accept` re-applies it.
