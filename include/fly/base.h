@@ -60,6 +60,9 @@ void                 fly_arena_destroy(fly_arena_t *arena);
 [[nodiscard]] bool      fly_str_eq_cstr(fly_str_t a, const char *b);
 [[nodiscard]] char     *fly_heap_strndup(const char *s, size_t len);
 [[nodiscard]] char     *fly_heap_strdup(const char *s);
+/* Typing slips between a and b: letters added, dropped, changed or swapped with the next. 3 means "more than 2".
+ * Ignores ASCII case. */
+int                     fly_typo_distance(const char *a, size_t a_len, const char *b, size_t b_len);
 
 typedef struct fly_buf {
     char  *data;

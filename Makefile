@@ -65,6 +65,7 @@ TOOL_HELPERS := \
 
 EXT_CORE_SRCS := \
 	src/modules/tools/guardrails.c \
+	src/core/allow.c \
 	src/modules/ext/lsp_client.c
 
 AI_NET_SRCS := \
@@ -172,7 +173,7 @@ test-m2: | $(BUILD_DIR)
 
 test-m3: | $(BUILD_DIR)
 	$(FLY_CC) $(FLY_CFLAGS) -I"$(SOURCE_ROOT)/include" $(SQLITE_INCS) $(LIB_SRCS) $(SESSION_SRCS) $(TOOL_HELPERS) \
-		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c src/modules/tools/guardrails.c \
+		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c src/modules/tools/guardrails.c src/core/allow.c \
 		$(STORE_SRC) $(SQLITE_SRC) tests/test_m3.c $(FLY_LDFLAGS) -o "$(BUILD_DIR)/test_m3"
 	"$(BUILD_DIR)/test_m3"
 
@@ -201,7 +202,7 @@ test-m2: mbedtls | $(BUILD_DIR)
 
 test-m3: sqlite | $(BUILD_DIR)
 	$(FLY_CC) $(FLY_CFLAGS) -I"$(SOURCE_ROOT)/include" $(LIB_SRCS) $(SESSION_SRCS) $(TOOL_HELPERS) \
-		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c src/modules/tools/guardrails.c \
+		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c src/modules/tools/guardrails.c src/core/allow.c \
 		"$(STORE_OBJ)" "$(SQLITE_OBJ)" tests/test_m3.c $(FLY_LDFLAGS) -o "$(BUILD_DIR)/test_m3"
 	"$(BUILD_DIR)/test_m3"
 

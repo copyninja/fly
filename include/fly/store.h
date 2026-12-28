@@ -316,6 +316,8 @@ typedef struct fly_history_record {
     char   *text;
     char   *cwd;  /* where it was last used; empty = unknown */
     int64_t uses;
+    uint64_t ts_ms; /* last use; 0 = unknown */
+    int     ok;     /* last run of a shell command: 1 worked, 0 failed, -1 unknown */
 } fly_history_record_t;
 
 void fly_history_record_array_free(fly_history_record_t *items, size_t count);
@@ -338,7 +340,37 @@ void fly_history_record_array_free(fly_history_record_t *items, size_t count);
     fly_history_record_t **out_items,
     size_t                *out_count
 );
+/* Copies a zsh or bash history file in, filtered like everything else. Doing it again replaces the earlier import.
+ * Uses a transaction, so give it a store that no other thread is using. */
+[[nodiscard]] fly_status_t fly_store_history_import(fly_store_t *store, const char *path, size_t *out_count);
+/* The best guess for a shell command that starts with `typed`, or with nothing typed, for the next one in this folder.
+ * *out_fix = it corrects the command that just failed. No leading '!'. nullptr = no guess. Caller frees. */
+char *fly_store_history_suggest(fly_store_t *store, const char *cwd, const char *typed, bool *out_fix);
+
+/* How good the guesses would have been for the newest `rows` commands, each made only from what came before it. */
+typedef struct fly_history_replay {
+    size_t commands, next_shown, next_right; /* nothing typed */
+    size_t typed, typed_shown, typed_right;  /* first 3 letters typed */
+} fly_history_replay_t;
+[[nodiscard]] fly_status_t fly_store_history_replay(fly_store_t *store, size_t rows, fly_history_replay_t *out);
 [[nodiscard]] fly_status_t fly_store_history_clear(fly_store_t *store);
+
+/* What the user said may run without asking. Kept here, never in the project, so a cloned repo cannot allow itself. */
+typedef struct fly_allow_rule {
+    int64_t id;
+    char   *kind;       /* exact | prefix | tool */
+    char   *text;       /* the command, its first words, or a tool name */
+    char   *dir;        /* only when run in this folder */
+    char   *session_id; /* empty = every session */
+} fly_allow_rule_t;
+
+void fly_allow_rule_array_free(fly_allow_rule_t *rules, size_t count);
+/* Refuses text with a secret in it: a filtered rule would never match, and an unfiltered one would store the secret. */
+[[nodiscard]] fly_status_t fly_store_allow_add(fly_store_t *store, const char *kind, const char *text, const char *dir, const char *session_id);
+/* session_id nullptr = all rules, otherwise the ones that apply in that session. */
+[[nodiscard]] fly_status_t fly_store_allow_list(fly_store_t *store, const char *session_id, fly_allow_rule_t **out_rules, size_t *out_count);
+/* id 0 = remove all. FLY_ERR_NOT_FOUND when nothing was removed. */
+[[nodiscard]] fly_status_t fly_store_allow_remove(fly_store_t *store, int64_t id);
 
 /* Explicit JSONL export for human inspection / interoperability. */
 [[nodiscard]] fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out);

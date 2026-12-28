@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 
+#include "fly/allow.h"
 #include "fly/prompt.h"
 #include "fly/store.h"
 #include "fly/toml.h"
@@ -337,7 +338,212 @@ static void test_input_history(void) {
     fly_store_close(store);
 }
 
+static void check_allow(const char *cwd, const char *cmd, const fly_allow_rule_t *r, size_t n, fly_allow_t want) {
+    char why[128] = "";
+    fly_allow_t got = fly_allow_check(cmd, cwd, r, n, why, sizeof(why));
+    if (got != want) fprintf(stderr, "allow(%s) = %d, wanted %d\n", cmd, (int)got, (int)want);
+    CHECK(got == want);
+}
+
+static void test_allow(void) {
+    char root[64], dir[1024], cmd[400];
+    snprintf(root, sizeof(root), "/tmp/fly_m3_allow_%ld", (long)getpid());
+    snprintf(cmd, sizeof(cmd), "mkdir -p %s/.git %s/sub %s/evil/objects %s/other/.git %s/.fly-worktrees/2/sub && touch %s/evil/HEAD", root, root, root, root, root, root);
+    CHECK(system(cmd) == 0 && fly_allow_dir(root, dir));
+
+    static const char *const reads[] = {
+        "ls -la", "git status", "git log --oneline -5 | head -3", "rg -n 'a|b; rm' src/*.c 2>/dev/null", "cat a.c; wc -l b.c",
+        "grep \"foo\\|bar\" x 2>&1 | sort | uniq -c", "sed -n '10,20p' a.c", "find . -name '*.c'", "ls\n\npwd\n", "git branch -a",
+        "cd sub && ls", "echo hi > /dev/null", "git diff -- a.c || true",
+    };
+    static const char *const asks[] = {
+        "", "rm -rf x", "ls; rm x", "ls && rm x", "ls | sh", "ls & rm x", "ls\nrm x", "echo $(rm x)", "echo `rm x`", "echo \"$(rm x)\"", "ls $X",
+        "echo hi > f", "echo hi >> f", "echo hi>f", "cat < f", "ls 2>f", "ls >&3", "(ls)", "{ ls; }", "ls {a,b}", "ls # x", "ls 'x", "ls \"x", "ls \\",
+        "ls &&", "&& ls", "ls | | wc", "ls |& sh", "A=b ls", "PATH=. ls", "./ls", "sudo ls", "command ls", "if ls; then rm x; fi",
+        "find . -delete", "find . -exec rm {} +", "find . -execdir x", "find . -fprintf f x", "find . \\-delete", "find . '-ex''ec' rm",
+        "rg --pre ./x a", "rg * a", "rg foo -*", "rg foo \"\"*", "sort -o f a", "sort -uof a", "sort --output=f a", "sort --compress-program=./x a",
+        "uniq a b", "sed -n 'w f' a", "sed -i s/a/b/ f", "sed -n 1p -i f", "sed -n '1p;w f' a", "file -C -m x", "ls > /dev/nullx", "ls >/dev/null/../x",
+        "git push", "git -c core.pager=x log", "git diff --output=f", "git log --outp f", "git diff --ext-diff", "git branch -D x", "git branch new",
+        "git", "git grep -Ox a", "cd evil && git status", "cd other && git status", "cd .. && ls", "cd sub | ls", "cd nowhere && ls", "cd && ls", "cd -", "ls \r rm",
+    };
+    for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) check_allow(root, reads[i], nullptr, 0, FLY_ALLOW_READ_ONLY);
+    for (size_t i = 0; i < sizeof(asks) / sizeof(asks[0]); i++) check_allow(root, asks[i], nullptr, 0, FLY_ALLOW_ASK);
+    char sub[128];
+    snprintf(sub, sizeof(sub), "%s/evil", root);
+    check_allow(sub, "git status", nullptr, 0, FLY_ALLOW_ASK);
+
+    fly_allow_rule_t r[2] = {
+        { .kind = (char *)"prefix", .text = (char *)"make test", .dir = dir },
+        { .kind = (char *)"exact", .text = (char *)"FOO=1 ./go > out", .dir = dir },
+    };
+    static const struct { const char *cmd; fly_allow_t want; } by_rule[] = {
+        { "make test", FLY_ALLOW_RULE }, { "make test V=1 2>&1 | tail -5", FLY_ALLOW_RULE }, { "git status && make test", FLY_ALLOW_RULE },
+        { "FOO=1 ./go > out", FLY_ALLOW_RULE }, { "make", FLY_ALLOW_ASK }, { "make tests", FLY_ALLOW_ASK }, { "make  'test'", FLY_ALLOW_RULE },
+        { "rm -rf x; make test", FLY_ALLOW_ASK }, { "make test; rm -rf x", FLY_ALLOW_ASK }, { "make test > f", FLY_ALLOW_ASK },
+        { "cat x | make test", FLY_ALLOW_ASK }, { "cd sub && make test", FLY_ALLOW_ASK }, { "PATH=. make test", FLY_ALLOW_ASK },
+        { "FOO=1 ./go > out2", FLY_ALLOW_ASK }, { "make test $(rm x)", FLY_ALLOW_ASK }, { "echo make test; ls -R", FLY_ALLOW_READ_ONLY },
+    };
+    for (size_t i = 0; i < sizeof(by_rule) / sizeof(by_rule[0]); i++) check_allow(root, by_rule[i].cmd, r, 2, by_rule[i].want);
+    snprintf(cmd, sizeof(cmd), "cd %s && make test", root);
+    check_allow(root, cmd, r, 2, FLY_ALLOW_RULE);
+    check_allow("/tmp", cmd, r, 2, FLY_ALLOW_RULE);
+    check_allow("/tmp", "make test", r, 2, FLY_ALLOW_ASK);
+    snprintf(sub, sizeof(sub), "%s/.fly-worktrees/2", root);
+    check_allow(sub, "make test", r, 2, FLY_ALLOW_RULE); /* a pane's isolated copy is the same project */
+    check_allow(sub, "cd sub && make test", r, 2, FLY_ALLOW_ASK);
+
+    static const char *const offers[][2] = {
+        { "make test", "make test" }, { "git status && npm run build --x 2>&1 | tail", "npm run build" }, { "cargo test -q", "cargo test" },
+        { "git commit -m 'x y'", "git commit" }, { "make", "" }, { "npm run", "" }, { "npm install x", "" }, { "git push origin", "" },
+        { "python3 a.py", "" }, { "/usr/bin/python3 a.py", "" }, { "sudo make test", "" }, { "rm x", "" }, { "make -C x test", "" }, { "make a && make b", "" },
+        { "cat x | make test", "" }, { "make test > f", "" }, { "ls", "" }, { "A=1 make", "" }, { "bash x.sh", "" },
+    };
+    for (size_t i = 0; i < sizeof(offers) / sizeof(offers[0]); i++) {
+        char p[96], d[1024] = "";
+        bool ok = fly_allow_offer(offers[i][0], root, p, sizeof(p), d);
+        if (strcmp(p, offers[i][1]) != 0) fprintf(stderr, "offer(%s) = '%s'\n", offers[i][0], p);
+        CHECK(ok == (offers[i][1][0] != '\0') && strcmp(p, offers[i][1]) == 0);
+        if (!ok) continue;
+        fly_allow_rule_t made = { .kind = (char *)"prefix", .text = p, .dir = d };
+        check_allow(root, offers[i][0], &made, 1, FLY_ALLOW_RULE); /* accepting an offer must be enough next time */
+    }
+
+    fly_store_t *store = nullptr;
+    fly_allow_rule_t *rows = nullptr;
+    size_t n = 0;
+    fly_session_record_t sess = {};
+    CHECK(fly_store_open(":memory:", &store) == FLY_OK && fly_store_session_create(store, dir, "s1", nullptr, &sess) == FLY_OK);
+    CHECK(fly_store_allow_add(store, "prefix", "make test", dir, "") == FLY_OK && fly_store_allow_add(store, "prefix", "make test", dir, "") == FLY_OK);
+    CHECK(fly_store_allow_add(store, "exact", "./x", dir, "s1") == FLY_OK);
+    CHECK(fly_store_allow_add(store, "exact", "curl -u bob:hunter2 https://x.io", dir, "") != FLY_OK);
+    CHECK(fly_store_allow_list(store, "s2", &rows, &n) == FLY_OK && n == 1);
+    fly_allow_rule_array_free(rows, n);
+    CHECK(fly_store_allow_list(store, "s1", &rows, &n) == FLY_OK && n == 2);
+    fly_allow_rule_array_free(rows, n);
+    CHECK(fly_store_session_delete(store, "s1") == FLY_OK && fly_store_allow_list(store, nullptr, &rows, &n) == FLY_OK && n == 1);
+    int64_t id = n == 1 ? rows[0].id : -1;
+    fly_allow_rule_array_free(rows, n);
+    CHECK(fly_store_allow_remove(store, id) == FLY_OK && fly_store_allow_remove(store, id) == FLY_ERR_NOT_FOUND);
+    fly_store_close(store);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", root);
+    (void)system(cmd);
+}
+
+static void run_shell(fly_store_t *store, const char *cwd, const char *cmd, bool ok) {
+    int64_t id = 0;
+    CHECK(fly_store_history_add(store, fly_now_ms(), "s", cwd, "shell", cmd, &id) == FLY_OK && id > 0);
+    CHECK(fly_store_history_finish(store, id, ok, 1) == FLY_OK);
+}
+
+static void check_suggest(fly_store_t *store, const char *cwd, const char *typed, const char *want, bool want_fix) {
+    bool fix = false;
+    char *got = fly_store_history_suggest(store, cwd, typed, &fix);
+    bool ok = want == nullptr ? got == nullptr : got != nullptr && strcmp(got, want) == 0 && fix == want_fix;
+    if (!ok) fprintf(stderr, "suggest(%s, '%s') = %s, wanted %s\n", cwd, typed, got ? got : "nothing", want ? want : "nothing");
+    CHECK(ok);
+    free(got);
+}
+
+static void test_history_suggest(void) {
+    CHECK(fly_typo_distance("git", 3, "gti", 3) == 1 && fly_typo_distance("make", 4, "MAKE", 4) == 0);
+    CHECK(fly_typo_distance("docker", 6, "doker", 5) == 1 && fly_typo_distance("ls", 2, "grep", 4) == 3);
+
+    char dir[40], db[64], file[64];
+    snprintf(dir, sizeof(dir), "/tmp/fly_m3_hist_%ld", (long)getpid());
+    CHECK(mkdir(dir, 0700) == 0);
+    snprintf(db, sizeof(db), "%s/t.db", dir);
+    snprintf(file, sizeof(file), "%s/zsh_history", dir);
+    fly_store_t *store = nullptr;
+    CHECK(fly_store_open(db, &store) == FLY_OK);
+    if (store == nullptr) return;
+
+    /* zsh: times, a command over two lines, an escaped byte (U+0C83 ends in 0x83), a secret. */
+    FILE *fp = fopen(file, "wb");
+    CHECK(fp != nullptr);
+    if (fp == nullptr) return;
+    fputs(": 1700000000:0;git status\n: 1700000001:2;for f in *; do\\\necho $f; done\n: 1700000002:0;echo \xe0\xb2\x83\xa3\n"
+          ": 1700000003:0;export DB_PASSWORD=correcthorse\nplain old line\n", fp);
+    fclose(fp);
+    size_t got = 0, n = 0;
+    fly_history_record_t *rows = nullptr;
+    run_shell(store, "/a", "!typed here", true);
+    CHECK(fly_store_history_import(store, file, &got) == FLY_OK && got == 5);
+    CHECK(fly_store_history_import(store, file, &got) == FLY_OK && got == 5); /* replaces, does not add */
+    CHECK(fly_store_history_list(store, 100, &rows, &n) == FLY_OK && n == 6);
+    if (n == 6) {
+        CHECK(strcmp(rows[0].text, "!git status") == 0 && rows[0].ts_ms == 1700000000000u && rows[0].ok == -1 && rows[0].uses == 1);
+        CHECK(strcmp(rows[1].text, "!for f in *; do\necho $f; done") == 0);
+        CHECK(strcmp(rows[2].text, "!echo \xe0\xb2\x83") == 0);
+        CHECK(strstr(rows[3].text, "correcthorse") == nullptr && strstr(rows[3].text, "[redacted]") != nullptr);
+        CHECK(strcmp(rows[4].text, "!plain old line") == 0);
+        CHECK(strcmp(rows[5].text, "!typed here") == 0 && rows[5].ok == 1);
+    }
+    fly_history_record_array_free(rows, n);
+    CHECK(fly_store_history_import(store, "/nonexistent", &got) == FLY_ERR_NOT_FOUND);
+    check_suggest(store, "/a", "exp", nullptr, false); /* never offers a line with a hole in it */
+    check_suggest(store, "/a", "for", nullptr, false);
+
+    /* bash: the time is on the line before. An import into empty history must not take ids that mean "not saved". */
+    CHECK(fly_store_history_clear(store) == FLY_OK);
+    snprintf(file, sizeof(file), "%s/bash_history", dir);
+    fp = fopen(file, "wb");
+    CHECK(fp != nullptr);
+    if (fp == nullptr) return;
+    fputs("#1700000000\nls -la\n# a comment\n", fp);
+    fclose(fp);
+    CHECK(fly_store_history_import(store, file, &got) == FLY_OK && got == 2);
+    run_shell(store, "/a", "!first", true);
+    CHECK(fly_store_history_clear(store) == FLY_OK);
+
+    /* This folder first, then what usually follows, then a fix after a failure. */
+    run_shell(store, "/a", "!git push", true);
+    run_shell(store, "/b", "!git pull", true);
+    run_shell(store, "/b", "!git pull", true);
+    check_suggest(store, "/a", "git p", "git push", false);
+    check_suggest(store, "/b", "git p", "git pull", false);
+    check_suggest(store, "/b", "git pull", nullptr, false);
+    check_suggest(store, "/b", "100%", nullptr, false);
+    run_shell(store, "/a", "!make", true);
+    run_shell(store, "/a", "!./run", true);
+    run_shell(store, "/a", "!make", true);
+    check_suggest(store, "/a", "", "./run", false);
+    run_shell(store, "/a", "!git psuh", false);
+    check_suggest(store, "/a", "", "git push", true);
+    run_shell(store, "/a", "!gti log -3", false);
+    check_suggest(store, "/a", "", "git log -3", true);
+    run_shell(store, "/a", "!npm test", false);
+    run_shell(store, "/a", "!npm run test:unit", true);
+    run_shell(store, "/a", "!npm test", false);
+    check_suggest(store, "/a", "", "npm run test:unit", true);
+    run_shell(store, "/a", "!git pull", false); /* known to work, so not a typo of git push */
+    check_suggest(store, "/a", "", "git pull", false);
+
+    fly_history_replay_t rp = {};
+    CHECK(fly_store_history_replay(store, 100, &rp) == FLY_OK && rp.commands == 12 && rp.next_shown >= rp.next_right && rp.typed_right > 0);
+
+    /* Indic words are found whole. */
+    fly_store_close(store);
+    char sh[400];
+    snprintf(sh, sizeof(sh), "rm -rf '%s'", dir);
+    CHECK(fly_store_open(":memory:", &store) == FLY_OK);
+    fly_session_record_t sess = {};
+    CHECK(fly_store_session_create(store, "/r", "kn", nullptr, &sess) == FLY_OK);
+    fly_entry_record_t e = { .kind = FLY_ENTRY_MESSAGE, .role = FLY_ROLE_USER, .ts_ms = 1, .text_body = fly_heap_strdup("ಲಾಗಿನ್ ಪರೀಕ್ಷೆ") };
+    snprintf(e.session_id, sizeof(e.session_id), "kn");
+    CHECK(fly_store_entry_append(store, &e) == FLY_OK);
+    fly_entry_record_free(&e);
+    fly_fts_hit_t *hits = nullptr;
+    CHECK(fly_store_search_fts(store, "ಲಾಗಿ*", 5, &hits, &n) == FLY_OK && n == 1);
+    free(hits);
+    CHECK(fly_store_search_fts(store, "ಗ", 5, &hits, &n) == FLY_OK && n == 0);
+    free(hits);
+    fly_store_close(store);
+    (void)system(sh);
+}
+
 int main(void) {
+    test_allow();
+    test_history_suggest();
     test_toml();
     test_sqlite_store_tree_compaction_fts_blobs();
     test_input_history();

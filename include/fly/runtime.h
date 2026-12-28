@@ -54,6 +54,23 @@ typedef struct fly_provider_profile {
     bool has_key;
 } fly_provider_profile_t;
 
+/* What the user is asked in "ask" mode, and which lasting answers can be offered. */
+typedef struct fly_approval_req {
+    const char *tool, *args_json, *cwd;
+    const char *prefix;    /* "make test": commands starting with this; empty = not on offer */
+    bool        can_exact; /* this exact command */
+    bool        can_tool;  /* this tool, whatever its input */
+} fly_approval_req_t;
+
+typedef enum {
+    FLY_APPROVE_NO = 0,
+    FLY_APPROVE_ONCE,
+    FLY_APPROVE_EXACT, /* the rest also save a rule */
+    FLY_APPROVE_PREFIX,
+    FLY_APPROVE_TOOL,
+    FLY_APPROVE_SESSION = 8, /* added to one of those: only for this session */
+} fly_approval_t;
+
 typedef struct fly_runtime {
     fly_runtime_opts_t      opts;
     char                    cwd[1024];
@@ -101,8 +118,10 @@ typedef struct fly_runtime {
     uint32_t                compact_count;
     bool                    turn_modified_files;
     uint8_t                 tool_mode; /* 0=auto, 1=ask, 2=readonly */
-    bool                  (*approve_tool_fn)(const char *tool_name, const char *args_json, const char *cwd, void *ctx);
-    void                   *approve_tool_ctx;
+    int                   (*approve_tool_fn)(const fly_approval_req_t *req, void *ctx); /* fly_approval_t, plus FLY_APPROVE_SESSION */
+    void                  (*tool_allowed_fn)(const char *tool_call_id, const char *why, void *ctx); /* ask mode let one run unasked */
+    void                   *approve_tool_ctx; /* for both */
+    char                    allow_session_id[64]; /* subagents: use the rules of the session that started them */
 } fly_runtime_t;
 
 [[nodiscard]] fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts);

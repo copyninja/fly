@@ -144,6 +144,11 @@ void fly_entry_record_array_free(fly_entry_record_t *entries, size_t count) {
     free(entries);
 }
 
+/* M* keeps vowel signs and viramas inside words; without it Indic words are indexed as single letters. */
+#define FTS_WORDS         ", tokenize=\"unicode61 categories 'L* N* Co M*'\""
+#define ENTRIES_FTS_COLS  "entry_id UNINDEXED, session_id UNINDEXED, text_body" FTS_WORDS
+#define MEMORIES_FTS_COLS "mem_id UNINDEXED, scope UNINDEXED, key, content" FTS_WORDS
+
 static const char *SCHEMA_SQL =
     "PRAGMA journal_mode = WAL;"
     "PRAGMA foreign_keys = ON;"
@@ -193,11 +198,7 @@ static const char *SCHEMA_SQL =
     ");"
     "CREATE INDEX IF NOT EXISTS idx_entries_session_seq ON entries(session_id, seq);"
     "CREATE INDEX IF NOT EXISTS idx_entries_session_parent ON entries(session_id, parent_id);"
-    "CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5("
-    "  entry_id UNINDEXED,"
-    "  session_id UNINDEXED,"
-    "  text_body"
-    ");"
+    "CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(" ENTRIES_FTS_COLS ");"
     "CREATE TABLE IF NOT EXISTS blobs ("
     "  sha256 TEXT PRIMARY KEY,"
     "  mime_type TEXT NOT NULL,"
@@ -243,12 +244,7 @@ static const char *SCHEMA_SQL =
     "  updated_at_ms INTEGER NOT NULL,"
     "  UNIQUE(scope, key)"
     ");"
-    "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
-    "  mem_id UNINDEXED,"
-    "  scope UNINDEXED,"
-    "  key,"
-    "  content"
-    ");"
+    "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(" MEMORIES_FTS_COLS ");"
     "CREATE TABLE IF NOT EXISTS checkpoints ("
     "  entry_id TEXT PRIMARY KEY,"
     "  session_id TEXT NOT NULL,"
@@ -258,7 +254,7 @@ static const char *SCHEMA_SQL =
     ");"
     "CREATE INDEX IF NOT EXISTS idx_ckpt_session ON checkpoints(session_id, created_at_ms DESC);"
     "CREATE TABLE IF NOT EXISTS history ("
-    "  id INTEGER PRIMARY KEY,"
+    "  id INTEGER PRIMARY KEY," /* negative = imported from a shell, so it sorts before anything typed here */
     "  ts_ms INTEGER NOT NULL,"
     "  session_id TEXT,"
     "  cwd TEXT NOT NULL,"
@@ -266,7 +262,46 @@ static const char *SCHEMA_SQL =
     "  text TEXT NOT NULL,"
     "  ok INTEGER," /* NULL = not a shell command, still running, or stopped */
     "  duration_ms INTEGER"
-    ");";
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_history_text ON history(text);"
+    "CREATE INDEX IF NOT EXISTS idx_history_cwd ON history(cwd, id);"
+    "CREATE TABLE IF NOT EXISTS allow_rules ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT," /* a removed id is never reused for another rule */
+    "  kind TEXT NOT NULL,"
+    "  text TEXT NOT NULL,"
+    "  dir TEXT NOT NULL,"
+    "  session_id TEXT NOT NULL,"
+    "  created_at_ms INTEGER NOT NULL,"
+    "  UNIQUE(kind, text, dir, session_id)"
+    ");"
+    "CREATE TRIGGER IF NOT EXISTS allow_rules_session_gone AFTER DELETE ON sessions BEGIN "
+    "  DELETE FROM allow_rules WHERE session_id = old.id; "
+    "END;";
+
+static bool fts_is_old(sqlite3 *db) {
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "SELECT 1 FROM sqlite_master WHERE name IN ('entries_fts', 'memories_fts') AND instr(sql, 'M*') = 0;";
+    bool old = sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    return old;
+}
+
+/* Rebuild search indexes made before FTS_WORDS, once. On failure the old ones stay and still work. */
+static void fts_upgrade(sqlite3 *db) {
+    if (!fts_is_old(db) || sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return;
+    const char *sql =
+        "CREATE VIRTUAL TABLE entries_fts_new USING fts5(" ENTRIES_FTS_COLS ");"
+        "INSERT INTO entries_fts_new SELECT entry_id, session_id, text_body FROM entries_fts;"
+        "DROP TABLE entries_fts; ALTER TABLE entries_fts_new RENAME TO entries_fts;"
+        "CREATE VIRTUAL TABLE memories_fts_new USING fts5(" MEMORIES_FTS_COLS ");"
+        "INSERT INTO memories_fts_new SELECT mem_id, scope, key, content FROM memories_fts;"
+        "DROP TABLE memories_fts; ALTER TABLE memories_fts_new RENAME TO memories_fts;"
+        "COMMIT;";
+    /* Another fly may have done it while this one waited for the lock. */
+    if (!fts_is_old(db) || sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
+}
 
 fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store) {
     if (db_path == nullptr || out_store == nullptr) return FLY_ERR_INVALID_ARG;
@@ -285,6 +320,7 @@ fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store) {
         sqlite3_close(db);
         return FLY_ERR_IO;
     }
+    fts_upgrade(db);
 
     fly_store_t *s = calloc(1, sizeof(fly_store_t));
     if (s == nullptr) {
@@ -1005,7 +1041,10 @@ fly_status_t fly_store_history_add(
     char *clean = fly_store_redact(store, text);
     if (clean == nullptr) return FLY_ERR_IO;
     sqlite3_stmt *st = nullptr;
-    if (sqlite3_prepare_v2(store->db, "INSERT INTO history(ts_ms, session_id, cwd, kind, text) VALUES (?1, ?2, ?3, ?4, ?5);", -1, &st, nullptr) != SQLITE_OK) {
+    /* Ids start at 1 even when only imported (negative) rows exist. */
+    const char *sql = "INSERT INTO history(id, ts_ms, session_id, cwd, kind, text) "
+                      "VALUES (max(1, (SELECT coalesce(max(id), 0) + 1 FROM history)), ?1, ?2, ?3, ?4, ?5);";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) {
         free(clean);
         return FLY_ERR_IO;
     }
@@ -1040,7 +1079,8 @@ fly_status_t fly_store_history_list(fly_store_t *store, size_t rows, fly_history
     *out_count = 0;
     /* With max(), SQLite takes the other columns from that same newest row. */
     const char *sql =
-        "SELECT text, cwd, count(*), max(id) AS newest FROM (SELECT id, text, cwd FROM history ORDER BY id DESC LIMIT ?1) "
+        "SELECT text, cwd, count(*), ts_ms, coalesce(ok, -1), max(id) AS newest "
+        "FROM (SELECT id, text, cwd, ts_ms, ok FROM history ORDER BY id DESC LIMIT ?1) "
         "GROUP BY text ORDER BY newest;";
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
@@ -1059,6 +1099,8 @@ fly_status_t fly_store_history_list(fly_store_t *store, size_t rows, fly_history
         items[n].text = fly_heap_strdup((const char *)sqlite3_column_text(st, 0));
         items[n].cwd = fly_heap_strdup((const char *)sqlite3_column_text(st, 1));
         items[n].uses = sqlite3_column_int64(st, 2);
+        items[n].ts_ms = (uint64_t)sqlite3_column_int64(st, 3);
+        items[n].ok = sqlite3_column_int(st, 4);
         n++;
     }
     sqlite3_finalize(st);
@@ -1071,11 +1113,330 @@ fly_status_t fly_store_history_list(fly_store_t *store, size_t rows, fly_history
     return FLY_OK;
 }
 
+typedef struct import_row {
+    char    *text; /* "!command", already filtered */
+    uint64_t ts_ms;
+} import_row_t;
+
+static bool all_digits(const char *s) {
+    if (*s == '\0') return false;
+    while (*s >= '0' && *s <= '9') s++;
+    return *s == '\0';
+}
+
+/* Adds one command to `rows` after filtering it. False = stop, nothing may be stored. */
+static bool import_push(fly_store_t *store, import_row_t **rows, size_t *n, size_t *cap, const char *cmd, uint64_t ts_ms) {
+    while (*cmd == ' ') cmd++;
+    size_t len = strlen(cmd);
+    if (len == 0 || len > 4000) return true; /* pasted scripts are not worth suggesting */
+    if (*n == *cap) {
+        size_t ncap = *cap == 0 ? 1024 : *cap * 2;
+        import_row_t *grown = realloc(*rows, ncap * sizeof(**rows));
+        if (grown == nullptr) return false;
+        *rows = grown;
+        *cap = ncap;
+    }
+    char *raw = malloc(len + 2);
+    if (raw == nullptr) return false;
+    raw[0] = '!';
+    memcpy(raw + 1, cmd, len + 1);
+    char *clean = fly_store_redact(store, raw);
+    free(raw);
+    if (clean == nullptr) return false;
+    (*rows)[(*n)++] = (import_row_t){ .text = clean, .ts_ms = ts_ms };
+    return true;
+}
+
+fly_status_t fly_store_history_import(fly_store_t *store, const char *path, size_t *out_count) {
+    if (store == nullptr || path == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_count = 0;
+    FILE *fp = fopen(path, "rb");
+    if (fp == nullptr) return FLY_ERR_NOT_FOUND;
+    bool bash = strstr(path, "bash") != nullptr;
+    import_row_t *rows = nullptr;
+    size_t n = 0, cap = 0, line_cap = 0;
+    char *line = nullptr;
+    fly_buf_t cmd; /* one command, which may span lines */
+    fly_buf_init(&cmd);
+    uint64_t ts = 0;
+    bool ok = true, more = false;
+    ssize_t got;
+    while (ok && (got = getline(&line, &line_cap, fp)) > 0) {
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] == '\n') line[--len] = '\0';
+        if (!bash) { /* zsh writes some bytes as 0x83 and the byte ^ 32 */
+            size_t w = 0;
+            for (size_t r = 0; r < len; r++) {
+                bool meta = (unsigned char)line[r] == 0x83 && r + 1 < len;
+                if (meta) r++;
+                line[w++] = meta ? (char)(line[r] ^ 32) : line[r];
+            }
+            line[len = w] = '\0';
+        }
+        const char *text = line;
+        if (!more) {
+            char *end = nullptr;
+            if (line[0] == '#' && len >= 10 && all_digits(line + 1)) { /* bash: the time, on its own line */
+                ts = strtoull(line + 1, nullptr, 10) * 1000u;
+                continue;
+            }
+            if (line[0] == ':' && line[1] == ' ') { /* zsh: ": <time>:<seconds>;<command>" */
+                unsigned long long t = strtoull(line + 2, &end, 10);
+                const char *semi = end > line + 2 && *end == ':' ? strchr(end, ';') : nullptr;
+                if (semi != nullptr) {
+                    ts = t * 1000u;
+                    text = semi + 1;
+                }
+            }
+        }
+        size_t tl = strlen(text);
+        more = tl > 0 && text[tl - 1] == '\\';
+        ok = fly_buf_append(&cmd, text, more ? tl - 1 : tl) == FLY_OK && (!more || fly_buf_append_cstr(&cmd, "\n") == FLY_OK);
+        if (ok && !more) {
+            ok = import_push(store, &rows, &n, &cap, cmd.data != nullptr ? cmd.data : "", ts);
+            fly_buf_free(&cmd);
+            fly_buf_init(&cmd);
+            ts = 0;
+        }
+    }
+    ok = ok && !ferror(fp);
+    fly_buf_free(&cmd);
+    free(line);
+    fclose(fp);
+
+    /* All filtering is done, so the write lock is held only briefly. */
+    sqlite3_stmt *st = nullptr;
+    bool begun = ok && n > 0 && sqlite3_exec(store->db, "BEGIN IMMEDIATE; DELETE FROM history WHERE id < 0;", nullptr, nullptr, nullptr) == SQLITE_OK;
+    ok = begun && sqlite3_prepare_v2(store->db, "INSERT INTO history(id, ts_ms, cwd, kind, text) VALUES (?1, ?2, '', 'shell', ?3);", -1, &st, nullptr) == SQLITE_OK;
+    for (size_t i = 0; ok && i < n; i++) {
+        sqlite3_bind_int64(st, 1, (sqlite3_int64)i - (sqlite3_int64)n);
+        sqlite3_bind_int64(st, 2, (sqlite3_int64)rows[i].ts_ms);
+        sqlite3_bind_text(st, 3, rows[i].text, -1, SQLITE_STATIC);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+        sqlite3_reset(st);
+    }
+    sqlite3_finalize(st);
+    ok = ok && sqlite3_exec(store->db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK;
+    if (!ok && sqlite3_get_autocommit(store->db) == 0) (void)sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    if (ok) *out_count = n;
+    for (size_t i = 0; i < n; i++) free(rows[i].text);
+    free(rows);
+    return ok ? FLY_OK : FLY_ERR_IO;
+}
+
+/* In these queries n is the row being suggested, ?2 the folder, ?3 an id everything must be older than, ?4 the time. */
+#define HIST_USABLE "n.kind = 'shell' AND instr(n.text, '[redacted]') = 0 AND instr(n.text, char(10)) = 0 AND length(n.text) <= 300 "
+/* Same folder counts 4x, a failed run 0.2x, and a use counts half after 30 days. */
+#define HIST_BEST \
+    "ORDER BY sum((CASE WHEN n.cwd = ?2 THEN 4.0 ELSE 1.0 END) * (CASE WHEN n.ok = 0 THEN 0.2 ELSE 1.0 END) " \
+    "/ (1.0 + max(0, ?4 - n.ts_ms) / 2592000000.0)) DESC "
+#define HIST_AFTER_P \
+    "FROM history p JOIN history n ON n.id = (SELECT min(x.id) FROM history x " \
+    "WHERE x.cwd = p.cwd AND x.id > p.id AND x.id < ?3 AND x.kind = 'shell') " \
+    "WHERE p.text = ?1 AND p.kind = 'shell' AND p.id < ?3 AND " HIST_USABLE
+
+static sqlite3_stmt *hist_query(fly_store_t *store, const char *sql, const char *text, const char *cwd, int64_t before, uint64_t now) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return nullptr;
+    /* Not every query uses all four; binding an unused one fails harmlessly. */
+    sqlite3_bind_text(st, 1, text, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, cwd, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, before);
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)now);
+    return st;
+}
+
+/* The first row's text without its '!', and closes the query. */
+static char *hist_first(sqlite3_stmt *st) {
+    char *out = nullptr;
+    if (st != nullptr && sqlite3_step(st) == SQLITE_ROW) out = fly_heap_strdup((const char *)sqlite3_column_text(st, 0) + 1);
+    sqlite3_finalize(st);
+    return out;
+}
+
+/* A likely correction for `failed` (with its '!'), or nullptr. */
+static char *hist_fix(fly_store_t *store, const char *failed, const char *cwd, int64_t before, uint64_t now) {
+    size_t flen = strlen(failed), fword = strcspn(failed, " ");
+    char *out = nullptr;
+    /* What worked right after it last time, if it looks like the same command. */
+    sqlite3_stmt *st = hist_query(store, "SELECT n.text " HIST_AFTER_P "AND n.ok = 1 AND n.text <> ?1 ORDER BY n.id DESC LIMIT 20;", failed, cwd, before, now);
+    while (st != nullptr && out == nullptr && sqlite3_step(st) == SQLITE_ROW) {
+        const char *t = (const char *)sqlite3_column_text(st, 0);
+        bool same = strcspn(t, " ") == fword && strncmp(t, failed, fword) == 0;
+        if (same || fly_typo_distance(t, strlen(t), failed, flen) <= 2) out = fly_heap_strdup(t + 1);
+    }
+    sqlite3_finalize(st);
+    if (out != nullptr) return out;
+
+    /* Otherwise a typing slip: one edit away from a command, or from a program name, that is known to work. */
+    st = hist_query(store, "SELECT n.text, max(coalesce(n.ok, 0)) FROM history n WHERE n.id < ?3 AND " HIST_USABLE
+                           "GROUP BY n.text HAVING sum(n.ok IS NOT 0) > 1 OR max(n.ok) = 1 " HIST_BEST ";", failed, cwd, before, now);
+    char *whole = nullptr, *word = nullptr;
+    bool known = false, known_word = false;
+    while (st != nullptr && !known && sqlite3_step(st) == SQLITE_ROW) {
+        const char *t = (const char *)sqlite3_column_text(st, 0);
+        size_t tword = strcspn(t, " ");
+        if (strcmp(t, failed) == 0) {
+            known = sqlite3_column_int(st, 1) == 1;
+            continue;
+        }
+        if (whole == nullptr && fly_typo_distance(t, strlen(t), failed, flen) <= 1) whole = fly_heap_strdup(t + 1);
+        if (tword == fword && strncmp(t, failed, fword) == 0) known_word = true;
+        else if (word == nullptr && fword > 2 && fly_typo_distance(t, tword, failed, fword) <= 1) {
+            size_t rest = flen - fword;
+            word = malloc(tword + rest);
+            if (word != nullptr) {
+                memcpy(word, t + 1, tword - 1);
+                memcpy(word + tword - 1, failed + fword, rest + 1);
+            }
+        }
+    }
+    sqlite3_finalize(st);
+    if (!known && whole != nullptr) out = whole;
+    else if (!known && !known_word) out = word;
+    if (out != whole) free(whole);
+    if (out != word) free(word);
+    return out;
+}
+
+static char *hist_suggest_at(fly_store_t *store, const char *cwd, const char *typed, int64_t before, uint64_t now, bool *out_fix) {
+    *out_fix = false;
+    if (typed[0] != '\0') {
+        char from[304];
+        if (snprintf(from, sizeof(from), "!%s", typed) >= (int)sizeof(from)) return nullptr;
+        /* 0xff sorts after every UTF-8 byte, so this range is "starts with". */
+        return hist_first(hist_query(store, "SELECT n.text FROM history n WHERE n.text > ?1 AND n.text < CAST(CAST(?1 AS BLOB) || x'ff' AS TEXT) "
+                                            "AND n.id < ?3 AND " HIST_USABLE "GROUP BY n.text " HIST_BEST "LIMIT 1;", from, cwd, before, now));
+    }
+    sqlite3_stmt *st = hist_query(store, "SELECT text, ok FROM history WHERE cwd = ?2 AND id < ?3 AND kind = 'shell' ORDER BY id DESC LIMIT 1;", "", cwd, before, now);
+    char *last = st != nullptr && sqlite3_step(st) == SQLITE_ROW ? fly_heap_strdup((const char *)sqlite3_column_text(st, 0)) : nullptr;
+    bool failed = last != nullptr && sqlite3_column_type(st, 1) != SQLITE_NULL && sqlite3_column_int(st, 1) == 0;
+    sqlite3_finalize(st);
+    if (last == nullptr) return nullptr;
+    char *out = failed ? hist_fix(store, last, cwd, before, now) : nullptr;
+    *out_fix = out != nullptr;
+    if (out == nullptr) out = hist_first(hist_query(store, "SELECT n.text " HIST_AFTER_P "GROUP BY n.text " HIST_BEST "LIMIT 1;", last, cwd, before, now));
+    free(last);
+    return out;
+}
+
+char *fly_store_history_suggest(fly_store_t *store, const char *cwd, const char *typed, bool *out_fix) {
+    bool fix = false;
+    char *out = store != nullptr && cwd != nullptr && typed != nullptr
+        ? hist_suggest_at(store, cwd, typed, INT64_MAX, fly_now_ms(), &fix) : nullptr;
+    if (out_fix != nullptr) *out_fix = fix;
+    return out;
+}
+
+fly_status_t fly_store_history_replay(fly_store_t *store, size_t rows, fly_history_replay_t *out) {
+    if (store == nullptr || out == nullptr) return FLY_ERR_INVALID_ARG;
+    *out = (fly_history_replay_t){};
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT n.id, n.ts_ms, n.cwd, n.text FROM history n WHERE " HIST_USABLE "ORDER BY n.id DESC LIMIT ?1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)rows);
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        int64_t id = sqlite3_column_int64(st, 0);
+        uint64_t ts = (uint64_t)sqlite3_column_int64(st, 1);
+        const char *cwd = (const char *)sqlite3_column_text(st, 2), *cmd = (const char *)sqlite3_column_text(st, 3) + 1;
+        bool fix;
+        char *guess = hist_suggest_at(store, cwd, "", id, ts, &fix);
+        out->commands++;
+        if (guess != nullptr) out->next_shown++;
+        if (guess != nullptr && strcmp(guess, cmd) == 0) out->next_right++;
+        free(guess);
+        if (strlen(cmd) <= 3) continue;
+        char typed[4];
+        snprintf(typed, sizeof(typed), "%.3s", cmd);
+        guess = hist_suggest_at(store, cwd, typed, id, ts, &fix);
+        out->typed++;
+        if (guess != nullptr) out->typed_shown++;
+        if (guess != nullptr && strcmp(guess, cmd) == 0) out->typed_right++;
+        free(guess);
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
 /* Overwrites the deleted rows and empties the write-ahead log, so the text does not linger on disk. */
 fly_status_t fly_store_history_clear(fly_store_t *store) {
     if (store == nullptr) return FLY_ERR_INVALID_ARG;
     const char *sql = "PRAGMA secure_delete=ON; DELETE FROM history; PRAGMA wal_checkpoint(TRUNCATE);";
     return sqlite3_exec(store->db, sql, nullptr, nullptr, nullptr) == SQLITE_OK ? FLY_OK : FLY_ERR_IO;
+}
+
+void fly_allow_rule_array_free(fly_allow_rule_t *rules, size_t count) {
+    for (size_t i = 0; rules != nullptr && i < count; ++i) {
+        free(rules[i].kind);
+        free(rules[i].text);
+        free(rules[i].dir);
+        free(rules[i].session_id);
+    }
+    free(rules);
+}
+
+fly_status_t fly_store_allow_add(fly_store_t *store, const char *kind, const char *text, const char *dir, const char *session_id) {
+    if (store == nullptr || kind == nullptr || text == nullptr || text[0] == '\0' || dir == nullptr || session_id == nullptr) return FLY_ERR_INVALID_ARG;
+    char *clean = fly_store_redact(store, text);
+    bool same = clean != nullptr && strcmp(clean, text) == 0;
+    free(clean);
+    if (!same) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "INSERT OR IGNORE INTO allow_rules(kind, text, dir, session_id, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5);", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, kind, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, text, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, dir, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 4, session_id, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 5, (sqlite3_int64)fly_now_ms());
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_allow_list(fly_store_t *store, const char *session_id, fly_allow_rule_t **out_rules, size_t *out_count) {
+    if (store == nullptr || out_rules == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_rules = nullptr;
+    *out_count = 0;
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "SELECT id, kind, text, dir, session_id FROM allow_rules WHERE ?1 IS NULL OR session_id IN ('', ?1) ORDER BY id;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, session_id, -1, SQLITE_STATIC);
+    fly_allow_rule_t *rules = nullptr;
+    size_t n = 0;
+    int rc;
+    bool ok = true;
+    while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        fly_allow_rule_t *grown = realloc(rules, (n + 1) * sizeof(*rules));
+        if (grown == nullptr) { ok = false; break; }
+        rules = grown;
+        fly_allow_rule_t *r = &rules[n++];
+        r->id = sqlite3_column_int64(st, 0);
+        r->kind = fly_heap_strdup((const char *)sqlite3_column_text(st, 1));
+        r->text = fly_heap_strdup((const char *)sqlite3_column_text(st, 2));
+        r->dir = fly_heap_strdup((const char *)sqlite3_column_text(st, 3));
+        r->session_id = fly_heap_strdup((const char *)sqlite3_column_text(st, 4));
+        ok = r->kind != nullptr && r->text != nullptr && r->dir != nullptr && r->session_id != nullptr; /* no dir would mean any folder */
+    }
+    ok = ok && rc == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) {
+        fly_allow_rule_array_free(rules, n);
+        return FLY_ERR_IO;
+    }
+    *out_rules = rules;
+    *out_count = n;
+    return FLY_OK;
+}
+
+fly_status_t fly_store_allow_remove(fly_store_t *store, int64_t id) {
+    if (store == nullptr) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM allow_rules WHERE ?1 = 0 OR id = ?1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_int64(st, 1, id);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return FLY_ERR_IO;
+    return sqlite3_changes(store->db) > 0 ? FLY_OK : FLY_ERR_NOT_FOUND;
 }
 
 void fly_favorite_record_array_free(fly_favorite_record_t *items, size_t count) {

@@ -5,6 +5,7 @@
 #include "fly/prompt.h"
 #include "fly/http.h"
 #include "fly/runtime.h"
+#include "fly/allow.h"
 #include "../core/checkpoint.h"
 #include "../core/repomap.h"
 
@@ -100,6 +101,100 @@ bool fly_runtime_tool_pattern_match(const char *csv_patterns, const char *tool_n
     return false;
 }
 
+/* Built-in tools that never ask. Everything else does in "ask" mode, which includes MCP and extension tools. */
+static bool is_quiet_tool(const char *name) {
+    static const char *const names[] = {
+        "read", "glob", "grep", "ls", "web_search", "web_fetch", "fly_docs", "repo_map", "plan", "memory", "subagent",
+        "lsp_diagnostics", "lsp_definition", "lsp_references", "render_widget", "render_chart",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (strcmp(name, names[i]) == 0) return true;
+    return false;
+}
+
+static const char *arg_str(const fly_json_t *args, const char *key) {
+    const fly_json_t *v = args != nullptr ? fly_json_obj_get(args, key) : nullptr;
+    /* A NUL inside would hide the rest from the checks. */
+    return v != nullptr && v->kind == FLY_JSON_STRING && strlen(v->as.string.ptr) == v->as.string.len ? v->as.string.ptr : nullptr;
+}
+
+/* tool_allow: "name" allows a tool, "bash:make test" commands starting with that, "write:docs/" files under that. */
+static bool config_allows(const fly_runtime_t *rt, const char *tool, const fly_json_t *args, char *why, size_t why_cap) {
+    char *csv = fly_heap_strdup(fly_toml_get_str(&rt->config, "tool_allow", "")), *save = nullptr;
+    const char *cmd = arg_str(args, "command"), *path = arg_str(args, "path");
+    size_t root = strlen(rt->cwd);
+    if (path != nullptr && strncmp(path, rt->cwd, root) == 0 && path[root] == '/') path += root + 1;
+    bool ok = false;
+    for (char *p = csv != nullptr ? strtok_r(csv, ",", &save) : nullptr; p != nullptr && !ok; p = strtok_r(nullptr, ",", &save)) {
+        p += strspn(p, " \t");
+        size_t n = strlen(p);
+        while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t')) p[--n] = '\0';
+        char *needle = strchr(p, ':');
+        if (needle != nullptr) *needle++ = '\0';
+        if (p[0] == '\0' || fnmatch(p, tool, 0) != 0) continue;
+        if (needle == nullptr) {
+            ok = true;
+        } else if (strcmp(tool, "bash") == 0 && cmd != nullptr) {
+            fly_allow_rule_t r = { .kind = (char *)"prefix", .text = needle };
+            ok = fly_allow_check(cmd, rt->cwd, &r, 1, why, why_cap) == FLY_ALLOW_RULE;
+        } else if ((strcmp(tool, "write") == 0 || strcmp(tool, "edit") == 0) && path != nullptr && needle[0] != '\0') {
+            ok = strncmp(path, needle, strlen(needle)) == 0 && strstr(path, "..") == nullptr;
+        }
+        if (ok) snprintf(why, why_cap, "tool_allow");
+    }
+    free(csv);
+    return ok;
+}
+
+/* Whether "ask" mode can skip the question. */
+static bool allowed_unasked(const fly_runtime_t *rt, const char *tool, const fly_json_t *args, char *why, size_t why_cap) {
+    if (config_allows(rt, tool, args, why, why_cap)) return true;
+    if (strcmp(tool, "write") == 0 || strcmp(tool, "edit") == 0) return false;
+    fly_allow_rule_t *rules = nullptr;
+    size_t n = 0;
+    const char *sid = rt->allow_session_id[0] ? rt->allow_session_id : rt->session.id;
+    if (rt->store != nullptr) (void)fly_store_allow_list(rt->store, sid, &rules, &n);
+    bool ok = false;
+    if (strcmp(tool, "bash") == 0) {
+        const char *cmd = arg_str(args, "command");
+        ok = cmd != nullptr && fly_allow_check(cmd, rt->cwd, rules, n, why, why_cap) != FLY_ALLOW_ASK;
+    } else {
+        char dir[1024];
+        bool here = fly_allow_dir(rt->cwd, dir);
+        for (size_t i = 0; here && i < n && !ok; i++) {
+            ok = strcmp(rules[i].kind, "tool") == 0 && strcmp(rules[i].text, tool) == 0 && strcmp(rules[i].dir, dir) == 0;
+        }
+        if (ok) snprintf(why, why_cap, "this tool");
+    }
+    fly_allow_rule_array_free(rules, n);
+    return ok;
+}
+
+/* Asks, and saves the rule when the answer was a lasting one. */
+static bool ask_user(fly_runtime_t *rt, const fly_tool_call_t *tc, const char *aj, const fly_json_t *args) {
+    char prefix[48] = "", prefix_dir[1024], dir[1024];
+    const char *cmd = strcmp(tc->name, "bash") == 0 ? arg_str(args, "command") : nullptr;
+    bool can_save = rt->store != nullptr && fly_allow_dir(rt->cwd, dir);
+    fly_approval_req_t req = { .tool = tc->name, .args_json = aj, .cwd = rt->cwd, .prefix = prefix };
+    if (can_save && cmd != nullptr) {
+        (void)fly_allow_offer(cmd, rt->cwd, prefix, sizeof(prefix), prefix_dir);
+        char *clean = strlen(cmd) <= 4000 ? fly_store_redact(rt->store, cmd) : nullptr;
+        req.can_exact = clean != nullptr && strcmp(clean, cmd) == 0; /* never save a command with a secret in it */
+        free(clean);
+    }
+    req.can_tool = can_save && !is_mutating_tool(tc->name);
+    int answer = rt->approve_tool_fn(&req, rt->approve_tool_ctx);
+    int what = answer & ~FLY_APPROVE_SESSION;
+    if (what == FLY_APPROVE_NO) return false;
+    const char *sid = (answer & FLY_APPROVE_SESSION) == 0 ? "" : rt->allow_session_id[0] ? rt->allow_session_id : rt->session.id;
+    fly_status_t st = FLY_OK;
+    if (what != FLY_APPROVE_ONCE && (answer & FLY_APPROVE_SESSION) != 0 && sid[0] == '\0') st = FLY_ERR_INVALID_ARG; /* '' would mean every session */
+    else if (what == FLY_APPROVE_EXACT && req.can_exact) st = fly_store_allow_add(rt->store, "exact", cmd, dir, sid);
+    else if (what == FLY_APPROVE_PREFIX && prefix[0]) st = fly_store_allow_add(rt->store, "prefix", prefix, prefix_dir, sid);
+    else if (what == FLY_APPROVE_TOOL && req.can_tool) st = fly_store_allow_add(rt->store, "tool", tc->name, dir, sid);
+    if (st != FLY_OK && rt->tool_allowed_fn != nullptr) rt->tool_allowed_fn(tc->id, "once, rule not saved", rt->approve_tool_ctx);
+    return true;
+}
+
 static fly_status_t rt_before_tool_call(
     const fly_tool_call_t    *tc,
     const fly_json_t         *args,
@@ -136,22 +231,24 @@ static fly_status_t rt_before_tool_call(
             out->reason = fly_heap_strdup(gr_reason[0] ? gr_reason : "Blocked by [guardrails].");
             return FLY_OK;
         }
-        if (is_mutating_tool(tc->name)) {
-            const char *allow_csv = fly_toml_get_str(&rt->config, "tool_allow", "");
-            bool explicitly_allowed = (allow_csv[0] != '\0' && fly_runtime_tool_pattern_match(allow_csv, tc->name, aj));
-            if (rt->tool_mode == 2 && !explicitly_allowed) {
-                out->block = true;
-                out->reason = fly_heap_strdup("Blocked by readonly mode (switch via /mode auto|ask).");
-                return FLY_OK;
-            }
-            if (rt->tool_mode == 1 && !explicitly_allowed) {
+        char why[160] = "";
+        if (rt->tool_mode == 2 && is_mutating_tool(tc->name) && !config_allows(rt, tc->name, args, why, sizeof(why))) {
+            out->block = true;
+            out->reason = fly_heap_strdup("Blocked by readonly mode (switch via /mode auto|ask).");
+            return FLY_OK;
+        }
+        if (rt->tool_mode == 1 && !is_quiet_tool(tc->name)) {
+            if (allowed_unasked(rt, tc->name, args, why, sizeof(why))) {
+                FLY_LOGI("guard", "ran %s without asking: %s", tc->name, why);
+                if (rt->tool_allowed_fn != nullptr) rt->tool_allowed_fn(tc->id, why, rt->approve_tool_ctx);
+            } else {
                 if (rt->approve_tool_fn == nullptr) {
                     out->block = true;
                     out->reason = fly_heap_strdup("Blocked: tool_mode is \"ask\" but nothing here can show an approval prompt "
                                                   "(use tool_allow, or tool_mode = \"auto\").");
                     return FLY_OK;
                 }
-                if (!rt->approve_tool_fn(tc->name, aj, rt->cwd, rt->approve_tool_ctx)) {
+                if (!ask_user(rt, tc, aj, args)) {
                     out->block = true;
                     out->reason = fly_heap_strdup("Denied by user.");
                     return FLY_OK;
@@ -686,6 +783,7 @@ static fly_status_t tool_subagent_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_
         sub.tool_mode = readonly ? 2 : rt->tool_mode;
         sub.approve_tool_fn = rt->approve_tool_fn;
         sub.approve_tool_ctx = rt->approve_tool_ctx;
+        snprintf(sub.allow_session_id, sizeof(sub.allow_session_id), "%s", rt->allow_session_id[0] ? rt->allow_session_id : rt->session.id);
         subagent_link_t sl = { .sub = &sub, .parent = rt, .parent_cancel = ctx->cancel, .readonly = readonly };
         fly_runtime_set_event_hook(&sub, subagent_link_hook, &sl);
         st = fly_runtime_run_prompt(&sub, task);

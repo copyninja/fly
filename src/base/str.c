@@ -202,3 +202,33 @@ fly_status_t fly_base64_encode(const uint8_t *src, size_t len, char **out_b64, s
     if (out_len != nullptr) *out_len = o;
     return FLY_OK;
 }
+
+static int lower_ascii(char c) { return c >= 'A' && c <= 'Z' ? c + 32 : (unsigned char)c; }
+
+/* shortcut: counts bytes, so one wrong Indic letter is up to 3 slips; compare code points if that matters. */
+int fly_typo_distance(const char *a, size_t a_len, const char *b, size_t b_len) {
+    enum { MAX = 128, FAR = 3 };
+    size_t gap = a_len > b_len ? a_len - b_len : b_len - a_len;
+    if (gap >= FAR || a_len > MAX || b_len > MAX) return FAR;
+    int rows[3][MAX + 1];
+    int *before = rows[0], *prev = rows[1], *cur = rows[2];
+    for (size_t j = 0; j <= b_len; j++) prev[j] = (int)j;
+    for (size_t i = 1; i <= a_len; i++) {
+        int best = cur[0] = (int)i;
+        for (size_t j = 1; j <= b_len; j++) {
+            int d = prev[j - 1] + (lower_ascii(a[i - 1]) != lower_ascii(b[j - 1]));
+            if (prev[j] + 1 < d) d = prev[j] + 1;
+            if (cur[j - 1] + 1 < d) d = cur[j - 1] + 1;
+            if (i > 1 && j > 1 && lower_ascii(a[i - 1]) == lower_ascii(b[j - 2]) && lower_ascii(a[i - 2]) == lower_ascii(b[j - 1]) &&
+                before[j - 2] + 1 < d) d = before[j - 2] + 1;
+            cur[j] = d;
+            if (d < best) best = d;
+        }
+        if (best > FAR) return FAR; /* a swap can look back one row, so stop only when well past the limit */
+        int *t = before;
+        before = prev;
+        prev = cur;
+        cur = t;
+    }
+    return prev[b_len] < FAR ? prev[b_len] : FAR;
+}
