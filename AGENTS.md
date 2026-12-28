@@ -24,7 +24,7 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 - `vendor/nanosvg/` — NanoSVG header-only SVG → RGBA8 rasterizer.
 - `vendor/stb/` — `stb_image.h` header-only PNG/JPEG/BMP/GIF/TGA decoder.
 - `vendor/miniz/` — `miniz` 3.0.2 single-file ZIP/DEFLATE library (used by `gui_docx.c` for `.docx` export).
-- `vendor/fonts/` — 12 static Noto Sans TTFs (Regular, Bold, Mono + all 9 Indic scripts, SIL OFL 1.1), bundled into `fly.app/Contents/Resources/fonts/`.
+- `vendor/fonts/` — 12 static Noto Sans TTFs (Regular, Bold, Mono + all 9 Indic scripts, SIL OFL 1.1, `LICENSE-Noto.txt`), bundled into `fly.app/Contents/Resources/fonts/`.
 - Pure-C scripting SDK (`build/libfly_script.a`, `include/fly/script.h`, bundled into `fly.app/Contents/Resources/script_sdk/`): `yyjson`, `yxml`, `utf8proc`, `mpack`, `Monocypher`, `zstd`, `libyaml`, `PCRE2` (interpreter mode, no JIT), `stb_image_write`/`stb_image_resize` (`src/script/fly_script_stb.c`), `tree-sitter` (+ C/Py/JS/JSON/TOML grammars), `lexbor`. (`clang` builds define `-DFLY_HAVE_SCRIPT_LIBS=1`; `ftlc` builds fall back to pure-C23.)
 
 ## Directory Map

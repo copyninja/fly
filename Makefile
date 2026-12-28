@@ -492,7 +492,7 @@ app: gui
 	@cp -R "$(SOURCE_ROOT)/vendor/tree-sitter/include/tree_sitter" "$(APP_BUNDLE)/Contents/Resources/script_sdk/vendor/tree-sitter/include/"
 	@cp -R "$(SOURCE_ROOT)/vendor/lexbor/source/lexbor" "$(APP_BUNDLE)/Contents/Resources/script_sdk/vendor/lexbor/source/"
 	@mkdir -p "$(APP_BUNDLE)/Contents/Resources/fonts"
-	@cp "$(SOURCE_ROOT)/vendor/fonts/"*.ttf "$(APP_BUNDLE)/Contents/Resources/fonts/"
+	@cp "$(SOURCE_ROOT)/vendor/fonts/"* "$(APP_BUNDLE)/Contents/Resources/fonts/"
 	@echo "Bundled script_sdk into $(APP_BUNDLE)/Contents/Resources/script_sdk"
 
 clean:
