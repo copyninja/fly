@@ -35,6 +35,7 @@
 #include "gui_viz.h"
 #include "gui_widgets.h"
 
+#include <ctype.h>
 #include <SDL3/SDL.h>
 #include <hb-ot.h>
 #ifdef __APPLE__
@@ -4000,7 +4001,7 @@ static bool dispatch_mini_app_action(gui_app_t *app, fly_widget_tree_t **tree_sl
 }
 
 static bool set_tool_mode(gui_app_t *app, const char *mode);
-static void template_insert(gui_app_t *app, const char *body);
+static void template_insert(gui_app_t *app, const char *name, const char *body);
 static void composer_submit(gui_app_t *app);
 
 /* Restore `tree`, keeping a snapshot of the current files so it can be undone. */
@@ -5079,9 +5080,8 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         } else {
             char *body = nullptr;
             if (fly_store_template_get(app->rt->store, nbuf, &body) == FLY_OK && body != nullptr) {
-                template_insert(app, body);
+                template_insert(app, nbuf, body);
                 app->submit_rejected = true; /* composer_send would clear the inserted text */
-                snprintf(app->status_msg, sizeof(app->status_msg), "Template %s is in the composer — edit it, then Enter", nbuf);
                 free(body);
             } else {
                 snprintf(app->status_msg, sizeof(app->status_msg), "No template %s — see /templates", nbuf);
@@ -8532,7 +8532,30 @@ static Clay_String fit_text(gui_app_t *app, const char *text, uint16_t font, uin
 
 enum { CACT_ALLOW, CACT_GUARDRAILS, CACT_MCP, CACT_SKILLS, CACT_CONFIG, CACT_MODE, CACT_TRUST, CACT_CWD, CACT_COUNT };
 
-static void template_insert(gui_app_t *app, const char *body) {
+/* Selects the next {name} after the caret, starting over at the end, so typing replaces it. */
+static bool placeholder_next(gui_app_t *app) {
+    if (app->focus != FOCUS_COMPOSER || app->input_buf[0] == '!') return false; /* braces mean something in a shell */
+    const char *s = app->input_buf;
+    size_t len = app->input_len, best = SIZE_MAX, best_end = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] != '{') continue;
+        size_t e = i + 1;
+        while (e < len && (isalnum((unsigned char)s[e]) || s[e] == '_' || s[e] == '-' || (unsigned char)s[e] >= 0x80)) e++;
+        if (e == i + 1 || e >= len || s[e] != '}') continue;
+        if (best != SIZE_MAX && i < app->input_caret) continue;
+        best = i;
+        best_end = e + 1;
+        if (i >= app->input_caret) break;
+    }
+    if (best == SIZE_MAX) return false;
+    app->input_sel_active = true;
+    app->input_sel_focus = FOCUS_COMPOSER;
+    app->input_sel_anchor = best;
+    app->input_caret = best_end;
+    return true;
+}
+
+static void template_insert(gui_app_t *app, const char *name, const char *body) {
     if (app == nullptr || body == nullptr) return;
     snprintf(app->input_buf, sizeof(app->input_buf), "%s", body);
     app->input_len = strlen(app->input_buf);
@@ -8541,6 +8564,10 @@ static void template_insert(gui_app_t *app, const char *body) {
     app->history.cursor = (int)app->history.count;
     app->ghost[0] = app->ghost_for[0] = '\0';
     app->focus = FOCUS_COMPOSER;
+    app->input_caret = 0;
+    bool fill = placeholder_next(app);
+    if (!fill) app->input_caret = app->input_len;
+    snprintf(app->status_msg, sizeof(app->status_msg), fill ? "%s: type to fill in, Tab for next" : "Template %s is in the composer. Edit it, then Enter", name);
 }
 
 /* One click: a timestamped copy of the database and config under ~/.fly/backups/. */
@@ -8934,8 +8961,7 @@ static bool control_click(gui_app_t *app) {
     }
     for (size_t i = 0; i < app->control_templates_len; i++) {
         if (!Clay_PointerOver(CLAY_IDI("ControlTpl", (uint32_t)i))) continue;
-        template_insert(app, app->control_templates[i].body);
-        snprintf(app->status_msg, sizeof(app->status_msg), "Template %s is in the composer — edit it, then Enter", app->control_templates[i].name);
+        template_insert(app, app->control_templates[i].name, app->control_templates[i].body);
         return true;
     }
     for (int a = 0; a < CACT_COUNT; a++) {
@@ -11402,6 +11428,13 @@ static bool selftest_flow(void) {
         free(big);
     }
 
+    /* Templates: {name} parts are selected in turn; other braces are left alone. */
+    template_insert(app, "t", "Fix {file} so {ಹೆಸರು} works, not { x } or {\"a\":1}");
+    ok = ok && app->input_sel_active && app->input_sel_anchor == 4 && app->input_caret == 10;
+    ok = ok && placeholder_next(app) && app->input_sel_anchor == 14 && placeholder_next(app) && app->input_sel_anchor == 4;
+    template_insert(app, "t", "plain");
+    ok = ok && !app->input_sel_active && app->input_caret == 5 && !placeholder_next(app);
+
     /* Typed paths: ~ is home, relative ones start in the workspace. */
     const char *home = getenv("HOME");
     char tp[1088], want[1088];
@@ -13836,7 +13869,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         } else if (app.selected_block_id != 0) {
                             app.selected_block_id = 0;
                         }
-                    } else if (ghost_key(&app, key, mod) || handle_edit_key(&app, key, mod)) {
+                    } else if (ghost_key(&app, key, mod) || (key == SDLK_TAB && !shift && placeholder_next(&app)) || handle_edit_key(&app, key, mod)) {
                         /* handled */
                     } else if ((key == SDLK_UP || (ctrl && !cmd && key == SDLK_P)) && app.focus == FOCUS_COMPOSER) {
                         edit_field_t cf = active_edit_field(&app);

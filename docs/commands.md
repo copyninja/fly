@@ -72,7 +72,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/memory [search <q> | set <key> <val> | del <key>]` — list, FTS5-search, save, or delete cross-session persistent memories (`memories` / `memories_fts`)
 - `/lsp` — list connected LSP servers configured under `[lsp] commands`
 - `/allow [remove <id>|clear]` — list what may run without asking in `ask` mode, or remove rules
-- `/templates` / `/template <name>` / `/template save <name> <text>` / `/template del <name>` — list saved prompt templates, put one in the composer, save a new one (the text can continue on the next line), or remove one. Templates with a secret in them are refused
+- `/templates` / `/template <name>` / `/template save <name> <text>` / `/template del <name>` — list saved prompt templates, put one in the composer, save a new one (the text can continue on the next line), or remove one. Write `{name}` in a template for a part to fill in: the first one is selected when you insert it, and Tab goes to the next. Templates with a secret in them are refused
 - `/guardrails` — inspect active `[guardrails]` bash deny patterns, protected paths, and secret redaction status
 - `/logs` (or `/debug`) — open the live right slide-out Debug Logs drawer (level filters, copy, clear; also under **View → Debug Logs**)
 - `/mcp [resources|read <server> <uri>|prompts|reload]` — list connected MCP (JSON-RPC 2.0 over stdio) servers & tools, inspect resources/prompts, or reload configured `[mcp]` servers (also editable in `/config`)
