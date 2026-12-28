@@ -90,6 +90,26 @@ static void buf_html_esc(fly_buf_t *b, const char *s, size_t n) {
     }
 }
 
+/* Model-authored SVG goes in as an <img>: browsers run SVG-as-image in a script-free,
+ * external-resource-free mode, so <script>, on* handlers and javascript: links cannot fire.
+ * Chart SVG from fly_viz_chart_to_svg is fly-generated with escaped labels and stays inline. */
+static void buf_svg_img(fly_buf_t *b, const char *svg, size_t len, const char *alt) {
+    static const char hex[] = "0123456789ABCDEF";
+    buf_cstr(b, "<img alt=\"");
+    buf_html_esc(b, alt, strlen(alt));
+    buf_cstr(b, "\" src=\"data:image/svg+xml,");
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)svg[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || strchr("-._~:/;=,()[]@!$*+", (char)c) != nullptr) {
+            (void)fly_buf_append_ch(b, (char)c);
+        } else {
+            char esc[4] = { '%', hex[c >> 4], hex[c & 15], '\0' };
+            buf_cstr(b, esc);
+        }
+    }
+    buf_cstr(b, "\">");
+}
+
 static void buf_json_str(fly_buf_t *b, const char *s, size_t n) {
     (void)fly_buf_append_ch(b, '"');
     for (size_t i = 0; i < n; i++) {
@@ -411,6 +431,7 @@ static void render_html(const fly_block_stream_t *bs, const fly_export_meta_t *m
         "tr:nth-child(even) td{background:#141820}"
         "details summary{cursor:pointer;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:#96a4ba}"
         ".svg-box{background:#0e1117;border:1px solid #2b3344;border-radius:8px;padding:12px;overflow-x:auto}"
+        ".svg-box img{max-width:100%;height:auto;display:block}"
         "</style></head><body><div class=\"wrap\"><header><h1>");
     buf_html_esc(b, title, strlen(title));
     buf_cstr(b, "</h1><div class=\"meta\">");
@@ -473,7 +494,7 @@ static void render_html(const fly_block_stream_t *bs, const fly_export_meta_t *m
             }
         } else if (blk->kind == FLY_BLK_SVG && blk->text && blk->len > 0) {
             buf_cstr(b, "<div class=\"svg-box\">");
-            (void)fly_buf_append(b, blk->text, blk->len);
+            buf_svg_img(b, blk->text, blk->len, blk->title[0] ? blk->title : "SVG");
             buf_cstr(b, "</div>");
         } else if (blk->kind == FLY_BLK_CODE) {
             buf_cstr(b, "<pre>");
@@ -732,7 +753,7 @@ bool fly_export_self_test(void) {
     fly_blocks_init(&bs);
     fly_blocks_push(&bs, FLY_BLK_USER, "You", "Test <script> & \"quotes\"", false);
     fly_blocks_push(&bs, FLY_BLK_CODE, "c", "int x = 1;", false);
-    fly_blocks_push(&bs, FLY_BLK_SVG, "SVG", "<svg width=\"10\" height=\"10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>", false);
+    fly_blocks_push(&bs, FLY_BLK_SVG, "SVG", "<svg width=\"10\" height=\"10\" onload=\"alert(1)\"><script>alert(2)</script><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>", false);
 
     fly_export_meta_t meta = {
         .session_id = "test1234567890",
@@ -748,7 +769,9 @@ bool fly_export_self_test(void) {
 
     char *html = nullptr; size_t html_len = 0;
     bool html_ok = fly_export_render(&bs, &meta, FLY_EXPORT_HTML, &html, &html_len) &&
-                   html && strstr(html, "&lt;script&gt;") && strstr(html, "<svg width=\"10\"");
+                   html && strstr(html, "&lt;script&gt;") && strstr(html, "data:image/svg+xml,") &&
+                   strstr(html, "%3Csvg%20width=%2210%22") && !strstr(html, "<script>alert") &&
+                   !strstr(html, "<svg width") && !strstr(html, "onload=\"alert");
     free(html);
 
     static const struct { const char *md, *html; } k_md[] = {
