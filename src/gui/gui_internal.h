@@ -416,6 +416,9 @@ typedef struct gui_app {
     /* 2x2 multi-session split grid (each quadrant supports an independent parallel worker!) */
     bool                   grid_2x2;
     int                    grid_active;
+    bool                   grid_use_worktrees;
+    char                   grid_wt_paths[4][1024];
+    char                   grid_wt_branches[4][64];
     char                   grid_sids[4][64];
     fly_block_stream_t     grid_blocks[4];
     struct {

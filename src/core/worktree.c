@@ -1,0 +1,215 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "worktree.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static int wt_run_git(char *const argv[], fly_buf_t *out_stdout, char *err_buf, size_t err_cap) {
+    int pfd[2] = { -1, -1 };
+    if (out_stdout && pipe(pfd) != 0) return -1;
+
+    char err_path[128] = { 0 };
+    int err_fd = -1;
+    if (err_buf && err_cap > 0) {
+        snprintf(err_path, sizeof(err_path), "/tmp/fly_wt_err_%ld.tmp", (long)getpid());
+        err_fd = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    }
+
+    posix_spawn_file_actions_t fa;
+    (void)posix_spawn_file_actions_init(&fa);
+    if (out_stdout) {
+        (void)posix_spawn_file_actions_addclose(&fa, pfd[0]);
+        (void)posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+        (void)posix_spawn_file_actions_addclose(&fa, pfd[1]);
+    } else {
+        (void)posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    }
+    if (err_fd >= 0) {
+        (void)posix_spawn_file_actions_adddup2(&fa, err_fd, STDERR_FILENO);
+        (void)posix_spawn_file_actions_addclose(&fa, err_fd);
+    } else {
+        (void)posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    }
+
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, "git", &fa, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (err_fd >= 0) close(err_fd);
+
+    if (out_stdout) {
+        close(pfd[1]);
+        char buf[1024];
+        for (;;) {
+            ssize_t r = read(pfd[0], buf, sizeof(buf));
+            if (r > 0) (void)fly_buf_append(out_stdout, buf, (size_t)r);
+            else if (r == 0 || errno != EINTR) break;
+        }
+        close(pfd[0]);
+    }
+
+    int status = 0;
+    if (rc == 0) {
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) { rc = -1; break; }
+        }
+    }
+    int ok = (rc == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+    if (ok != 0 && err_path[0] && err_buf && err_cap > 0) {
+        FILE *ef = fopen(err_path, "rb");
+        if (ef) {
+            size_t got = fread(err_buf, 1, err_cap - 1, ef);
+            err_buf[got] = '\0';
+            fclose(ef);
+        }
+    }
+    if (err_path[0]) (void)remove(err_path);
+    return ok;
+}
+
+static void trim_nl(fly_buf_t *b) {
+    while (b->len > 0 && (b->data[b->len - 1] == '\n' || b->data[b->len - 1] == '\r')) {
+        b->data[--b->len] = '\0';
+    }
+}
+
+static void sanitize_slot(const char *in, char out[48]) {
+    size_t n = 0;
+    for (const char *p = in ? in : "pane"; *p && n + 1 < 48; p++) {
+        char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out[n++] = c;
+        }
+    }
+    if (n == 0) { strcpy(out, "pane"); return; }
+    out[n] = '\0';
+}
+
+static void ensure_info_exclude(const char *repo_root) {
+    fly_buf_t gdir;
+    fly_buf_init(&gdir);
+    char *const argv[] = { "git", "-C", (char *)repo_root, "rev-parse", "--git-common-dir", nullptr };
+    if (wt_run_git(argv, &gdir, nullptr, 0) != 0 || gdir.len == 0) {
+        fly_buf_free(&gdir);
+        return;
+    }
+    trim_nl(&gdir);
+    char ex_path[1200];
+    if (gdir.data[0] == '/') snprintf(ex_path, sizeof(ex_path), "%s/info/exclude", gdir.data);
+    else snprintf(ex_path, sizeof(ex_path), "%s/%s/info/exclude", repo_root, gdir.data);
+    fly_buf_free(&gdir);
+
+    FILE *rf = fopen(ex_path, "rb");
+    bool found = false;
+    if (rf) {
+        char line[256];
+        while (fgets(line, sizeof(line), rf)) {
+            if (strstr(line, ".fly-worktrees") != nullptr) { found = true; break; }
+        }
+        fclose(rf);
+    }
+    if (!found) {
+        FILE *af = fopen(ex_path, "ab");
+        if (af) {
+            fputs("\n.fly-worktrees/\n", af);
+            fclose(af);
+        }
+    }
+}
+
+fly_status_t fly_worktree_create(
+    const char *repo_cwd,
+    const char *slot_label,
+    char       *out_path,
+    size_t      path_cap,
+    char       *out_branch,
+    size_t      branch_cap,
+    char       *err_buf,
+    size_t      err_cap
+) {
+    if (!repo_cwd || !repo_cwd[0] || !out_path || path_cap < 32) return FLY_ERR_INVALID_ARG;
+    out_path[0] = '\0';
+    if (out_branch && branch_cap > 0) out_branch[0] = '\0';
+
+    fly_buf_t root;
+    fly_buf_init(&root);
+    char *const rv_argv[] = { "git", "-C", (char *)repo_cwd, "rev-parse", "--show-toplevel", nullptr };
+    if (wt_run_git(rv_argv, &root, err_buf, err_cap) != 0 || root.len == 0) {
+        fly_buf_free(&root);
+        return FLY_ERR_NOT_FOUND;
+    }
+    trim_nl(&root);
+    ensure_info_exclude(root.data);
+
+    char safe[48];
+    sanitize_slot(slot_label, safe);
+
+    char wt_base[1080];
+    snprintf(wt_base, sizeof(wt_base), "%s/.fly-worktrees", root.data);
+    (void)mkdir(wt_base, 0700);
+
+    char wt_path[1152];
+    snprintf(wt_path, sizeof(wt_path), "%s/%s", wt_base, safe);
+    char branch[80];
+    snprintf(branch, sizeof(branch), "fly/%s", safe);
+
+    /* Reuse existing worktree cleanly if already present. */
+    struct stat st;
+    if (stat(wt_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        fly_buf_free(&root);
+        snprintf(out_path, path_cap, "%s", wt_path);
+        if (out_branch && branch_cap > 0) snprintf(out_branch, branch_cap, "%s", branch);
+        return FLY_OK;
+    }
+
+    char *const add_argv[] = { "git", "-C", root.data, "worktree", "add", "-B", branch, wt_path, "HEAD", nullptr };
+    int rc = wt_run_git(add_argv, nullptr, err_buf, err_cap);
+    fly_buf_free(&root);
+    if (rc != 0) return FLY_ERR_IO;
+
+    snprintf(out_path, path_cap, "%s", wt_path);
+    if (out_branch && branch_cap > 0) snprintf(out_branch, branch_cap, "%s", branch);
+    return FLY_OK;
+}
+
+fly_status_t fly_worktree_diff(const char *wt_path, fly_buf_t *out) {
+    if (!wt_path || !wt_path[0] || !out) return FLY_ERR_INVALID_ARG;
+    char *const argv[] = { "git", "-C", (char *)wt_path, "diff", "--stat", "HEAD", nullptr };
+    if (wt_run_git(argv, out, nullptr, 0) != 0) return FLY_ERR_IO;
+    char *const st_argv[] = { "git", "-C", (char *)wt_path, "status", "--short", nullptr };
+    fly_buf_t sb;
+    fly_buf_init(&sb);
+    if (wt_run_git(st_argv, &sb, nullptr, 0) == 0 && sb.len > 0) {
+        if (out->len > 0) (void)fly_buf_append_ch(out, '\n');
+        (void)fly_buf_append(out, sb.data, sb.len);
+    }
+    fly_buf_free(&sb);
+    return FLY_OK;
+}
+
+fly_status_t fly_worktree_remove(
+    const char *repo_cwd,
+    const char *wt_path,
+    const char *branch,
+    char       *err_buf,
+    size_t      err_cap
+) {
+    if (!repo_cwd || !wt_path) return FLY_ERR_INVALID_ARG;
+    char *const rm_argv[] = { "git", "-C", (char *)repo_cwd, "worktree", "remove", "--force", (char *)wt_path, nullptr };
+    int rc = wt_run_git(rm_argv, nullptr, err_buf, err_cap);
+    if (branch && branch[0]) {
+        char *const br_argv[] = { "git", "-C", (char *)repo_cwd, "branch", "-D", (char *)branch, nullptr };
+        (void)wt_run_git(br_argv, nullptr, nullptr, 0);
+    }
+    return (rc == 0) ? FLY_OK : FLY_ERR_IO;
+}

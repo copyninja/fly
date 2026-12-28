@@ -138,6 +138,20 @@ void                       fly_runtime_rebuild_system_prompt(fly_runtime_t *rt);
 void                       fly_runtime_refresh_tools(fly_runtime_t *rt);
 [[nodiscard]] fly_status_t fly_runtime_replay_session(fly_runtime_t *rt);
 [[nodiscard]] uint64_t     fly_runtime_estimate_context_tokens(const fly_runtime_t *rt);
+
+typedef struct fly_context_stats {
+    uint64_t system_tokens;
+    uint64_t project_doc_tokens;
+    uint64_t plan_memory_tokens;
+    uint64_t user_tokens;
+    uint64_t assistant_tokens;
+    uint64_t tool_tokens;
+    uint64_t image_tokens;
+    uint64_t total_tokens;
+    uint32_t context_window;
+} fly_context_stats_t;
+
+void fly_runtime_context_stats(const fly_runtime_t *rt, fly_context_stats_t *out);
 void fly_runtime_resolve_aux(
     const fly_runtime_t *rt,
     const char         **out_provider,

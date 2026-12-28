@@ -5,8 +5,11 @@
 #include "fly/runtime.h"
 #include "fly/store.h"
 
+#include "../core/checkpoint.h"
 #include "../core/hot_reload.h"
 #include "../core/rebuild.h"
+#include "../core/repomap.h"
+#include "../core/worktree.h"
 #include "gui_blocks.h"
 #include "gui_clay.h"
 #include "gui_docx.h"
@@ -657,6 +660,32 @@ int fly_gui_self_test(void) {
     printf("  docs        embedded (%zu docs, %zu chunks) + FTS5 %s\n",
            fly_docs_count(), fly_docs_chunk_count(), docs_ok ? "ok" : "FAILED");
     if (!docs_ok) failed++;
+
+    bool top3_ok = false;
+    {
+        bool ck_ok = false;
+        fly_store_t *cstore = nullptr;
+        if (fly_store_open(":memory:", &cstore) == FLY_OK && cstore) {
+            char eout[64] = { 0 }, cout[256] = { 0 }, tout[64] = { 0 };
+            bool s1 = (fly_store_checkpoint_set(cstore, "ck-s1", "ck-e1", "/tmp/proj", "0123456789abcdef0123456789abcdef01234567") == FLY_OK);
+            bool g1 = (fly_store_checkpoint_get(cstore, "ck-e1", cout, sizeof(cout), tout) == FLY_OK &&
+                       strcmp(cout, "/tmp/proj") == 0 && strncmp(tout, "0123456789", 10) == 0);
+            bool l1 = (fly_store_checkpoint_latest(cstore, "ck-s1", eout, cout, sizeof(cout), tout) == FLY_OK &&
+                       strcmp(eout, "ck-e1") == 0);
+            fly_store_close(cstore);
+            ck_ok = s1 && g1 && l1;
+        }
+        fly_context_stats_t cs = {};
+        fly_runtime_context_stats(nullptr, &cs);
+        bool cs_ok = (cs.total_tokens == 0 && cs.user_tokens == 0 && cs.tool_tokens == 0);
+        fly_buf_t rmb;
+        fly_buf_init(&rmb);
+        bool rm_ok = (fly_repomap_build("src/core", 16, 4096, &rmb) == FLY_OK && rmb.len > 0);
+        fly_buf_free(&rmb);
+        top3_ok = ck_ok && cs_ok && rm_ok;
+    }
+    printf("  top3        checkpoint SQLite + context stats + repomap %s\n", top3_ok ? "ok" : "FAILED");
+    if (!top3_ok) failed++;
 
     char tbuf[128] = { 0 };
     bool title_ok = true;
@@ -2181,6 +2210,24 @@ static bool launch_quad_worker(gui_app_t *app, int s, const char *prompt) {
                     break;
                 }
             }
+        }
+    }
+    if (app->grid_use_worktrees && app->qworkers[s].cwd[0] && strcmp(app->qworkers[s].cwd, "/") != 0) {
+        if (!app->grid_wt_paths[s][0]) {
+            char slot_lbl[16], werr[192] = "";
+            snprintf(slot_lbl, sizeof(slot_lbl), "pane-%d", s + 1);
+            if (fly_worktree_create(app->qworkers[s].cwd, slot_lbl,
+                                    app->grid_wt_paths[s], sizeof(app->grid_wt_paths[s]),
+                                    app->grid_wt_branches[s], sizeof(app->grid_wt_branches[s]),
+                                    werr, sizeof(werr)) == FLY_OK) {
+                FLY_LOGI("worktree", "Slot %d isolated on %s (%s)", s + 1,
+                         app->grid_wt_branches[s], app->grid_wt_paths[s]);
+            } else {
+                FLY_LOGW("worktree", "Slot %d worktree failed: %s", s + 1, werr);
+            }
+        }
+        if (app->grid_wt_paths[s][0]) {
+            snprintf(app->qworkers[s].cwd, sizeof(app->qworkers[s].cwd), "%s", app->grid_wt_paths[s]);
         }
     }
     free(app->qworkers[s].prompt);
@@ -4120,6 +4167,157 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         start_hot_reload(app);
         return;
     }
+    if (strcmp(raw, "/ctx") == 0 || strcmp(raw, "/context") == 0) {
+        app->show_config = false;
+        if (app->show_drawer && app->drawer_mode == 5) {
+            app->show_drawer = false;
+        } else {
+            app->show_drawer = true;
+            app->drawer_mode = 5;
+            if (app->drawer_w < 380.0f) app->drawer_w = 380.0f;
+        }
+        return;
+    }
+    if (strcmp(raw, "/map") == 0 || strncmp(raw, "/map ", 5) == 0) {
+        const char *sub = (strcmp(raw, "/map") == 0) ? "" : (raw + 5);
+        while (*sub == ' ') sub++;
+        char target[1024];
+        if (sub[0] == '/') snprintf(target, sizeof(target), "%s", sub);
+        else if (sub[0]) snprintf(target, sizeof(target), "%s/%s", app->rt->cwd, sub);
+        else snprintf(target, sizeof(target), "%s", app->rt->cwd);
+        fly_buf_t mb;
+        fly_buf_init(&mb);
+        if (fly_repomap_build(target, 128, 24000, &mb) == FLY_OK && mb.len > 0) {
+            char ttl[192];
+            snprintf(ttl, sizeof(ttl), "Repo Map (%s)", sub[0] ? sub : ".");
+            fly_blocks_push(&app->blocks, FLY_BLK_CODE, ttl, mb.data, false);
+            snprintf(app->status_msg, sizeof(app->status_msg), "Repo map: %zu bytes", mb.len);
+        } else {
+            fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Repo Map", "No supported source files found or unreadable path.", false);
+        }
+        fly_buf_free(&mb);
+        app->auto_scroll = true;
+        return;
+    }
+    if (strcmp(raw, "/rewind") == 0 || strncmp(raw, "/rewind ", 8) == 0) {
+        const char *arg = (strcmp(raw, "/rewind") == 0) ? "" : (raw + 8);
+        while (*arg == ' ') arg++;
+        bool do_apply = (strcmp(arg, "apply") == 0);
+        char e_id[64] = "", ck_cwd[1024] = "", tree_sha[64] = "";
+        if (!app->rt->store ||
+            fly_store_checkpoint_latest(app->rt->store, app->rt->session.id, e_id, ck_cwd, sizeof(ck_cwd), tree_sha) != FLY_OK) {
+            fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Rewind",
+                            "No checkpoint recorded for this session yet. Send a turn in a git workspace first.", false);
+            app->auto_scroll = true;
+            return;
+        }
+        if (!do_apply) {
+            fly_buf_t dstat;
+            fly_buf_init(&dstat);
+            (void)fly_checkpoint_diff_stat(ck_cwd, tree_sha, &dstat);
+            fly_buf_t msg;
+            fly_buf_init(&msg);
+            (void)fly_buf_append_fmt(&msg,
+                "Latest checkpoint: entry `%.12s` · tree `%.12s`\n"
+                "Workspace: `%s`\n\n%s\n\n"
+                "Run `/rewind apply` to restore workspace files (a safety snapshot is captured first).",
+                e_id, tree_sha, ck_cwd,
+                (dstat.len > 0 && dstat.data) ? dstat.data : "(workspace already matches checkpoint)");
+            fly_blocks_append_markdown(&app->blocks, msg.data ? msg.data : "");
+            fly_buf_free(&msg);
+            fly_buf_free(&dstat);
+        } else {
+            char safety[64] = "", rerr[256] = "";
+            if (fly_checkpoint_capture(ck_cwd, safety) == FLY_OK && safety[0]) {
+                char sid_safe[64];
+                snprintf(sid_safe, sizeof(sid_safe), "pre-rewind-%llu", (unsigned long long)fly_now_ms());
+                (void)fly_store_checkpoint_set(app->rt->store, app->rt->session.id, sid_safe, ck_cwd, safety);
+            }
+            if (fly_checkpoint_restore(ck_cwd, tree_sha, rerr, sizeof(rerr)) == FLY_OK) {
+                char okm[320];
+                snprintf(okm, sizeof(okm), "Restored files in `%s` to tree `%.12s` (entry `%.12s`).\nSafety snapshot saved: `%.12s`.",
+                         ck_cwd, tree_sha, e_id, safety[0] ? safety : "none");
+                fly_blocks_append_markdown(&app->blocks, okm);
+                snprintf(app->status_msg, sizeof(app->status_msg), "Rewound to %.12s", tree_sha);
+                if (app->show_drawer && app->drawer_mode == 2) refresh_workspace_changes(app);
+            } else {
+                fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Rewind Failed", rerr[0] ? rerr : "git restore failed", false);
+            }
+        }
+        app->auto_scroll = true;
+        return;
+    }
+    if (strcmp(raw, "/worktree") == 0 || strncmp(raw, "/worktree ", 10) == 0) {
+        const char *arg = (strcmp(raw, "/worktree") == 0) ? "status" : (raw + 10);
+        while (*arg == ' ') arg++;
+        if (strcmp(arg, "on") == 0) {
+            app->grid_use_worktrees = true;
+            for (int ws = 0; ws < 4; ws++) {
+                if (app->grid_sids[ws][0] && !app->grid_wt_paths[ws][0]) {
+                    char slot_lbl[16], werr[192] = "";
+                    snprintf(slot_lbl, sizeof(slot_lbl), "pane-%d", ws + 1);
+                    (void)fly_worktree_create(app->rt->cwd, slot_lbl,
+                                              app->grid_wt_paths[ws], sizeof(app->grid_wt_paths[ws]),
+                                              app->grid_wt_branches[ws], sizeof(app->grid_wt_branches[ws]),
+                                              werr, sizeof(werr));
+                }
+            }
+            snprintf(app->status_msg, sizeof(app->status_msg), "2x2 worktree isolation ON");
+        } else if (strcmp(arg, "off") == 0) {
+            app->grid_use_worktrees = false;
+            snprintf(app->status_msg, sizeof(app->status_msg), "2x2 worktree isolation OFF");
+        } else if (strcmp(arg, "clean") == 0) {
+            int removed = 0;
+            for (int ws = 0; ws < 4; ws++) {
+                if (app->grid_wt_paths[ws][0]) {
+                    char werr[192] = "";
+                    if (fly_worktree_remove(app->rt->cwd, app->grid_wt_paths[ws], app->grid_wt_branches[ws],
+                                            werr, sizeof(werr)) == FLY_OK) {
+                        removed++;
+                    }
+                    app->grid_wt_paths[ws][0] = '\0';
+                    app->grid_wt_branches[ws][0] = '\0';
+                }
+            }
+            app->grid_use_worktrees = false;
+            char cm[96];
+            snprintf(cm, sizeof(cm), "Removed %d worktree(s).", removed);
+            fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Worktrees", cm, false);
+            snprintf(app->status_msg, sizeof(app->status_msg), "%s", cm);
+        } else if (strcmp(arg, "diff") == 0) {
+            fly_buf_t out;
+            fly_buf_init(&out);
+            for (int ws = 0; ws < 4; ws++) {
+                if (!app->grid_wt_paths[ws][0]) continue;
+                fly_buf_t wd;
+                fly_buf_init(&wd);
+                (void)fly_worktree_diff(app->grid_wt_paths[ws], &wd);
+                (void)fly_buf_append_fmt(&out, "### Pane %d (`%s`)\n```diff\n%s\n```\n",
+                                         ws + 1, app->grid_wt_branches[ws],
+                                         (wd.len > 0 && wd.data) ? wd.data : "(clean)");
+                fly_buf_free(&wd);
+            }
+            fly_blocks_append_markdown(&app->blocks, out.len ? out.data : "No active worktrees.");
+            fly_buf_free(&out);
+        } else {
+            fly_buf_t out;
+            fly_buf_init(&out);
+            (void)fly_buf_append_fmt(&out, "2x2 worktree isolation: **%s**\n\n", app->grid_use_worktrees ? "ON" : "OFF");
+            bool any = false;
+            for (int ws = 0; ws < 4; ws++) {
+                if (app->grid_wt_paths[ws][0]) {
+                    any = true;
+                    (void)fly_buf_append_fmt(&out, "- Pane %d: `%s` → `%s`\n", ws + 1,
+                                             app->grid_wt_branches[ws], app->grid_wt_paths[ws]);
+                }
+            }
+            if (!any) (void)fly_buf_append_cstr(&out, "No active worktrees. Use `/worktree on`, `/worktree diff`, `/worktree off`, or `/worktree clean`.\n");
+            fly_blocks_append_markdown(&app->blocks, out.data ? out.data : "");
+            fly_buf_free(&out);
+        }
+        app->auto_scroll = true;
+        return;
+    }
     if (strcmp(raw, "/logs") == 0 || strcmp(raw, "/debug") == 0) {
         app->show_config = false;
         if (app->show_drawer && app->drawer_mode == 4) {
@@ -6031,6 +6229,10 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/fork",            "/fork",                          "Fork current session into a new branch",     "session", false },
         { "/compact",         "/compact [focus notes]",         "Compact older context into a summary",       "session", false },
         { "/stats",           "/stats",                         "Show session token, context & cost stats",   "session", false },
+        { "/ctx",             "/ctx",                           "Open visual context breakdown inspector",    "session", false },
+        { "/map",             "/map [subdir]",                  "Generate tree-sitter repo symbol outline",   "code",    false },
+        { "/rewind",          "/rewind [apply]",                "Preview or restore shadow-git checkpoint",   "git",     false },
+        { "/worktree",        "/worktree [on|off|diff|clean]",  "Isolate 2x2 panes in git worktrees",         "git",     false },
         { "/mode",            "/mode [auto|ask|readonly]",      "Set tool permission / approval mode",        "builtin", false },
         { "/title",           "/title [custom name]",           "Summarize or rename current session title",  "session", false },
         { "/theme",           "/theme [system|dark|light]",     "Switch OS-synced, dark, or light theme",     "ui",      false },
@@ -6151,6 +6353,10 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Fork Current Session",            "/fork",    "/fork" },
         { "Compact Session Context",         "/compact", "/compact" },
         { "Show Session Token & Cost Stats", "/stats",   "/stats" },
+        { "Open Context Breakdown Inspector","/ctx",     "/ctx" },
+        { "Build tree-sitter Repo Map",      "/map",     "/map" },
+        { "Rewind Checkpoint Preview",       "/rewind",  "/rewind" },
+        { "Toggle 2x2 Git Worktrees",        "/worktree", "/worktree on" },
         { "Cycle Tool Approval Mode",        "/mode",    "/mode" },
         { "Summarize Session Title (LLM)",   "/title",   "/title" },
         { "Cycle Theme (System/Dark/Light)", "/theme",   "/theme" },
@@ -7005,6 +7211,15 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                             }
                                             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                                             if (app->grid_sids[s][0]) {
+                                                CLAY({
+                                                    .id = CLAY_IDI("GridWT", (uint32_t)s),
+                                                    .layout = { .padding = { 6, 6, 2, 2 } },
+                                                    .backgroundColor = app->grid_use_worktrees ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                                                    .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                                }) {
+                                                    CLAY_TEXT(CLAY_STRING("WT"),
+                                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = app->grid_use_worktrees ? green : text_dim }));
+                                                }
                                                 CLAY({
                                                     .id = CLAY_IDI("GridMax", (uint32_t)s),
                                                     .layout = { .padding = { 5, 5, 4, 4 }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER } },
@@ -9019,6 +9234,15 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         }
+                    } else if (app.show_drawer && app.drawer_mode == 5 &&
+                               Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ArtifactDrawer")))) {
+                        if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CtxCloseBtn")))) {
+                            app.show_drawer = false;
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CtxCompactBtn")))) {
+                            submit_prompt(&app, "/compact");
+                        }
+                        dirty = true;
+                        break;
                     } else if (app.show_drawer && app.drawer_mode == 4 &&
                                Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ArtifactDrawer")))) {
                         if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("LogCloseBtn")))) {
@@ -9399,7 +9623,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ThinkPill")))) {
                         cycle_thinking(&app);
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CtxPill")))) {
-                        submit_prompt(&app, "/stats");
+                        submit_prompt(&app, "/ctx");
                     } else if (app.pending_img_count > 0 && Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("PendingImgChip"), 0))) {
                         remove_pending_img(&app, 0);
                     } else if (app.pending_img_count > 1 && Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("PendingImgChip"), 1))) {
@@ -9640,9 +9864,14 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 }
                             }
                         }
-                        /* 2x2 grid quadrant click (focus / maximize / +New) */
+                        /* 2x2 grid quadrant click (focus / worktree / maximize / +New) */
                         if (app.grid_2x2 && !app.show_favorites) {
                             for (int gs = 0; gs < 4; gs++) {
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("GridWT"), (uint32_t)gs))) {
+                                    submit_prompt(&app, app.grid_use_worktrees ? "/worktree off" : "/worktree on");
+                                    dirty = true;
+                                    break;
+                                }
                                 if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("GridMax"), (uint32_t)gs))) {
                                     if (!app.is_streaming) {
                                         grid_select_slot(&app, gs);

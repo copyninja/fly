@@ -247,7 +247,15 @@ static const char *SCHEMA_SQL =
     "  scope UNINDEXED,"
     "  key,"
     "  content"
-    ");";
+    ");"
+    "CREATE TABLE IF NOT EXISTS checkpoints ("
+    "  entry_id TEXT PRIMARY KEY,"
+    "  session_id TEXT NOT NULL,"
+    "  cwd TEXT NOT NULL,"
+    "  tree_sha TEXT NOT NULL,"
+    "  created_at_ms INTEGER NOT NULL"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_ckpt_session ON checkpoints(session_id, created_at_ms DESC);";
 
 fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store) {
     if (db_path == nullptr || out_store == nullptr) return FLY_ERR_INVALID_ARG;
@@ -1643,6 +1651,86 @@ fly_status_t fly_store_memory_search(
     *out_items = arr;
     *out_count = count;
     return FLY_OK;
+}
+
+fly_status_t fly_store_checkpoint_set(
+    fly_store_t *store,
+    const char  *session_id,
+    const char  *entry_id,
+    const char  *cwd,
+    const char  *tree_sha
+) {
+    if (!store || !session_id || !session_id[0] || !entry_id || !entry_id[0] ||
+        !cwd || !cwd[0] || !tree_sha || !tree_sha[0]) return FLY_ERR_INVALID_ARG;
+    const char *sql =
+        "INSERT INTO checkpoints (entry_id, session_id, cwd, tree_sha, created_at_ms) "
+        "VALUES (?1, ?2, ?3, ?4, ?5) "
+        "ON CONFLICT(entry_id) DO UPDATE SET cwd = excluded.cwd, tree_sha = excluded.tree_sha, "
+        "created_at_ms = excluded.created_at_ms;";
+    sqlite3_stmt *q = nullptr;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &q, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(q, 1, entry_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, session_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, cwd, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 4, tree_sha, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 5, (sqlite3_int64)fly_now_ms());
+    int rc = sqlite3_step(q);
+    sqlite3_finalize(q);
+    return (rc == SQLITE_DONE) ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_checkpoint_get(
+    fly_store_t *store,
+    const char  *entry_id,
+    char        *out_cwd,
+    size_t       cwd_cap,
+    char         out_tree[64]
+) {
+    if (!store || !entry_id || !entry_id[0]) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *q = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT cwd, tree_sha FROM checkpoints WHERE entry_id = ?1;", -1, &q, nullptr) != SQLITE_OK) {
+        return FLY_ERR_IO;
+    }
+    sqlite3_bind_text(q, 1, entry_id, -1, SQLITE_STATIC);
+    fly_status_t st = FLY_ERR_NOT_FOUND;
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        const char *c = (const char *)sqlite3_column_text(q, 0);
+        const char *t = (const char *)sqlite3_column_text(q, 1);
+        if (out_cwd && cwd_cap > 0) snprintf(out_cwd, cwd_cap, "%s", c ? c : "");
+        if (out_tree) snprintf(out_tree, 64, "%s", t ? t : "");
+        st = FLY_OK;
+    }
+    sqlite3_finalize(q);
+    return st;
+}
+
+fly_status_t fly_store_checkpoint_latest(
+    fly_store_t *store,
+    const char  *session_id,
+    char         out_entry_id[64],
+    char        *out_cwd,
+    size_t       cwd_cap,
+    char         out_tree[64]
+) {
+    if (!store || !session_id || !session_id[0]) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *q = nullptr;
+    const char *sql =
+        "SELECT entry_id, cwd, tree_sha FROM checkpoints WHERE session_id = ?1 "
+        "ORDER BY created_at_ms DESC, rowid DESC LIMIT 1;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &q, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(q, 1, session_id, -1, SQLITE_STATIC);
+    fly_status_t st = FLY_ERR_NOT_FOUND;
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        const char *e = (const char *)sqlite3_column_text(q, 0);
+        const char *c = (const char *)sqlite3_column_text(q, 1);
+        const char *t = (const char *)sqlite3_column_text(q, 2);
+        if (out_entry_id) snprintf(out_entry_id, 64, "%s", e ? e : "");
+        if (out_cwd && cwd_cap > 0) snprintf(out_cwd, cwd_cap, "%s", c ? c : "");
+        if (out_tree) snprintf(out_tree, 64, "%s", t ? t : "");
+        st = FLY_OK;
+    }
+    sqlite3_finalize(q);
+    return st;
 }
 
 fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out) {

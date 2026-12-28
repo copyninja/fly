@@ -94,6 +94,9 @@ CORE_SRCS := \
 	src/core/registry.c \
 	src/core/rebuild.c \
 	src/core/hot_reload.c \
+	src/core/checkpoint.c \
+	src/core/worktree.c \
+	src/core/repomap.c \
 	src/core/cli.c \
 	src/main.c
 
@@ -182,7 +185,7 @@ bench-bin: | $(BUILD_DIR)
 		$(STORE_SRC) $(SQLITE_SRC) bench/bench_m3.c $(FLY_LDFLAGS) -o "$(BUILD_DIR)/bench_m3"
 else
 build-only: manifest mbedtls sqlite $(MINIZ_OBJ) $(SCRIPT_LIB)
-	$(FLY_CC) $(FLY_CFLAGS) -DFLY_HAVE_MINIZ=1 -DFLY_HAVE_SCRIPT_LIBS=1 -I"$(SOURCE_ROOT)/include" -I"$(BUILD_DIR)" -I"$(SOURCE_ROOT)/vendor/miniz" -I"$(SOURCE_ROOT)/vendor/pcre2/src" -I"$(SOURCE_ROOT)/vendor/lexbor/source" -I"$(SOURCE_ROOT)/vendor/yxml" \
+	$(FLY_CC) $(FLY_CFLAGS) -DFLY_HAVE_MINIZ=1 -DFLY_HAVE_SCRIPT_LIBS=1 -I"$(SOURCE_ROOT)/include" -I"$(BUILD_DIR)" -I"$(SOURCE_ROOT)/vendor/miniz" -I"$(SOURCE_ROOT)/vendor/pcre2/src" -I"$(SOURCE_ROOT)/vendor/lexbor/source" -I"$(SOURCE_ROOT)/vendor/yxml" -I"$(SOURCE_ROOT)/vendor/tree-sitter/include" \
 		$(CORE_SRCS) $$(cat "$(BUILD_DIR)/fly_module_sources.list") \
 		"$(TLS_OBJ)" "$(MBEDTLS_LIB)" "$(STORE_OBJ)" "$(SQLITE_OBJ)" "$(SCRIPT_LIB)" $(FLY_LDFLAGS) -o "$(FLY_BIN)"
 
@@ -249,7 +252,8 @@ GUI_INCS      := -I"$(SOURCE_ROOT)/include" -I"$(BUILD_DIR)" \
                  -I"$(SOURCE_ROOT)/vendor/miniz" \
                  -I"$(SOURCE_ROOT)/vendor/pcre2/src" \
                  -I"$(SOURCE_ROOT)/vendor/lexbor/source" \
-                 -I"$(SOURCE_ROOT)/vendor/yxml"
+                 -I"$(SOURCE_ROOT)/vendor/yxml" \
+                 -I"$(SOURCE_ROOT)/vendor/tree-sitter/include"
 GUI_CFLAGS    := -std=c23 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -DFLY_HAVE_GUI=1 -DFLY_HAVE_HOT_RELOAD=1 -DFLY_HAVE_MINIZ=1 -DFLY_HAVE_SCRIPT_LIBS=1 $(GUI_INCS)
 GUI_SRCS      := src/gui/gui_fonts.c src/gui/gui_text.c src/gui/gui_gpu.c src/gui/gui_clay.c src/gui/gui_blocks.c src/gui/gui_viz.c src/gui/gui_widgets.c src/gui/gui_syntax.c src/gui/gui_icon.c src/gui/gui_svg.c src/gui/gui_img.c src/gui/gui_md.c src/gui/gui_export.c src/gui/gui_docx.c src/gui/gui_links.c src/gui/gui_tour.c src/gui/gui_git.c src/gui/gui_usage.c src/gui/gui_find.c src/gui/gui_drawer.c src/gui/gui_overlays.c src/gui/gui_bench.c src/gui/gui_main.c
 MINIZ_OBJ     := $(BUILD_DIR)/miniz.o

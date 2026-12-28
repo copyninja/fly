@@ -127,6 +127,157 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                             CLAY_TEXT(CLAY_STRING("No log entries match this filter."),
                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = text_dim }));
                         }
+                    } else if (app->drawer_mode == 5) {
+                        /* --- Context Breakdown Inspector slide-out panel --- */
+                        fly_context_stats_t cs = {};
+                        bool have_cs = (app->rt != nullptr);
+                        if (have_cs) fly_runtime_context_stats(app->rt, &cs);
+                        uint64_t win = (have_cs && cs.context_window > 0) ? (uint64_t)cs.context_window : 200000u;
+                        uint64_t tot = have_cs ? cs.total_tokens : 0u;
+                        double pct = win > 0 ? ((double)tot * 100.0 / (double)win) : 0.0;
+
+                        CLAY({
+                            .layout = {
+                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                .childGap = 6,
+                            },
+                        }) {
+                            CLAY_TEXT(CLAY_STRING("Context Inspector"),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 16, .textColor = text_hi }));
+                            char pct_b[32];
+                            snprintf(pct_b, sizeof(pct_b), "%.1f%%", pct);
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, pct_b),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = pct >= 85.0 ? red : (pct >= 65.0 ? amber : accent) }));
+                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                            CLAY({
+                                .id = CLAY_ID("CtxCompactBtn"),
+                                .layout = { .padding = { 10, 10, 4, 4 } },
+                                .backgroundColor = Clay_Hovered() ? accent_bg : card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("Compact"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
+                            }
+                            CLAY({
+                                .id = CLAY_ID("CtxCloseBtn"),
+                                .layout = { .padding = { 8, 8, 4, 4 } },
+                                .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("x"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                            }
+                        }
+
+                        char sum_b[128];
+                        snprintf(sum_b, sizeof(sum_b), "%llu / %llu est. tokens  (%llu remaining)",
+                                 (unsigned long long)tot,
+                                 (unsigned long long)win,
+                                 (unsigned long long)(win > tot ? (win - tot) : 0u));
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, sum_b),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+
+                        struct ctx_bucket {
+                            const char *label;
+                            uint64_t    tokens;
+                            Clay_Color  color;
+                        };
+                        const struct ctx_bucket buckets[7] = {
+                            { "System prompt",  cs.system_tokens,      { 120, 142, 235, 255 } },
+                            { "AGENTS.md docs", cs.project_doc_tokens, {  94, 178, 210, 255 } },
+                            { "Plan & Memory",  cs.plan_memory_tokens, { 174, 138, 224, 255 } },
+                            { "User turns",     cs.user_tokens,        accent },
+                            { "Assistant",      cs.assistant_tokens,   green },
+                            { "Tool outputs",   cs.tool_tokens,        amber },
+                            { "Images",         cs.image_tokens,       red },
+                        };
+
+                        /* Combined overview bar against context window */
+                        CLAY({
+                            .layout = {
+                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                .sizing = { CLAY_SIZING_FIXED(d_inner_w), CLAY_SIZING_FIXED(12) },
+                            },
+                            .backgroundColor = card,
+                            .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            .clip = { .horizontal = true },
+                        }) {
+                            for (int bi = 0; bi < 7; bi++) {
+                                if (buckets[bi].tokens == 0) continue;
+                                float bw = (float)((double)buckets[bi].tokens / (double)win) * d_inner_w;
+                                if (bw < 2.0f) bw = 2.0f;
+                                CLAY({
+                                    .layout = { .sizing = { CLAY_SIZING_FIXED(bw), CLAY_SIZING_FIXED(12) } },
+                                    .backgroundColor = buckets[bi].color,
+                                }) {}
+                            }
+                        }
+
+                        uint64_t denom = tot > 0 ? tot : 1u;
+                        for (int bi = 0; bi < 7; bi++) {
+                            double share = ((double)buckets[bi].tokens * 100.0) / (double)denom;
+                            float bw = (float)((double)buckets[bi].tokens / (double)denom) * (d_inner_w - 20.0f);
+                            if (buckets[bi].tokens > 0 && bw < 3.0f) bw = 3.0f;
+                            char row_r[64];
+                            snprintf(row_r, sizeof(row_r), "%llu  (%.1f%%)",
+                                     (unsigned long long)buckets[bi].tokens, share);
+                            CLAY({
+                                .layout = {
+                                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                    .padding = { 10, 10, 8, 8 },
+                                    .childGap = 5,
+                                },
+                                .backgroundColor = card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(7),
+                            }) {
+                                CLAY({
+                                    .layout = {
+                                        .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                        .childGap = 6,
+                                    },
+                                }) {
+                                    CLAY({
+                                        .layout = { .sizing = { CLAY_SIZING_FIXED(8), CLAY_SIZING_FIXED(8) } },
+                                        .backgroundColor = buckets[bi].color,
+                                        .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                    }) {}
+                                    CLAY_TEXT(str_arena_cstr(&app->sarena, buckets[bi].label),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_hi }));
+                                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                                    CLAY_TEXT(str_arena_cstr(&app->sarena, row_r),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                                }
+                                CLAY({
+                                    .layout = {
+                                        .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                        .sizing = { CLAY_SIZING_FIXED(d_inner_w - 20.0f), CLAY_SIZING_FIXED(5) },
+                                    },
+                                    .backgroundColor = bg,
+                                    .cornerRadius = CLAY_CORNER_RADIUS(3),
+                                }) {
+                                    if (bw > 0.0f) {
+                                        CLAY({
+                                            .layout = { .sizing = { CLAY_SIZING_FIXED(bw), CLAY_SIZING_FIXED(5) } },
+                                            .backgroundColor = buckets[bi].color,
+                                            .cornerRadius = CLAY_CORNER_RADIUS(3),
+                                        }) {}
+                                    }
+                                }
+                            }
+                        }
+
+                        if (pct >= 75.0) {
+                            emit_wrapped_text(app, "Tip: Context is getting full. Click Compact above or run /compact to summarize older turns.",
+                                              90, FLY_FONT_UI, 12, d_inner_w, amber);
+                        } else {
+                            emit_wrapped_text(app, "Tip: Tool outputs are usually the biggest slice. Use repo_map (/map) for compact symbol outlines.",
+                                              96, FLY_FONT_UI, 12, d_inner_w, text_dim);
+                        }
                     } else if (app->drawer_mode == 3) {
                         gui_draw_settings_page(app, th, d_inner_w);
                     } else if (app->drawer_mode == 1) {

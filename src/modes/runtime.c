@@ -5,6 +5,8 @@
 #include "fly/prompt.h"
 #include "fly/http.h"
 #include "fly/runtime.h"
+#include "../core/checkpoint.h"
+#include "../core/repomap.h"
 
 #include <fnmatch.h>
 
@@ -154,6 +156,9 @@ static fly_status_t rt_before_tool_call(
     return FLY_OK;
 }
 
+static bool lsp_open_arg_file(const fly_runtime_t *rt, const fly_json_t *args,
+                              char out_abs[1152], const char **out_lang, fly_lsp_server_t **out_srv);
+
 static fly_status_t rt_after_tool_call(
     const fly_tool_call_t     *tc,
     const fly_json_t          *args,
@@ -162,13 +167,48 @@ static fly_status_t rt_after_tool_call(
     void                      *ctx
 ) {
     fly_runtime_t *rt = (fly_runtime_t *)ctx;
-    if (rt->ext_state == nullptr) return FLY_OK;
-    fly_tool_result_event_t ev = { .tool_call = tc, .args = args, .result = result };
-    fly_status_t st = fly_host_dispatch(rt->ext_state, FLY_EV_TOOL_RESULT, &ev);
-    out->replace_is_error = ev.replace_is_error;
-    out->is_error = ev.is_error;
-    out->replace_terminate = ev.replace_terminate;
-    out->terminate = ev.terminate;
+    fly_status_t st = FLY_OK;
+    if (rt->ext_state != nullptr) {
+        fly_tool_result_event_t ev = { .tool_call = tc, .args = args, .result = result };
+        st = fly_host_dispatch(rt->ext_state, FLY_EV_TOOL_RESULT, &ev);
+        out->replace_is_error = ev.replace_is_error;
+        out->is_error = ev.is_error;
+        out->replace_terminate = ev.replace_terminate;
+        out->terminate = ev.terminate;
+    }
+    /* Auto-LSP diagnostics feedback immediately after edit/write so errors are fixed on the same turn. */
+    if (st == FLY_OK && !out->replace_content && tc && tc->name && result && !result->is_error &&
+        rt->lsp_servers_len > 0 &&
+        (strcmp(tc->name, "edit") == 0 || strcmp(tc->name, "write") == 0)) {
+        char abs_path[1152];
+        fly_lsp_server_t *srv = nullptr;
+        if (lsp_open_arg_file(rt, args, abs_path, nullptr, &srv) && srv != nullptr) {
+            fly_lsp_poll_notifications(srv, 120u);
+            const char *diag = fly_lsp_last_diagnostics(srv);
+            if (diag && diag[0] && strstr(diag, "\"diagnostics\":[{") != nullptr) {
+                fly_buf_t b;
+                fly_buf_init(&b);
+                if (result->content_len > 0 && result->content[0].kind == FLY_CONTENT_TEXT &&
+                    result->content[0].as.text.text != nullptr) {
+                    (void)fly_buf_append_cstr(&b, result->content[0].as.text.text);
+                }
+                size_t dl = strlen(diag);
+                if (dl > 1200u) dl = 1200u;
+                (void)fly_buf_append_fmt(&b, "\n\n[LSP diagnostics]\n%.*s", (int)dl, diag);
+                fly_content_block_t *blk = calloc(1, sizeof(fly_content_block_t));
+                if (blk) {
+                    blk[0].kind = FLY_CONTENT_TEXT;
+                    blk[0].as.text.text = fly_buf_detach(&b);
+                    out->replace_content = true;
+                    out->content = blk;
+                    out->content_len = 1;
+                    FLY_LOGI("lsp", "attached post-%s diagnostics for %s", tc->name, abs_path);
+                } else {
+                    fly_buf_free(&b);
+                }
+            }
+        }
+    }
     return st;
 }
 
@@ -246,6 +286,15 @@ static void rt_persist_message(fly_runtime_t *rt, const fly_message_t *msg) {
     if (fly_store_entry_append(rt->store, &e) == FLY_OK) {
         snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", e.id);
         snprintf(rt->session.leaf_id, sizeof(rt->session.leaf_id), "%s", e.id);
+        /* Silently capture a shadow-git checkpoint on each user turn for coupled file+DAG rewind. */
+        if (msg->role == FLY_ROLE_USER && !rt->opts.no_session &&
+            rt->cwd[0] != '\0' && strcmp(rt->cwd, "/") != 0) {
+            char tree_sha[64] = { 0 };
+            if (fly_checkpoint_capture(rt->cwd, tree_sha) == FLY_OK && tree_sha[0]) {
+                (void)fly_store_checkpoint_set(rt->store, rt->session.id, e.id, rt->cwd, tree_sha);
+                FLY_LOGI("ckpt", "captured %.10s for turn %.12s", tree_sha, e.id);
+            }
+        }
     }
     fly_entry_record_free(&e);
 }
@@ -619,9 +668,34 @@ static fly_status_t tool_subagent_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_
     return os;
 }
 
+static fly_status_t tool_repo_map_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx->tool_ctx;
+    if (!rt) return fly_tool_result_set_text(out, "Runtime unavailable.", true);
+    char target[1152];
+    snprintf(target, sizeof(target), "%s", rt->cwd[0] ? rt->cwd : ".");
+    const fly_json_t *jp = fly_json_obj_get(ctx->args, "path");
+    if (jp && jp->kind == FLY_JSON_STRING && jp->as.string.len > 0) {
+        char rel[1024];
+        size_t n = jp->as.string.len < sizeof(rel) - 1 ? jp->as.string.len : sizeof(rel) - 1;
+        memcpy(rel, jp->as.string.ptr, n);
+        rel[n] = '\0';
+        if (rel[0] == '/') snprintf(target, sizeof(target), "%s", rel);
+        else snprintf(target, sizeof(target), "%s/%s", rt->cwd[0] ? rt->cwd : ".", rel);
+    }
+    const fly_json_t *jm = fly_json_obj_get(ctx->args, "max_files");
+    size_t max_f = (jm && jm->kind == FLY_JSON_NUMBER && jm->as.number > 0) ? (size_t)jm->as.number : 100u;
+    if (max_f > 250u) max_f = 250u;
+    fly_buf_t b;
+    fly_buf_init(&b);
+    (void)fly_repomap_build(target, max_f, 8192u, &b);
+    fly_status_t st = fly_tool_result_set_text(out, b.data ? b.data : "", false);
+    fly_buf_free(&b);
+    return st;
+}
+
 static void rt_install_tools(fly_runtime_t *rt) {
     if (!rt || rt->opts.no_tools) return;
-    fly_agent_tool_t all[16];
+    fly_agent_tool_t all[17];
     size_t base_n = 0;
     all[base_n++] = fly_tool_read_make(&rt->tool_env);
     all[base_n++] = fly_tool_bash_make(&rt->tool_env);
@@ -633,6 +707,17 @@ static void rt_install_tools(fly_runtime_t *rt) {
     all[base_n++] = fly_tool_web_search_make(&rt->tool_env);
     all[base_n++] = fly_tool_web_fetch_make(&rt->tool_env);
     all[base_n++] = fly_tool_docs_make(&rt->tool_env);
+    all[base_n++] = (fly_agent_tool_t){
+        .name = "repo_map",
+        .label = "Repo Map",
+        .description = "Generate a compact tree-sitter symbol outline (functions, structs, classes) for the repo or a subdir.",
+        .parameters_json =
+            "{\"type\":\"object\",\"properties\":{"
+            "\"path\":{\"type\":\"string\",\"description\":\"Optional relative or absolute subdir\"},"
+            "\"max_files\":{\"type\":\"number\",\"description\":\"Max files to scan (default 100)\"}}}",
+        .execute = tool_repo_map_exec,
+        .tool_ctx = rt,
+    };
     all[base_n++] = (fly_agent_tool_t){
         .name = "plan",
         .label = "Plan",
@@ -1900,6 +1985,52 @@ fly_status_t fly_runtime_fork_before_text(
         return fly_runtime_new_session(rt, nullptr, parent_id);
     }
     return fly_runtime_fork_session(rt, nullptr, match_idx);
+}
+
+void fly_runtime_context_stats(const fly_runtime_t *rt, fly_context_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!rt) return;
+    out->context_window = rt->agent.config.model.context_window > 0 ? rt->agent.config.model.context_window : 200000u;
+
+    /* Break down system_prompt_buf sections: base vs <project_context> vs <active_plan>/<memory>. */
+    if (rt->system_prompt_buf && rt->system_prompt_buf[0]) {
+        const char *sp = rt->system_prompt_buf;
+        size_t sl = strlen(sp);
+        const char *pc = strstr(sp, "<project_context>");
+        const char *pce = pc ? strstr(pc, "</project_context>") : nullptr;
+        const char *ap = strstr(sp, "<active_plan>");
+        const char *ape = ap ? strstr(ap, "</active_plan>") : nullptr;
+        const char *mm = strstr(sp, "<memory>");
+        const char *mme = mm ? strstr(mm, "</memory>") : nullptr;
+        size_t proj_b = (pc && pce && pce > pc) ? (size_t)(pce - pc + 18) : 0;
+        size_t pm_b = ((ap && ape && ape > ap) ? (size_t)(ape - ap + 14) : 0) +
+                      ((mm && mme && mme > mm) ? (size_t)(mme - mm + 9) : 0);
+        size_t base_b = (sl > proj_b + pm_b) ? (sl - proj_b - pm_b) : 0;
+        out->system_tokens = fly_estimate_text_tokens(sp, base_b);
+        if (proj_b > 0) out->project_doc_tokens = fly_estimate_text_tokens(pc, proj_b);
+        if (pm_b > 0) out->plan_memory_tokens = (pm_b + 3u) / 4u;
+    }
+
+    for (size_t i = 0; i < rt->agent.messages_len; i++) {
+        const fly_message_t *m = &rt->agent.messages[i];
+        if (m->role == FLY_ROLE_SYSTEM) continue;
+        for (size_t c = 0; c < m->content_len; c++) {
+            const fly_content_block_t *b = &m->content[c];
+            if (b->kind == FLY_CONTENT_TEXT && b->as.text.text != nullptr) {
+                uint64_t tok = fly_estimate_text_tokens(b->as.text.text, strlen(b->as.text.text));
+                if (m->role == FLY_ROLE_USER) out->user_tokens += tok;
+                else if (m->role == FLY_ROLE_ASSISTANT) out->assistant_tokens += tok;
+                else if (m->role == FLY_ROLE_TOOL_RESULT) out->tool_tokens += tok;
+            } else if (b->kind == FLY_CONTENT_TOOL_CALL && b->as.tool_call.args_json != nullptr) {
+                out->tool_tokens += fly_estimate_text_tokens(b->as.tool_call.args_json, strlen(b->as.tool_call.args_json));
+            } else if (b->kind == FLY_CONTENT_IMAGE) {
+                out->image_tokens += 1200u;
+            }
+        }
+    }
+    out->total_tokens = out->system_tokens + out->project_doc_tokens + out->plan_memory_tokens +
+                        out->user_tokens + out->assistant_tokens + out->tool_tokens + out->image_tokens;
 }
 
 uint64_t fly_runtime_estimate_context_tokens(const fly_runtime_t *rt) {
