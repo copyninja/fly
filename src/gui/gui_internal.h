@@ -144,7 +144,7 @@ typedef struct outline_row {
 /* Control tab cache: filenames and skill paths, rebuilt only when cwd/session/tools change. */
 #define FLY_CONTROL_MAX 32
 enum { CTRL_TOOLS = 1 << 0, CTRL_AGENTS = 1 << 1, CTRL_MCP = 1 << 2, CTRL_SKILLS = 1 << 3,
-       CTRL_DEFAULTS = 1 << 4, CTRL_PROJECT = 1 << 5, CTRL_INHERITED = 1 << 6 };
+       CTRL_DEFAULTS = 1 << 4, CTRL_PROJECT = 1 << 5, CTRL_INHERITED = 1 << 6, CTRL_TEMPLATES = 1 << 7 };
 
 typedef enum : uint8_t {
     FOCUS_COMPOSER = 0,
@@ -275,6 +275,8 @@ typedef struct gui_app {
     fly_skill_entry_t     control_skills[FLY_CONTROL_MAX];
     size_t                control_skills_len;
     size_t                control_allow_project, control_allow_session, control_memory_project;
+    fly_template_record_t *control_templates; /* cached /templates list */
+    size_t                control_templates_len;
     char                  control_trust[16];
     outline_row_t        *outline;
     size_t                outline_len, outline_cap;

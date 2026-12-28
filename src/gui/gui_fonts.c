@@ -4,6 +4,9 @@
 #include <hb-ot.h>
 
 #include <ctype.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,6 +94,49 @@ static int32_t load_first_existing_weight(fly_font_set_t *fs, const char *const 
 
 static int32_t load_first_existing(fly_font_set_t *fs, const char *const *candidates, size_t count) {
     return load_first_existing_weight(fs, candidates, count, 400);
+}
+
+/* Locate bundled Noto fonts: fly.app/Contents/Resources/fonts, then <exe>/../vendor/fonts, then ./vendor/fonts. */
+static bool find_bundled_fonts_dir(char out[1024]) {
+    char exe[1024] = { 0 };
+#if defined(__APPLE__)
+    uint32_t sz = (uint32_t)sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) != 0) exe[0] = '\0';
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) exe[n] = '\0';
+#endif
+    if (exe[0]) {
+        char *sl = strrchr(exe, '/');
+        if (sl) *sl = '\0';
+        static const char *const k_rel[] = { "../Resources/fonts", "../vendor/fonts" };
+        for (size_t i = 0; i < 2; i++) {
+            char probe[1200];
+            snprintf(probe, sizeof(probe), "%s/%s/NotoSans-Regular.ttf", exe, k_rel[i]);
+            if (access(probe, R_OK) == 0) {
+                snprintf(out, 1024, "%s/%s", exe, k_rel[i]);
+                return true;
+            }
+        }
+    }
+    if (access("vendor/fonts/NotoSans-Regular.ttf", R_OK) == 0) {
+        snprintf(out, 1024, "vendor/fonts");
+        return true;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+static int32_t load_bundled_or(fly_font_set_t *fs, const char *fonts_dir, const char *file,
+                               const char *const *fallbacks, size_t count, int target_weight) {
+    if (fonts_dir && fonts_dir[0] && file && file[0]) {
+        char path[1200];
+        snprintf(path, sizeof(path), "%s/%s", fonts_dir, file);
+        const char *one[1] = { path };
+        int32_t idx = load_first_existing_weight(fs, one, 1, target_weight);
+        if (idx >= 0) return idx;
+    }
+    return load_first_existing_weight(fs, fallbacks, count, target_weight);
 }
 
 bool fly_fonts_init(fly_font_set_t *fs) {
@@ -245,9 +291,12 @@ bool fly_fonts_init(fly_font_set_t *fs) {
     };
 #endif
 
-    fs->ui_face = load_first_existing_weight(fs, k_ui, sizeof(k_ui) / sizeof(k_ui[0]), 500);
-    fs->ui_bold_face = load_first_existing_weight(fs, k_ui_bold, sizeof(k_ui_bold) / sizeof(k_ui_bold[0]), 700);
-    fs->mono_face = load_first_existing_weight(fs, k_mono, sizeof(k_mono) / sizeof(k_mono[0]), 600);
+    char fonts_dir[1024] = { 0 };
+    (void)find_bundled_fonts_dir(fonts_dir);
+
+    fs->ui_face = load_bundled_or(fs, fonts_dir, "NotoSans-Regular.ttf", k_ui, sizeof(k_ui) / sizeof(k_ui[0]), 400);
+    fs->ui_bold_face = load_bundled_or(fs, fonts_dir, "NotoSans-Bold.ttf", k_ui_bold, sizeof(k_ui_bold) / sizeof(k_ui_bold[0]), 700);
+    fs->mono_face = load_bundled_or(fs, fonts_dir, "NotoSansMono-Regular.ttf", k_mono, sizeof(k_mono) / sizeof(k_mono[0]), 400);
     if (fs->ui_face < 0) {
         fprintf(stderr, "[fly-gui] Failed to locate primary UI font\n");
         return false;
@@ -257,15 +306,15 @@ bool fly_fonts_init(fly_font_set_t *fs) {
 
     fs->script_face[FLY_SCRIPT_LATIN]      = fs->ui_face;
     fs->script_face[FLY_SCRIPT_COMMON]     = fs->ui_face;
-    fs->script_face[FLY_SCRIPT_KANNADA]    = load_first_existing(fs, k_kannada, sizeof(k_kannada) / sizeof(k_kannada[0]));
-    fs->script_face[FLY_SCRIPT_DEVANAGARI] = load_first_existing(fs, k_devanagari, sizeof(k_devanagari) / sizeof(k_devanagari[0]));
-    fs->script_face[FLY_SCRIPT_TAMIL]      = load_first_existing(fs, k_tamil, sizeof(k_tamil) / sizeof(k_tamil[0]));
-    fs->script_face[FLY_SCRIPT_TELUGU]     = load_first_existing(fs, k_telugu, sizeof(k_telugu) / sizeof(k_telugu[0]));
-    fs->script_face[FLY_SCRIPT_MALAYALAM]  = load_first_existing(fs, k_malayalam, sizeof(k_malayalam) / sizeof(k_malayalam[0]));
-    fs->script_face[FLY_SCRIPT_BENGALI]    = load_first_existing(fs, k_bengali, sizeof(k_bengali) / sizeof(k_bengali[0]));
-    fs->script_face[FLY_SCRIPT_GUJARATI]   = load_first_existing(fs, k_gujarati, sizeof(k_gujarati) / sizeof(k_gujarati[0]));
-    fs->script_face[FLY_SCRIPT_GURMUKHI]   = load_first_existing(fs, k_gurmukhi, sizeof(k_gurmukhi) / sizeof(k_gurmukhi[0]));
-    fs->script_face[FLY_SCRIPT_ODIA]       = load_first_existing(fs, k_odia, sizeof(k_odia) / sizeof(k_odia[0]));
+    fs->script_face[FLY_SCRIPT_KANNADA]    = load_bundled_or(fs, fonts_dir, "NotoSansKannada-Regular.ttf", k_kannada, sizeof(k_kannada) / sizeof(k_kannada[0]), 400);
+    fs->script_face[FLY_SCRIPT_DEVANAGARI] = load_bundled_or(fs, fonts_dir, "NotoSansDevanagari-Regular.ttf", k_devanagari, sizeof(k_devanagari) / sizeof(k_devanagari[0]), 400);
+    fs->script_face[FLY_SCRIPT_TAMIL]      = load_bundled_or(fs, fonts_dir, "NotoSansTamil-Regular.ttf", k_tamil, sizeof(k_tamil) / sizeof(k_tamil[0]), 400);
+    fs->script_face[FLY_SCRIPT_TELUGU]     = load_bundled_or(fs, fonts_dir, "NotoSansTelugu-Regular.ttf", k_telugu, sizeof(k_telugu) / sizeof(k_telugu[0]), 400);
+    fs->script_face[FLY_SCRIPT_MALAYALAM]  = load_bundled_or(fs, fonts_dir, "NotoSansMalayalam-Regular.ttf", k_malayalam, sizeof(k_malayalam) / sizeof(k_malayalam[0]), 400);
+    fs->script_face[FLY_SCRIPT_BENGALI]    = load_bundled_or(fs, fonts_dir, "NotoSansBengali-Regular.ttf", k_bengali, sizeof(k_bengali) / sizeof(k_bengali[0]), 400);
+    fs->script_face[FLY_SCRIPT_GUJARATI]   = load_bundled_or(fs, fonts_dir, "NotoSansGujarati-Regular.ttf", k_gujarati, sizeof(k_gujarati) / sizeof(k_gujarati[0]), 400);
+    fs->script_face[FLY_SCRIPT_GURMUKHI]   = load_bundled_or(fs, fonts_dir, "NotoSansGurmukhi-Regular.ttf", k_gurmukhi, sizeof(k_gurmukhi) / sizeof(k_gurmukhi[0]), 400);
+    fs->script_face[FLY_SCRIPT_ODIA]       = load_bundled_or(fs, fonts_dir, "NotoSansOriya-Regular.ttf", k_odia, sizeof(k_odia) / sizeof(k_odia[0]), 400);
     /* Only for characters no face above has; tried in this order. */
     (void)load_first_existing(fs, k_symbols, sizeof(k_symbols) / sizeof(k_symbols[0]));
     (void)load_first_existing(fs, k_wide, sizeof(k_wide) / sizeof(k_wide[0]));

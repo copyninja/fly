@@ -424,6 +424,21 @@ static void test_allow(void) {
     int64_t id = n == 1 ? rows[0].id : -1;
     fly_allow_rule_array_free(rows, n);
     CHECK(fly_store_allow_remove(store, id) == FLY_OK && fly_store_allow_remove(store, id) == FLY_ERR_NOT_FOUND);
+    char *tbody = nullptr;
+    CHECK(fly_store_template_add(store, "review", "Review this diff:\n- bugs\n- tests") == FLY_OK);
+    CHECK(fly_store_template_add(store, "review", "Review it again") == FLY_OK); /* same name replaces */
+    CHECK(fly_store_template_add(store, "bad name", "x") != FLY_OK && fly_store_template_add(store, "leak", "curl -u bob:hunter2 https://x.io") != FLY_OK);
+    CHECK(fly_store_template_get(store, "review", &tbody) == FLY_OK && tbody != nullptr && strcmp(tbody, "Review it again") == 0);
+    free(tbody);
+    tbody = nullptr;
+    fly_template_record_t *trows = nullptr;
+    size_t tn = 0;
+    CHECK(fly_store_template_list(store, &trows, &tn) == FLY_OK && tn == 1 && strcmp(trows[0].name, "review") == 0);
+    fly_template_array_free(trows, tn);
+    CHECK(fly_store_template_get(store, "leak", &tbody) == FLY_ERR_NOT_FOUND && tbody == nullptr);
+    CHECK(fly_store_template_del(store, "review") == FLY_OK && fly_store_template_del(store, "review") == FLY_ERR_NOT_FOUND);
+    CHECK(fly_store_backup_db(store, "/tmp/fly_m3_backup_test.db") == FLY_OK);
+    (void)remove("/tmp/fly_m3_backup_test.db");
     fly_store_close(store);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", root);
     (void)system(cmd);

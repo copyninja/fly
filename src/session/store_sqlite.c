@@ -277,6 +277,13 @@ static const char *SCHEMA_SQL =
     "CREATE TRIGGER IF NOT EXISTS allow_rules_session_gone AFTER DELETE ON sessions BEGIN "
     "  DELETE FROM allow_rules WHERE session_id = old.id; "
     "END;";
+/* Kept out of SCHEMA_SQL: concatenated literals hit the 4095-char limit toolchains enforce. */
+static const char *TEMPLATE_SCHEMA_SQL =
+    "CREATE TABLE IF NOT EXISTS prompt_templates ("
+    "  name TEXT PRIMARY KEY,"
+    "  body TEXT NOT NULL,"
+    "  updated_at_ms INTEGER NOT NULL"
+    ");";
 
 static bool fts_is_old(sqlite3 *db) {
     sqlite3_stmt *st = nullptr;
@@ -314,7 +321,7 @@ fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store) {
     }
 
     char *err = nullptr;
-    if (sqlite3_exec(db, SCHEMA_SQL, nullptr, nullptr, &err) != SQLITE_OK) {
+    if (sqlite3_exec(db, SCHEMA_SQL, nullptr, nullptr, &err) != SQLITE_OK || sqlite3_exec(db, TEMPLATE_SCHEMA_SQL, nullptr, nullptr, &err) != SQLITE_OK) {
         fprintf(stderr, "fly_store: schema init failed: %s\n", err != nullptr ? err : sqlite3_errmsg(db));
         sqlite3_free(err);
         sqlite3_close(db);
@@ -1437,6 +1444,112 @@ fly_status_t fly_store_allow_remove(fly_store_t *store, int64_t id) {
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) return FLY_ERR_IO;
     return sqlite3_changes(store->db) > 0 ? FLY_OK : FLY_ERR_NOT_FOUND;
+}
+
+void fly_template_array_free(fly_template_record_t *items, size_t count) {
+    for (size_t i = 0; items != nullptr && i < count; ++i) free(items[i].body);
+    free(items);
+}
+
+static bool template_name_ok(const char *name) {
+    size_t n = name != nullptr ? strlen(name) : 0;
+    if (n == 0 || n >= 128) return false;
+    for (size_t i = 0; i < n; i++) if ((unsigned char)name[i] <= ' ' || name[i] == 0x7f) return false;
+    return true;
+}
+
+fly_status_t fly_store_template_add(fly_store_t *store, const char *name, const char *body) {
+    if (store == nullptr || !template_name_ok(name) || body == nullptr || body[0] == '\0' || strlen(body) > 32000) return FLY_ERR_INVALID_ARG;
+    char *clean = fly_store_redact(store, body);
+    bool same = clean != nullptr && strcmp(clean, body) == 0;
+    free(clean);
+    if (!same) return FLY_ERR_INVALID_ARG; /* never store a secret, even filtered: the rule would not read back the same */
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "INSERT INTO prompt_templates(name, body, updated_at_ms) VALUES (?1, ?2, ?3) "
+                      "ON CONFLICT(name) DO UPDATE SET body = excluded.body, updated_at_ms = excluded.updated_at_ms;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, body, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)fly_now_ms());
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_template_get(fly_store_t *store, const char *name, char **out_body) {
+    if (store == nullptr || !template_name_ok(name) || out_body == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_body = nullptr;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT body FROM prompt_templates WHERE name = ?1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    const unsigned char *v = rc == SQLITE_ROW ? sqlite3_column_text(st, 0) : nullptr;
+    fly_status_t rs = rc == SQLITE_ROW ? FLY_OK : FLY_ERR_NOT_FOUND;
+    if (v != nullptr) *out_body = fly_heap_strdup((const char *)v);
+    sqlite3_finalize(st);
+    return *out_body != nullptr || rs != FLY_OK ? rs : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_template_list(fly_store_t *store, fly_template_record_t **out_items, size_t *out_count) {
+    if (store == nullptr || out_items == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_items = nullptr;
+    *out_count = 0;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT name, body, updated_at_ms FROM prompt_templates ORDER BY name;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    fly_template_record_t *items = nullptr;
+    size_t n = 0;
+    int rc;
+    bool ok = true;
+    while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        fly_template_record_t *grown = realloc(items, (n + 1) * sizeof(*items));
+        if (grown == nullptr) { ok = false; break; }
+        items = grown;
+        fly_template_record_t *r = &items[n];
+        const unsigned char *nm = sqlite3_column_text(st, 0), *bd = sqlite3_column_text(st, 1);
+        snprintf(r->name, sizeof(r->name), "%s", nm != nullptr ? (const char *)nm : "");
+        r->body = fly_heap_strdup(bd != nullptr ? (const char *)bd : "");
+        r->updated_at_ms = (uint64_t)sqlite3_column_int64(st, 2);
+        ok = r->body != nullptr;
+        n++;
+    }
+    ok = ok && rc == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!ok) {
+        fly_template_array_free(items, n);
+        return FLY_ERR_IO;
+    }
+    *out_items = items;
+    *out_count = n;
+    return FLY_OK;
+}
+
+fly_status_t fly_store_template_del(fly_store_t *store, const char *name) {
+    if (store == nullptr || !template_name_ok(name)) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM prompt_templates WHERE name = ?1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return FLY_ERR_IO;
+    return sqlite3_changes(store->db) > 0 ? FLY_OK : FLY_ERR_NOT_FOUND;
+}
+
+fly_status_t fly_store_backup_db(fly_store_t *store, const char *dest_path) {
+    if (store == nullptr || dest_path == nullptr || dest_path[0] == '\0') return FLY_ERR_INVALID_ARG;
+    sqlite3 *dest = nullptr;
+    if (sqlite3_open_v2(dest_path, &dest, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+        if (dest != nullptr) sqlite3_close(dest);
+        return FLY_ERR_IO;
+    }
+    sqlite3_backup *bk = sqlite3_backup_init(dest, "main", store->db, "main");
+    int rc = bk != nullptr ? sqlite3_backup_step(bk, -1) : SQLITE_ERROR;
+    if (bk != nullptr) sqlite3_backup_finish(bk);
+    sqlite3_close(dest);
+    if (rc != SQLITE_DONE) {
+        (void)remove(dest_path);
+        return FLY_ERR_IO;
+    }
+    return FLY_OK;
 }
 
 void fly_favorite_record_array_free(fly_favorite_record_t *items, size_t count) {

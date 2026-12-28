@@ -4000,6 +4000,7 @@ static bool dispatch_mini_app_action(gui_app_t *app, fly_widget_tree_t **tree_sl
 }
 
 static bool set_tool_mode(gui_app_t *app, const char *mode);
+static void template_insert(gui_app_t *app, const char *body);
 static void composer_submit(gui_app_t *app);
 
 /* Restore `tree`, keeping a snapshot of the current files so it can be undone. */
@@ -4397,6 +4398,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             "| `/history [clear]` | Search what you typed before, or erase it |\n"
             "| `/guardrails` | Inspect active bash/path/secret guardrail rules |\n"
             "| `/allow [remove <id>\\|clear]` | What may run without asking in `ask` mode |\n"
+            "| `/templates [save <name> <text>\\|del <name>]` | Saved prompt templates; `/template <name>` inserts one |\n"
             "| `/skills` / `/trust [allow\\|deny]` | Multi-harness `SKILL.md` skills / project trust |\n"
             "| `/docs [search <q>]` | Search embedded documentation offline |\n"
             "| `/viz` `/widget` `/charts` `/graph` `/table` | Insert native GPU charts, DAG, widgets & tables |\n"
@@ -5014,6 +5016,77 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
     }
     if (strcmp(raw, "/allow") == 0 || strncmp(raw, "/allow ", 7) == 0) {
         run_allow_command(app, raw + 6);
+        return;
+    }
+    if (strcmp(raw, "/templates") == 0) {
+        fly_buf_t tb;
+        fly_buf_init(&tb);
+        fly_template_record_t *items = nullptr;
+        size_t n = 0;
+        if (app->rt->store == nullptr || fly_store_template_list(app->rt->store, &items, &n) != FLY_OK) {
+            (void)fly_buf_append_cstr(&tb, "Templates need the history database, which is not open.");
+        } else if (n == 0) {
+            (void)fly_buf_append_cstr(&tb, "No templates yet.\n\nSave one with `/template save <name> <text>` (the text can continue on the next line), put one in the composer with `/template <name>`, or remove one with `/template del <name>`.");
+        } else {
+            (void)fly_buf_append_cstr(&tb, "Click a name in the sidebar's Control tab, or use `/template <name>`.\n\n");
+            for (size_t i = 0; i < n; i++) {
+                char first[96];
+                size_t fl = items[i].body ? strcspn(items[i].body, "\n") : 0;
+                if (fl >= sizeof(first)) fl = sizeof(first) - 1;
+                memcpy(first, items[i].body ? items[i].body : "", fl);
+                first[fl] = '\0';
+                (void)fly_buf_append_fmt(&tb, "- **%s** — %s%s\n", items[i].name, first, items[i].body && strcspn(items[i].body, "\n") > fl ? "..." : "");
+            }
+            (void)fly_buf_append_cstr(&tb, "\nRemove one with `/template del <name>`.");
+        }
+        fly_template_array_free(items, n);
+        fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Prompt templates", tb.data ? tb.data : "", false);
+        fly_buf_free(&tb);
+        app->auto_scroll = true;
+        return;
+    }
+    if (strncmp(raw, "/template ", 10) == 0) {
+        const char *arg = raw + 10;
+        while (*arg == ' ') arg++;
+        if (app->rt->store == nullptr) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "Templates need the history database, which is not open");
+            return;
+        }
+        const char *name = arg;
+        bool save = strncmp(arg, "save ", 5) == 0, del = strncmp(arg, "del ", 4) == 0;
+        if (save) name += 5;
+        else if (del) name += 4;
+        while (*name == ' ') name++;
+        const char *end = name;
+        while (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\n' && *end != '\r') end++;
+        char nbuf[128];
+        size_t nl = (size_t)(end - name);
+        if (nl == 0 || nl >= sizeof(nbuf)) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "Use /template save <name> <text>, /template <name> or /template del <name>");
+            return;
+        }
+        memcpy(nbuf, name, nl);
+        nbuf[nl] = '\0';
+        app->control_key_cwd[0] = '\0'; /* the Control tab list is cached */
+        if (save) {
+            const char *body = end;
+            while (*body == ' ' || *body == '\t' || *body == '\n' || *body == '\r') body++;
+            fly_status_t rs = *body != '\0' ? fly_store_template_add(app->rt->store, nbuf, body) : FLY_ERR_INVALID_ARG;
+            snprintf(app->status_msg, sizeof(app->status_msg), "%s", rs == FLY_OK ? "Template saved" : rs == FLY_ERR_INVALID_ARG ? "Not saved: one-word name and text, with no secrets" : "Could not save the template");
+        } else if (del) {
+            fly_status_t rs = fly_store_template_del(app->rt->store, nbuf);
+            snprintf(app->status_msg, sizeof(app->status_msg), "%s", rs == FLY_OK ? "Template removed" : rs == FLY_ERR_NOT_FOUND ? "No such template" : "Could not remove it");
+        } else {
+            char *body = nullptr;
+            if (fly_store_template_get(app->rt->store, nbuf, &body) == FLY_OK && body != nullptr) {
+                template_insert(app, body);
+                app->submit_rejected = true; /* composer_send would clear the inserted text */
+                snprintf(app->status_msg, sizeof(app->status_msg), "Template %s is in the composer — edit it, then Enter", nbuf);
+                free(body);
+            } else {
+                snprintf(app->status_msg, sizeof(app->status_msg), "No template %s — see /templates", nbuf);
+            }
+        }
         return;
     }
     if (strcmp(raw, "/trust") == 0 || strncmp(raw, "/trust ", 7) == 0) {
@@ -7636,6 +7709,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/lsp",             "/lsp",                           "Show connected LSP servers & status",        "code",    false },
         { "/guardrails",      "/guardrails",                    "Show active bash/path/secret guardrails",    "safety",  false },
         { "/allow",           "/allow [remove <id>|clear]",     "Commands that may run without asking",       "safety",  false },
+        { "/templates",       "/templates [save <name> <text>|del <name>]", "Saved prompt templates",         "chat",    false },
         { "/logs",            "/logs",                          "Open live slide-out Debug Logs drawer",      "debug",   false },
         { "/reload",          "/reload",                        "Rebuild, self-test & hot-restart fly",       "dev",     false },
         { "/hot",             "/hot [ext/mod.c]",               "Flicker-free .dylib module hot reload",      "dev",     false },
@@ -7847,6 +7921,7 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Language servers",                "/lsp",     "/lsp" },
         { "Project trust",                   "/trust",   "/trust" },
         { "Commands that run without asking", "/allow",     "/allow" },
+        { "Prompt templates",                "/templates", "/templates" },
         { "Guardrail rules",                 "/guardrails", "/guardrails" },
         { "Debug logs",                      "/logs",    "/logs" },
         { "Tour",                            "/tour",    "/tour" },
@@ -8451,6 +8526,73 @@ static Clay_String fit_text(gui_app_t *app, const char *text, uint16_t font, uin
 
 enum { CACT_ALLOW, CACT_GUARDRAILS, CACT_MCP, CACT_SKILLS, CACT_CONFIG, CACT_MODE, CACT_TRUST, CACT_CWD, CACT_COUNT };
 
+static void template_insert(gui_app_t *app, const char *body) {
+    if (app == nullptr || body == nullptr) return;
+    snprintf(app->input_buf, sizeof(app->input_buf), "%s", body);
+    app->input_len = strlen(app->input_buf);
+    app->input_caret = app->input_len;
+    input_sel_clear(app);
+    app->history.cursor = (int)app->history.count;
+    app->ghost[0] = app->ghost_for[0] = '\0';
+    app->focus = FOCUS_COMPOSER;
+}
+
+/* One click: a timestamped copy of the database and config under ~/.fly/backups/. */
+static void control_backup_now(gui_app_t *app) {
+    fly_runtime_t *rt = app->rt;
+    if (rt == nullptr || rt->store == nullptr || rt->db_path[0] == '\0' || strcmp(rt->db_path, ":memory:") == 0) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Backup needs the real history database");
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (home == nullptr || home[0] == '\0') {
+        snprintf(app->status_msg, sizeof(app->status_msg), "No home folder, so nowhere to back up to");
+        return;
+    }
+    char nested[1200], base[1200], dir[1300], dest[1400];
+    snprintf(nested, sizeof(nested), "%s/.fly", home);
+    (void)mkdir(nested, 0700);
+    snprintf(base, sizeof(base), "%s/backups", nested);
+    (void)mkdir(base, 0700);
+    time_t sec = time(nullptr);
+    struct tm tm;
+    localtime_r(&sec, &tm);
+    char ts[32];
+    strftime(ts, sizeof(ts), "%Y%m%d-%H%M%S", &tm);
+    dir[0] = '\0';
+    for (int suffix = 1; suffix < 100; suffix++) {
+        if (suffix == 1) snprintf(dir, sizeof(dir), "%s/%s", base, ts);
+        else snprintf(dir, sizeof(dir), "%s/%s-%d", base, ts, suffix);
+        if (mkdir(dir, 0700) == 0) break;
+        dir[0] = '\0';
+    }
+    if (dir[0] == '\0') {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Could not create a backup folder");
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/fly.db", dir);
+    if (fly_store_backup_db(rt->store, dest) != FLY_OK) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Backup failed while copying the database");
+        return;
+    }
+    bool cfg_ok = false;
+    char src[1300], dst[1400];
+    snprintf(src, sizeof(src), "%s/config.toml", nested);
+    snprintf(dst, sizeof(dst), "%s/config.toml", dir);
+    FILE *in = fopen(src, "rb"), *out = in != nullptr ? fopen(dst, "wb") : nullptr;
+    if (in != nullptr && out != nullptr) {
+        char buf[8192];
+        size_t got;
+        cfg_ok = true;
+        while ((got = fread(buf, 1, sizeof(buf), in)) > 0) {
+            if (fwrite(buf, 1, got, out) != got) cfg_ok = false;
+        }
+    }
+    if (in != nullptr) fclose(in);
+    if (out != nullptr) fclose(out);
+    snprintf(app->status_msg, sizeof(app->status_msg), "Backed up to %s%s", dir, cfg_ok ? " (database and config.toml)" : " (database only)");
+}
+
 static void control_rebuild(gui_app_t *app) {
     fly_runtime_t *rt = app->rt;
     if (rt == nullptr) return;
@@ -8514,6 +8656,10 @@ static void control_rebuild(gui_app_t *app) {
         size_t cnt = 0;
         if (fly_store_memory_list(rt->store, scope, 128, &items, &cnt) == FLY_OK) app->control_memory_project = cnt;
         fly_memory_record_array_free(items, cnt);
+        fly_template_array_free(app->control_templates, app->control_templates_len);
+        app->control_templates = nullptr;
+        app->control_templates_len = 0;
+        (void)fly_store_template_list(rt->store, &app->control_templates, &app->control_templates_len);
     }
 }
 
@@ -8657,6 +8803,33 @@ static void emit_control(gui_app_t *app, float w) {
             }
             control_action(app, CACT_SKILLS, "List  /skills");
         }
+        snprintf(num, sizeof(num), "%zu", app->control_templates_len);
+        control_head(app, 7, CTRL_TEMPLATES, "Prompt templates", num);
+        if ((app->control_open & CTRL_TEMPLATES) != 0) {
+            if (app->control_templates_len == 0) {
+                control_line(app, w, "No templates yet. Save one with /template save <name> <text>.", false, th->text_dim);
+            }
+            for (size_t i = 0; i < app->control_templates_len; i++) {
+                const fly_template_record_t *tp = &app->control_templates[i];
+                CLAY({
+                    .id = CLAY_IDI("ControlTpl", (uint32_t)i),
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(24) }, .padding = { 26, 10, 0, 0 },
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                    .backgroundColor = Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                    .cornerRadius = CLAY_CORNER_RADIUS(5),
+                }) {
+                    CLAY_TEXT(fit_text(app, tp->name, FLY_FONT_UI_BOLD, 12, w - 36.0f, false),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 12, .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->accent }));
+                }
+                char first[128];
+                size_t fl = tp->body ? strcspn(tp->body, "\n") : 0;
+                if (fl >= sizeof(first)) fl = sizeof(first) - 1;
+                memcpy(first, tp->body ? tp->body : "", fl);
+                first[fl] = '\0';
+                control_line(app, w, first, true, th->text_dim);
+            }
+            control_line(app, w, "Click a name to put it in the composer. /templates lists them all.", false, th->text_dim);
+        }
         control_head(app, 4, CTRL_DEFAULTS, "Session defaults", mode_word);
         if ((app->control_open & CTRL_DEFAULTS) != 0) {
             snprintf(line, sizeof(line), "Model: %s / %s", rt->provider_buf, rt->model_buf);
@@ -8716,13 +8889,29 @@ static void emit_control(gui_app_t *app, float w) {
             snprintf(line, sizeof(line), "Allow rules: %zu in this folder, %zu in this session only", app->control_allow_project, app->control_allow_session);
             control_line(app, w, line, false, th->text_dim);
         }
+        CLAY({
+            .id = CLAY_IDI("ControlRow", 8),
+            .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .padding = { 8, 8, 0, 0 },
+                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 6 },
+            .backgroundColor = Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 },
+            .cornerRadius = CLAY_CORNER_RADIUS(5),
+        }) {
+            CLAY_TEXT(CLAY_STRING("Backup"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = th->text_hi }));
+            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+            CLAY_TEXT(CLAY_STRING("now"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = th->text_dim }));
+        }
+        control_line(app, w, "Copies the database and config.toml to ~/.fly/backups/<time>/.", false, th->text_dim);
     }
 }
 
 static bool control_click(gui_app_t *app) {
     if (!app->show_sidebar || app->sidebar_tab != 1) return false;
-    static const uint32_t k_bits[7] = { CTRL_TOOLS, CTRL_AGENTS, CTRL_MCP, CTRL_SKILLS, CTRL_DEFAULTS, CTRL_PROJECT, CTRL_INHERITED };
-    for (size_t i = 0; i < 7; i++) {
+    if (Clay_PointerOver(CLAY_IDI("ControlRow", 8))) {
+        control_backup_now(app);
+        return true;
+    }
+    static const uint32_t k_bits[8] = { CTRL_TOOLS, CTRL_AGENTS, CTRL_MCP, CTRL_SKILLS, CTRL_DEFAULTS, CTRL_PROJECT, CTRL_INHERITED, CTRL_TEMPLATES };
+    for (size_t i = 0; i < 8; i++) {
         if (!Clay_PointerOver(CLAY_IDI("ControlRow", (uint32_t)i))) continue;
         app->control_open ^= k_bits[i];
         return true;
@@ -8735,6 +8924,12 @@ static bool control_click(gui_app_t *app) {
     for (size_t i = 0; i < app->control_skills_len; i++) {
         if (!Clay_PointerOver(CLAY_IDI("ControlSkill", (uint32_t)i))) continue;
         snprintf(app->status_msg, sizeof(app->status_msg), "%s %s", fly_link_open(app->control_skills[i].path, false) ? "Opened" : "Could not open", app->control_skills[i].path);
+        return true;
+    }
+    for (size_t i = 0; i < app->control_templates_len; i++) {
+        if (!Clay_PointerOver(CLAY_IDI("ControlTpl", (uint32_t)i))) continue;
+        template_insert(app, app->control_templates[i].body);
+        snprintf(app->status_msg, sizeof(app->status_msg), "Template %s is in the composer — edit it, then Enter", app->control_templates[i].name);
         return true;
     }
     for (int a = 0; a < CACT_COUNT; a++) {
@@ -10994,6 +11189,8 @@ static bool selftest_window(void) {
         bool ctl_ok = Clay_GetElementData(CLAY_ID("ControlList")).found &&
                       Clay_GetElementData(CLAY_IDI("ControlRow", 0)).found &&
                       Clay_GetElementData(CLAY_IDI("ControlRow", 6)).found &&
+                      Clay_GetElementData(CLAY_IDI("ControlRow", 7)).found &&
+                      Clay_GetElementData(CLAY_IDI("ControlRow", 8)).found &&
                       Clay_GetElementData(CLAY_ID("SidebarTabControl")).found &&
                       strcmp(app->control_key_cwd, rt.cwd) == 0;
         if (!ctl_ok) printf("  window      control tab FAILED\n");

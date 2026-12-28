@@ -372,6 +372,22 @@ void fly_allow_rule_array_free(fly_allow_rule_t *rules, size_t count);
 /* id 0 = remove all. FLY_ERR_NOT_FOUND when nothing was removed. */
 [[nodiscard]] fly_status_t fly_store_allow_remove(fly_store_t *store, int64_t id);
 
+/* Saved prompt texts the user can re-insert into the composer (/templates, Control tab). */
+typedef struct fly_template_record {
+    char     name[128];
+    char    *body;
+    uint64_t updated_at_ms;
+} fly_template_record_t;
+
+void fly_template_array_free(fly_template_record_t *items, size_t count);
+/* Upserts by name. Refuses a body holding a secret, like allow rules. */
+[[nodiscard]] fly_status_t fly_store_template_add(fly_store_t *store, const char *name, const char *body);
+[[nodiscard]] fly_status_t fly_store_template_get(fly_store_t *store, const char *name, char **out_body);
+[[nodiscard]] fly_status_t fly_store_template_list(fly_store_t *store, fly_template_record_t **out_items, size_t *out_count);
+[[nodiscard]] fly_status_t fly_store_template_del(fly_store_t *store, const char *name);
+/* A consistent copy of the whole database at dest_path (its folder must exist). */
+[[nodiscard]] fly_status_t fly_store_backup_db(fly_store_t *store, const char *dest_path);
+
 /* Explicit JSONL export for human inspection / interoperability. */
 [[nodiscard]] fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out);
 
