@@ -50,6 +50,10 @@ typedef struct fly_ui_block {
     size_t           cap;
     void            *viz_data;     /* optional owned fly_viz_{chart,graph,table}_t */
     void           (*viz_free)(void *);
+    uint32_t         dur_ms;       /* tools: how long it took, 0 for reloaded sessions */
+    uint32_t         group_n;      /* first of several finished tools in a row: how many (rebuilt every frame) */
+    bool             group_open;
+    bool             folded;       /* inside a closed group, so not drawn */
     float            lay_h;        /* last laid-out height, or an estimate until it has been on screen; 0 = unknown */
     bool             lay_drawn;    /* laid out this frame, so lay_h can be refreshed */
 } fly_ui_block_t;

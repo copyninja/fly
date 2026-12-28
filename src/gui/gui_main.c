@@ -7293,6 +7293,77 @@ static bool scrolled_to_bottom(Clay_ScrollContainerData sc) {
  * Without this every key press costs time in proportion to the length of the session. */
 #define STREAM_GAP 4.0f
 
+static float block_h(const fly_ui_block_t *b) { return b->folded ? 0.0f : b->lay_h + STREAM_GAP; }
+
+/* Finished tools in a row, and any thinking between them, show as one line until opened. */
+static size_t tool_run(const gui_app_t *app, size_t at, uint32_t *n) {
+    size_t last = at;
+    *n = 0;
+    for (size_t k = at; k < app->blocks.count && (k == at || k != app->stream_clear_at); k++) {
+        const fly_ui_block_t *b = &app->blocks.items[k];
+        if (b->kind == FLY_BLK_TOOL && !b->is_running) { last = k; ++*n; }
+        else if (b->kind != FLY_BLK_THINKING) break;
+    }
+    return last;
+}
+
+static void tool_groups(gui_app_t *app) {
+    fly_ui_block_t *it = app->blocks.items;
+    for (size_t i = 0; i < app->blocks.count; i++) {
+        it[i].folded = false;
+        it[i].group_n = 0;
+        if (it[i].kind != FLY_BLK_TOOL || it[i].is_running) continue;
+        uint32_t n = 0;
+        size_t last = tool_run(app, i, &n);
+        if (n < 2) continue;
+        /* Never hide an opened tool or the block being jumped to. */
+        for (size_t k = i; k <= last; k++) {
+            if ((it[k].kind == FLY_BLK_TOOL && !it[k].collapsed) || (app->scroll_to_block_id != 0 && it[k].id == app->scroll_to_block_id)) it[i].group_open = true;
+        }
+        it[i].group_n = n;
+        for (size_t k = i + 1; k <= last; k++) {
+            it[k].folded = !it[i].group_open;
+            it[k].group_n = 0;
+        }
+        i = last;
+    }
+}
+
+static void tool_group_toggle(gui_app_t *app, size_t at) {
+    fly_ui_block_t *it = app->blocks.items;
+    uint32_t n = 0;
+    size_t last = tool_run(app, at, &n);
+    it[at].group_open = !it[at].group_open;
+    for (size_t k = at; !it[at].group_open && k <= last; k++) if (it[k].kind == FLY_BLK_TOOL) it[k].collapsed = true;
+}
+
+static void emit_group_row(gui_app_t *app, size_t at) {
+    const fly_ui_block_t *it = app->blocks.items;
+    uint32_t n = 0, bad = 0;
+    uint64_t ms = 0;
+    size_t last = tool_run(app, at, &n);
+    for (size_t k = at; k <= last; k++) {
+        if (it[k].kind != FLY_BLK_TOOL) continue;
+        bad += it[k].is_error;
+        ms += it[k].dur_ms;
+    }
+    char l[64], f[32];
+    int w = snprintf(l, sizeof(l), "Ran %u tools", n);
+    if (ms >= 60000u) snprintf(l + w, sizeof(l) - (size_t)w, " · %llum %llus", (unsigned long long)(ms / 60000u), (unsigned long long)(ms / 1000u % 60u));
+    else if (ms > 0) snprintf(l + w, sizeof(l) - (size_t)w, " · %.1fs", (double)ms / 1000.0);
+    CLAY({
+        .id = CLAY_IDI("GroupHdr", it[at].id),
+        .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(26) }, .childGap = 6, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+    }) {
+        emit_ui_icon(app, it[at].group_open ? FLY_ICON_CHEVRON_DOWN : FLY_ICON_CHEVRON_RIGHT, 13.0f, app->th.text_dim);
+        CLAY_TEXT(str_arena_cstr(&app->sarena, l), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = app->th.text_dim }));
+        if (bad > 0) {
+            snprintf(f, sizeof(f), "%u failed", bad);
+            CLAY_TEXT(str_arena_cstr(&app->sarena, f), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = app->th.red }));
+        }
+    }
+}
+
 static float block_height_estimate(const fly_ui_block_t *b, float w) {
     if (b->collapsed) return 38.0f;
     if (b->img_h > 0.0f) return b->img_h + 40.0f;
@@ -7306,18 +7377,19 @@ static float block_height_estimate(const fly_ui_block_t *b, float w) {
 static float stream_clear_pad(const gui_app_t *app, float view_h) {
     if (app->stream_clear_at == 0 || app->stream_clear_at > app->blocks.count) return 0.0f;
     float after = 0.0f;
-    for (size_t i = app->stream_clear_at; i < app->blocks.count; i++) after += app->blocks.items[i].lay_h + STREAM_GAP;
+    for (size_t i = app->stream_clear_at; i < app->blocks.count; i++) after += block_h(&app->blocks.items[i]);
     return fmaxf(0.0f, view_h - after);
 }
 
 /* Range of the stream, in content coordinates, that build_ui must lay out. */
 static void stream_window(gui_app_t *app, float w, float view_h, float *top, float *bot) {
     float total = 0.0f, target = -1.0f;
+    tool_groups(app);
     for (size_t i = 0; i < app->blocks.count; i++) {
         fly_ui_block_t *b = &app->blocks.items[i];
         if (b->lay_h <= 0.0f) b->lay_h = block_height_estimate(b, w);
         if (app->scroll_to_block_id != 0 && b->id == app->scroll_to_block_id) target = total;
-        total += b->lay_h + STREAM_GAP;
+        total += block_h(b);
     }
     total += stream_clear_pad(app, view_h);
     Clay_ScrollContainerData sc = Clay_GetScrollContainerData(CLAY_ID("Stream"));
@@ -7341,6 +7413,7 @@ static bool stream_measure(gui_app_t *app) {
     for (size_t i = 0; i < app->blocks.count; i++) {
         fly_ui_block_t *b = &app->blocks.items[i];
         float old = b->lay_h;
+        if (b->folded) continue;
         if (b->lay_drawn) {
             Clay_ElementData ed = Clay_GetElementData(CLAY_IDI("BlockCard", b->id));
             if (ed.found && fabsf(ed.boundingBox.height - old) > 0.5f) {
@@ -9602,10 +9675,10 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                         for (size_t i = 0; i < app->blocks.count; i++) {
                             fly_ui_block_t *blk = &app->blocks.items[i];
                             float block_top = block_y;
-                            block_y += blk->lay_h + STREAM_GAP;
-                            blk->lay_drawn = block_top + blk->lay_h >= win_top && block_top <= win_bot;
+                            block_y += block_h(blk);
+                            blk->lay_drawn = !blk->folded && block_top + blk->lay_h >= win_top && block_top <= win_bot;
                             if (!blk->lay_drawn) {
-                                skipped_h += blk->lay_h + STREAM_GAP;
+                                skipped_h += block_h(blk);
                                 if (i + 1 == app->blocks.count) emit_stream_gap(skipped_h);
                                 continue;
                             }
@@ -9674,6 +9747,8 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                         (blk->kind == FLY_BLK_DIFF && blk->diff_split) ||
                                                         (blk->kind == FLY_BLK_SVG && blk->show_raw);
                                 bool emit_hdr = !hide_title || card_hovered || has_active_badge;
+                                if (blk->group_n > 0) emit_group_row(app, i);
+                                if (blk->group_n > 0 && !blk->group_open) emit_hdr = false;
                                 if (emit_hdr) {
                                     Clay_ElementDeclaration hdr_decl = {
                                         .id = CLAY_IDI("BlockHdr", blk->id),
@@ -11272,6 +11347,30 @@ static bool selftest_window(void) {
             printf("  window      wrapped lines FAILED (list lines %zu, diff height %.0f)\n", stacked, (double)dh);
             ok = false;
         }
+        /* Three tools with thinking between them are one row; opening shows all, a jump inside opens it, a running tool stays out. */
+        size_t g = app->blocks.count;
+        for (int i = 0; i < 5; i++) {
+            fly_ui_block_t *t = fly_blocks_push(&app->blocks, i == 1 ? FLY_BLK_THINKING : FLY_BLK_TOOL, "bash", "out", true);
+            t->dur_ms = 40000;
+            t->is_error = i == 2;
+            t->is_running = i == 4;
+        }
+        fly_ui_block_t *gb = &app->blocks.items[g];
+        (void)layout_frame(app, &unsettled);
+        bool gok = gb[0].group_n == 3 && !gb[0].folded && gb[1].folded && gb[3].folded && !gb[4].folded && gb[0].lay_h < 45.0f &&
+                   Clay_GetElementData(CLAY_IDI("GroupHdr", gb[0].id)).found && !gb[3].lay_drawn && gb[4].lay_drawn;
+        tool_group_toggle(app, g);
+        (void)layout_frame(app, &unsettled);
+        gok = gok && !gb[1].folded && gb[3].lay_drawn;
+        gb[2].collapsed = false;
+        tool_group_toggle(app, g);
+        (void)layout_frame(app, &unsettled);
+        gok = gok && gb[2].folded && gb[2].collapsed;
+        app->scroll_to_block_id = gb[3].id;
+        (void)layout_frame(app, &unsettled);
+        gok = gok && gb[0].group_open && !gb[3].folded;
+        if (!gok) printf("  window      tool groups FAILED\n");
+        ok = ok && gok;
         fly_clay_destroy(&app->clay);
     }
     char esc[] = "a\\nb\\\\n";
@@ -13235,6 +13334,11 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 } else {
                                     snprintf(app.status_msg, sizeof(app.status_msg), "No numeric columns");
                                 }
+                                block_ui_hit = true;
+                                continue;
+                            }
+                            if (blk->group_n > 0 && Clay_PointerOver(CLAY_IDI("GroupHdr", blk->id))) {
+                                tool_group_toggle(&app, i);
                                 block_ui_hit = true;
                                 continue;
                             }

@@ -337,7 +337,8 @@ void fly_block_tool_end(fly_ui_block_t *blk, const char *output, bool is_error) 
     blk->is_running = false;
     blk->is_error = is_error;
     if (output) fly_block_set_text(blk, output, strlen(output));
-    double sec = (double)(fly_now_ms() - blk->start_ms) / 1000.0;
+    blk->dur_ms = (uint32_t)(fly_now_ms() - blk->start_ms);
+    double sec = (double)blk->dur_ms / 1000.0;
     snprintf(blk->meta, sizeof(blk->meta), "%s · %.1fs", is_error ? "failed" : "ok", sec);
     /* A finished edit is shown as its diff. */
     const char *body = blk->args ? strstr(blk->args, "\n\n") : nullptr;
