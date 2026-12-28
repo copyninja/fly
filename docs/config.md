@@ -22,7 +22,7 @@ reduced_motion   = false                # disable pulsing animations
 zoom             = 1.0                  # text size, 0.7 to 2.5 (saved by Cmd+= / Cmd+-)
 daily_budget_usd = 0.0                  # optional soft warning threshold in /stats (>0 enables)
 tool_mode        = "auto"               # auto | ask | readonly (saved by /mode and the footer; see below)
-tool_allow       = ""                   # optional CSV globs (e.g. "bash:git status,web_*")
+tool_allow       = ""                   # optional CSV: a tool ("mcp__github__*"), "bash:make test" or "write:docs/"
 tool_deny        = ""                   # optional CSV globs always blocked (e.g. "bash:rm -rf")
 # Optional fast/cheap auxiliary model for auto session titling & /compact
 # aux_provider   = "openai-completions"
@@ -93,8 +93,18 @@ commands = []
 ## Tool Approval Mode
 
 - `auto` — tools run without asking.
-- `ask` — the GUI asks before `bash`, `write` and `edit`. `--print`, `--mode json` and `--mode rpc` cannot ask, so they block those tools unless `tool_allow` matches.
-- `readonly` — those tools are blocked unless `tool_allow` matches.
+- `ask` — the GUI asks before `bash`, `write`, `edit`, and every MCP or extension tool. `--print`, `--mode json` and `--mode rpc` cannot ask, so they block what would have asked.
+- `readonly` — `bash`, `write` and `edit` are blocked unless `tool_allow` matches. MCP and extension tools still run.
+
+### What runs without asking in `ask` mode
+
+1. **Commands that only read:** `ls`, `cat`, `head`, `tail`, `wc`, `rg`, `grep`, `find`, `sort`, `sed -n 10,20p`, `git status`, `git diff`, `git log` and similar. Options that write a file or start a program (`find -exec`, `sort -o`, `git diff --output`) still ask.
+2. **What you allowed:** In the approval box, choose this exact command, anything starting with its first words (`make test`), or an MCP tool, for this project or only this session. The rule is saved in `~/.fly/fly.db`, never in the project, and counts only in the folder where the command runs. `/allow` lists and removes rules.
+3. **`tool_allow`:** a comma-separated list. `web_*` matches tool names, `bash:make test` matches commands starting with those words in any folder, and `write:docs/` or `edit:docs/` matches paths starting with that text.
+
+Every part of a command joined with `&&`, `||`, `;` or `|` must be allowed. Variables, `$(...)`, backticks, background jobs and redirects to files always ask, unless you allowed that exact command. `sudo`, `rm`, `git push`, `curl`, installers, and shells or interpreters such as `python` can only be allowed as an exact command. Commands containing a secret cannot be saved.
+
+A rule trusts whatever the command does: allowing `make test` allows anything the `Makefile` runs, including after the agent edits it. `tool_deny` and `[guardrails]` are checked first and always win.
 
 ## Built-in Tools
 
@@ -125,6 +135,8 @@ For `web_search` / `web_fetch`, keys resolve in order:
 ## Input history and secrets
 
 Each line you send is saved in the `history` table with its time, folder, session and kind (`prompt`, `shell` or `slash`). Shell commands also get `ok` and `duration_ms`. Command output is not saved there.
+
+`/history import` adds commands from your zsh or bash history, only when you ask. They pass through the same filter first. Shell history does not record the folder or whether a command worked, so imported commands count for less than ones run in fly. Your shell's own file is not changed. Suggestions for `!` lines come from this table, on this computer, without a model.
 
 Before a line is written, these are replaced with `[redacted]`:
 

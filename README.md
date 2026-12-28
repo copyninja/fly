@@ -11,6 +11,16 @@ A minimal, single-binary AI coding agent and graphical workspace written in **pu
 
 ---
 
+## Values
+
+- **Transparency:** You should be able to see and understand everything that happens inside the app, and inspect it whenever you want — what context is loaded (`AGENTS.md`, skills, memories, context breakdown), which tools and MCP servers are active, why a command ran without asking (`allowed:` labels and `/allow`), what diffs will change, and live debug logs.
+- **First-class multilingual support:** Full HarfBuzz + FreeType text shaping, weight-matched fallbacks, cluster-safe editing, and IME input across English and all 9 major Indic scripts — not an afterthought.
+- **Self-contained and local-first:** Single binary, zero runtime dependencies, everything vendored, offline embedded docs, and all user state in `~/.fly/` (SQLite + TOML).
+- **Speed:** Pure C23 and `SDL_GPU` rendering with windowed layout, so startup, typing, scrolling, and long sessions stay instant.
+- **Familiarity:** Feels as quick and direct as a terminal (`!command`, `Ctrl+R` history, `Ctrl+C`, `Ctrl+L`, readline/macOS editing) while keeping the best parts of a native GUI (actionable diffs, charts, tables, and rich text).
+
+---
+
 ## Features
 
 ### Graphical Workspace (`build/fly-gui` / `build/fly.app`)
@@ -19,10 +29,10 @@ A minimal, single-binary AI coding agent and graphical workspace written in **pu
 - **2×2 Parallel Split Workspace:** Run up to 4 independent sessions simultaneously with real parallel `pthread_t` workers (`/split`, `Cmd+1`–`4` switch panes, `Cmd+Shift+Enter` maximize/restore active pane). Each session pins its own `cwd`, `model_provider`, `model_id`, and `thinking_level` in SQLite.
 - **Multi-provider profiles & live model pickers:** Manage named `[providers.<name>]` profiles (with per-profile `aux_model` and SQLite auth keys) and Quick Presets (`OpenAI`, `OpenRouter`, `Ollama`, `LM Studio`, `Gemini`) inside `/config`. Both `/config` (**Model ID** & **Aux Model**, with `Up`/`Down`/`Enter` keyboard selection) and the bottom status bar model pill (`/models`) fetch and filter live `/v1/models` responses asynchronously.
 - **Workspace Git panel & actionable diffs:** Live `edit` tool calls render as unified/split diff cards with atomic hunk **Accept** / **Reject**. The `Changes` drawer adds `Unstaged`/`Staged` tabs, untracked files, async **Stage / Unstage / Stage All**, per-hunk **Revert**, and **Commit**, auto-refreshing after `edit`/`write`/`bash`.
-- **Bottom status bar & navigation:** Top bar with `Changes`, `Split` and an overflow menu, plus a pinned footer (folder and git branch on the left; model picker, tool mode, thinking level, context/cost, and live streaming `tok/s` on the right). Includes **Find-in-Session** (`Cmd+Shift+F` / `/find`), clickable `/tree` branch DAG, `/stats` model bar chart + 14-day sparkline + optional `daily_budget_usd` warning, first-run setup and a five-step `/tour` (ask, approve, review, rewind, commit), rich Markdown `/help`, sidebar `All` / `This folder` filter with pagination, and natural macOS scrolling.
+- **Bottom status bar & navigation:** Top bar with `Changes`, `Split` and an overflow menu, plus a pinned footer (folder and git branch on the left; model picker, tool mode, thinking level, context/cost, and live streaming `tok/s` on the right). Includes **Find-in-Session** (`Cmd+Shift+F` / `/find`), clickable `/tree` branch DAG, `/stats` model bar chart + 14-day sparkline + optional `daily_budget_usd` warning, first-run setup and a five-step `/tour` (ask, approve, review, rewind, commit), rich Markdown `/help`, a session outline (prompts with their changed files and errors, `Cmd+B`), and natural macOS scrolling.
 - **Streaming controls:** Non-destructive tree-branch **Edit** & **Regen** (forks strictly before the turn in SQLite, with a dismissible branch-edit chip), follow-up prompt **Queue** (auto-queues per busy pane in `2x2` mode), mid-run steering, and live elapsed / `tok/s` readout.
 - **Favorites, `Save As`, and `/export`:** Star any block into SQLite `favorites` (`/favorites`), save individual blocks via native macOS `Save As` (`.svg`, `.csv`, `.json`, `.patch`, detected source extensions, `.md`), or export full sessions as `markdown`, `html` (embedded SVG charts), `json`, or `docx` (OOXML via vendored `miniz` with full Indic UTF-8).
-- **Terminal feel:** `!command` runs a shell command with live output, `Ctrl+C` stops, `Ctrl+R` searches saved history, and long sessions stay fast because only the visible part is laid out.
+- **Terminal feel:** `!command` runs a shell command with live output, `Ctrl+C` stops, `Ctrl+R` searches saved history, `!` lines suggest commands from your own history (`/history import` adds your shell's), and long sessions stay fast because only the visible part is laid out.
 - **Editor-grade input:** Monospace prompt box with proportional Indic fallback, clickable URLs & local filepaths, draggable scrollbars, drag-to-select across stream blocks, slash command autocomplete (`/`), `@file` fuzzy mentions, Command Palette (`Cmd+K`), and macOS/readline editing shortcuts.
 
 ### Headless Core & Tools

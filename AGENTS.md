@@ -34,7 +34,8 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 | `src/modules/tools/` | Built-in tools: `read.c`, `bash.c`, `edit.c`, `write.c`, `search.c` (`glob`/`grep`/`ls`), `web.c` (`web_search`/`web_fetch`), `docs.c` (`fly_docs`) |
 | `src/modules/ext/` | `stdio_tools.c` (JSONL-over-stdio), `mcp_client.c` (pure-C23 JSON-RPC 2.0 MCP client) |
 | `src/modules/providers/` | `anthropic.c`, `openai_compat.c`, `openai_responses.c` |
-| `src/session/store_sqlite.c` | Only TU including `sqlite3.h`; owns `sessions` (with pinned `cwd`/`model_provider`/`model_id`/`thinking_level` + pagination), `entries` (+ usage aggregation by model & day), `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `history` (input lines, always filtered by `fly_guardrails_redact_line()` inside `fly_store_history_add()`), and lazy `:memory:` `docs_fts` |
+| `src/core/allow.c` | Which shell commands may run unasked in `ask` mode: strict parser, read-only list, rule matching, and which "starts with" rule to offer. Anything it does not understand must end in "ask" |
+| `src/session/store_sqlite.c` | Only TU including `sqlite3.h`; owns `sessions` (with pinned `cwd`/`model_provider`/`model_id`/`thinking_level` + pagination), `entries` (+ usage aggregation by model & day), `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `history` (input lines, always filtered by `fly_guardrails_redact_line()` inside `fly_store_history_add()` and `_import()`; negative ids = imported from a shell; `_suggest()` ranks completions, next commands and fixes), and lazy `:memory:` `docs_fts` |
 | `src/gui/gui_fonts.{h,c}` | Logical fonts (`FLY_FONT_UI`, `FLY_FONT_MONO`, `FLY_FONT_UI_BOLD`) + weight-matched Indic fallbacks (all 9 scripts) |
 | `src/gui/gui_text.{h,c}` | Script-run itemizer, HarfBuzz shaping, R8 glyph atlas, Indic-safe cluster stepping, hit-testing, wrapping |
 | `src/gui/gui_gpu.{h,c}` | `SDL_GPU` single-pass batcher (`sdf_box`, `vector_aa`, `text_atlas`, `image_quad`) |
@@ -58,7 +59,7 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 | `src/gui/gui_docx.{h,c}` | Pure-C OOXML `.docx` exporter via vendored `miniz` |
 | `src/gui/gui_links.{h,c}` | Clickable URL & existing filepath scanner (`stat()`-verified, `:line[:col]` stripped, `SDL_OpenURL`) |
 | `src/gui/gui_icon.{h,c}` | Procedural SDF colorful dragonfly app icon (feeds `SDL_SetWindowIcon` and `.icns`) |
-| `src/gui/gui_main.c` | Workspace UI, `TopBar` + pinned `32px` `FooterBar`, `ComposerBox` (`FLY_FONT_MONO`, `16px`), macOS/readline editing, async workers (`models`, `changes`, `git_op`, `qworkers[4]`), `Save As`, drag selection, drag-and-drop |
+| `src/gui/gui_main.c` | Workspace UI, session outline sidebar (`emit_outline()`, rows on screen only; sessions live in the palette), plus a `Control` tab (`emit_control()`/`control_rebuild()` cached snapshot of tools, AGENTS.md files, MCP, skills, defaults, project trust/pins and allow counts; actions reuse slash commands), `TopBar` + pinned `32px` `FooterBar`, `ComposerBox` (`FLY_FONT_MONO`, `16px`), macOS/readline editing, async workers (`models`, `changes`, `git_op`, `qworkers[4]`), `Save As`, drag selection, drag-and-drop |
 | `tools/` | `gen_manifest.c`, `gen_docs.c` (pure-C23 build-time generators) |
 | `tests/` | `test_m0.sh`, `test_m1.c`–`test_m3.c`, `test_m4.py`, `test_m5.py`, `test_web.py`, `test_mcp.py`, `test_script_libs.c` |
 
@@ -111,7 +112,7 @@ make tsan                 # TSan
 - **macOS Finder launch cwd:** Double-clicking `fly.app` launches with `cwd = "/"`. Guard against `"/"` when defaulting user directories (see `fly_export_resolve_dir()`).
 - **SDL3 callbacks:** `SDL_ShowOpenFolderDialog` and `SDL_ShowSaveFileDialog` may invoke callbacks off the main thread — always push results through `ui_ev_queue_t` (`UI_EV_EXPORT_DIR`, `UI_EV_WORKSPACE_DIR`, `UI_EV_SAVE_DONE`) instead of mutating `gui_app_t` directly.
 - **Config persistence:** `persist_config_toml()` rewrites `~/.fly/config.toml` atomically — always call both `fly_runtime_profiles_write_toml()` and `fly_runtime_mcp_write_toml()` so saved profiles and `[mcp]` servers are preserved.
-- **Counts:** `fly.modules` registers **15** default modules (12 core + 3 from `ext/`); `collect_slash_items()` returns **63** built-in slash items.
+- **Counts:** `fly.modules` registers **15** default modules (12 core + 3 from `ext/`); `collect_slash_items()` returns **64** built-in slash items.
 - **NanoSVG:** Does not render `<text>` inside SVGs; malformed SVGs fall back to syntax-highlighted source.
 - **macOS `clang`/`python3` sandbox:** On this environment, `clang`, `python3`, network calls, and paths outside the workspace need elevated access outside the sandbox. Keep `make` invocations clean and single-purpose.
 - **Test hygiene:** `fly_gui_self_test()` asserts zero missing glyphs across all 9 Indic scripts, Kannada conjunct clustering (`ಕ್ಷ`), layout pinning under 3200px overflow, `viz`, `widget`, `syntax` (temp-file diff apply/revert), `svg`, `image` (`stb_image` BMP+PNG), `markdown`, `links`, `export`, `editing`, `slash`, `favorites` (`:memory:` SQLite), and `docs` (embedded + FTS5). Keep adding a focused check here whenever adding a GUI module.

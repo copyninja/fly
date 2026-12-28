@@ -32,7 +32,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/extend-demo` — show the step-by-step walkthrough for adding a pure-C23 module to `fly.modules` and recompiling with `fly rebuild`
 - `/config` (or `/settings`) — open Settings modal (saved provider profiles, live searchable `/v1/models` pickers for Model ID & Aux Model with `Up`/`Down`/`Enter`, MCP servers, theme, vibe, high-contrast syntax theme, and SQLite API keys)
 - `/docs [search <query> | <name>]` — browse or search embedded documentation offline
-- `/export [markdown|html|json|docx] [path]` — open the Export dialog (format pills, folder picker, rename) or write directly when `[path]` is given
+- `/export [markdown|html|json|docx] [path]` — open the Export dialog (format pills, folder picker, rename) or write directly when `[path]` is given (`~` is your home folder; a relative path starts in the workspace)
 - `/favorites` (or `/favs`) — reverse-chronological summary page of starred blocks with `Jump`, `Copy`, and `Remove`
 - `/new` — start a new SQLite session
 - `/cwd [folder]` — switch active workspace folder (opens folder picker if omitted), update session `cwd`, and load `AGENTS.md`/`CLAUDE.md`
@@ -45,7 +45,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/map [subdir]` — generate a compact `tree-sitter` symbol outline of the workspace (C/Python/JS)
 - `/rewind [apply]` — preview (`git diff --stat`) or restore workspace files to the latest shadow-git turn checkpoint (saves a safety snapshot first; hover any user prompt for per-turn **Rewind** combining file + DAG fork)
 - `/worktree [on|off|status|diff|clean]` — isolate 2×2 parallel panes in lightweight `git worktree` checkouts under `.fly-worktrees/<slot>` on branch `fly/<slot>` (shown as `Isolated` in 2×2 headers; merge or drop directly from `/changes`). `Drop` and `clean` ask first and say how many changes would be lost
-- `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit`, or block mutations). It applies to every pane and is saved to `config.toml`; also click the mode in the bottom status bar
+- `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit` and MCP tools, or block mutations). It applies to every pane and is saved to `config.toml`; also click the mode in the bottom status bar
 - `!command` — run a shell command in the current folder, without the model. Output appears live, and `Ctrl+C` stops it. The model does not see the command or its output, tool approval and guardrails do not apply, and programs that need a real terminal (`vim`, `top`, password prompts) will not work
 - `/stop` — stop every running agent, including all 2×2 panes. Queued prompts wait until you continue
 - `@file` — type `@` in the prompt box to fuzzy-insert a workspace file path
@@ -60,20 +60,24 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/models` — open the searchable Provider & Model Picker overlay (also click the model pill in the bottom status bar) and fetch live `/v1/models` entries
 - `/changes` (or `/diff-ws`) — open the Workspace Changes git panel (Unstaged / Staged tabs, untracked files, async Stage / Unstage / Stage All, per-hunk Revert, and Commit; refreshes asynchronously and auto-updates after `edit`/`write`/`bash`)
 - `/tree` — render a visual pan/zoom DAG of recent sessions and forks from SQLite (click any node to switch to that session)
-- `/sessions [bar]` — open the unified `Cmd+K` session & command switcher (or toggle the hidden sidebar with `/sessions bar`)
+- `/sessions [bar]` — open the unified `Cmd+K` session & command switcher (or show the outline with `/sessions outline`)
 - `/find` — open Find-in-Session bar (`Cmd+Shift+F`) to highlight and jump between matching blocks in the active conversation
-- `/history [clear]` — search what you typed before (same as `Ctrl+R`), or erase it all; sessions are kept
+- `/history [import|test|clear]` — search what you typed before (same as `Ctrl+R`)
+  - `/history import [file]` — copy in your shell history, with recognized secrets removed first. Without a file it uses `$HISTFILE`, `~/.zsh_history` or `~/.bash_history`. Importing again replaces the earlier import. fish is not supported.
+  - `/history test` — replay your last 500 shell commands and show how often the suggestion would have been right
+  - `/history clear` — erase it all, including imported commands; sessions are kept
 - `/queue <prompt>` — queue a follow-up prompt to run automatically after the current streaming turn finishes (also click `Queue` next to `Stop`)
 - `/skills` — discover `SKILL.md` skills across `~/.{fly,claude,codex,opencode,agents}/skills/` and `<project>/.{fly,claude,codex,opencode,agents}/skills/`
 - `/plan [clear]` — view or clear the persistent per-session SQLite task checklist (`plan_items`)
 - `/memory [search <q> | set <key> <val> | del <key>]` — list, FTS5-search, save, or delete cross-session persistent memories (`memories` / `memories_fts`)
 - `/lsp` — list connected LSP servers configured under `[lsp] commands`
+- `/allow [remove <id>|clear]` — list what may run without asking in `ask` mode, or remove rules
 - `/guardrails` — inspect active `[guardrails]` bash deny patterns, protected paths, and secret redaction status
 - `/logs` (or `/debug`) — open the live right slide-out Debug Logs drawer (level filters, copy, clear; also under **View → Debug Logs**)
 - `/mcp [resources|read <server> <uri>|prompts|reload]` — list connected MCP (JSON-RPC 2.0 over stdio) servers & tools, inspect resources/prompts, or reload configured `[mcp]` servers (also editable in `/config`)
 - `/trust [allow|deny]` — view or set SQLite project trust decision for the active workspace
 - `/delete-session` — delete the current session and switch to the latest remaining one (`Undo` is offered for 10 seconds)
-- `/split` (or `/2x2`) — toggle the 2x2 split-session workspace (right-click sidebar sessions to Rename, Fork, or Delete)
+- `/split` (or `/2x2`) — toggle the 2x2 split-session workspace (an empty pane has `Open...` and `+ New`)
 - `/thinking <level>` — change thinking level
 - `/widget`, `/chart`, `/viz`, `/charts`, `/graph`, `/table` — insert interactive visual blocks (`As Chart` converts tables to native charts; `Bar`/`Line` toggles chart mode)
 - `/svg`, `/image`, `/md`, `/indic`, `/diff` — insert media, rich Markdown, 9-script Indic, or diff demos
@@ -81,16 +85,17 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 ## Keyboard Shortcuts (GUI)
 
 - `Cmd+K` — open the palette: fuzzy search over commands and sessions, with shortcuts shown (`Up`/`Down`, `Enter`, `Esc`)
-- `Cmd+B` — show or hide the sidebar
+- `Cmd+B` — show or hide the outline of this session
 - `Ctrl+C` — stop what is running; when nothing is, clear the line (it stays in history)
-- `Ctrl+R` — search input history, this folder first (kept across launches; start a line with a space to leave it out)
+- `Ctrl+R` — search input history, this folder first (kept across launches; start a line with a space to leave it out). Add `failed:`, `today:` or `in:<folder>` to narrow it, for example `failed: in:fly docker`. If nothing matches, small typing slips are allowed
+- `Right` / `End` / `Tab` — on a `!` line, take the grey suggestion; `Option+Right` takes one word. With only `!` typed, it suggests a fix if the last command here failed, or else what you usually run next. Nothing runs until you press `Enter`
 - `Page Up` / `Page Down` — scroll the conversation
 - `Cmd+=` / `Cmd+-` / `Cmd+0` — larger, smaller or normal text (saved)
 - `Cmd+Enter` / `Ctrl+Enter` — allow the tool request on screen (`Esc` denies it; plain `Enter` does nothing)
 - When a prompt looks like it contains a password or key, fly asks before sending it: `Cmd+Enter` / `Ctrl+Enter` sends it anyway, `Esc` goes back to editing, plain `Enter` does nothing
 - `Cmd+1`–`Cmd+4` — switch to 2x2 session pane 1–4 (opens 2x2 grid if single view)
 - `Cmd+Shift+Enter` — maximize / restore the active 2x2 session pane (preserves all 4 panes)
-- `Cmd+F` — open sidebar and focus SQLite FTS5 search
+- `Cmd+F` — search all sessions by name and by text (right-click a result to rename, fork or delete it)
 - `Cmd+Shift+F` — open inline Find-in-Session bar (`Enter`/`Down` next, `Shift+Enter`/`Up` prev, `Esc` close)
 - `Cmd+N` — start a new SQLite session
 - `Cmd+A` — select all in active input (or select active block if prompt is empty)
@@ -108,7 +113,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `Option+Delete` — delete next word
 - `Ctrl+Y` — yank kill-ring text
 - `Ctrl+D` / `Ctrl+H` — forward delete / backspace
-- `Ctrl+L` — clear visible stream
+- `Ctrl+L` — clear the screen (scroll up to see earlier messages)
 - `Shift+Enter` — insert newline in prompt box
 - `Enter` — send prompt (or accept slash popup item)
 - `Esc` — dismiss popup/modal, abort active stream, or quit
@@ -116,7 +121,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 ## Interactions
 
 - **First-run setup:** An empty session shows three setup cards (choose a folder, connect and test a model, choose how much fly can do alone) until the first reply works, plus **Explain this repo** and **Review my changes**.
-- **Approvals:** In `ask` mode the request shows the full command, file or diff and the folder it runs in. Scroll to read all of it.
+- **Approvals:** In `ask` mode the request shows the full command, file or diff and the folder it runs in. Scroll to read all of it. Commands that only read run without asking, and **Always allow** covers the exact command, anything starting with its first words, or an MCP tool. A tool that ran unasked shows `allowed:` and the reason. See "Tool Approval Mode" in the configuration docs.
 - **Undo:** Deleting a session, rewinding files and reverting a hunk offer `Undo` for 10 seconds.
 - **Following the reply:** The stream follows new output only while you are at the bottom. Scroll up to read, then click **Jump to latest**.
 - **Top bar:** `Changes`, `Split`, and a `...` menu with the palette, pinned item, favorites, tour and settings.
@@ -125,9 +130,11 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - **Clipboard image paste:** Pressing `Cmd+V` inside the prompt box decodes PNG/JPEG/BMP/GIF clipboard images into SQLite `blobs` and renders them inline.
 - **Right-click block menu:** Right-click any stream block for **Copy text**, **Save As...**, **Favorite / Unfavorite**, **Pin to drawer**, **Render as chart** (for tables), **Fork from here**, or **Delete block**.
 - **Bottom status bar:** Shows clickable workspace `cwd` and git branch on the left; clickable model picker, tool mode, thinking level, context / cost stats, and live status/streaming `tok/s` on the right.
-- **Resizable panes & native cursors:** Drag the handle between two panes to resize them: the sidebar, the drawer, and the columns and rows of the split view. Double-click a divider for its default size. Sizes are kept in `~/.fly/pane_sizes.toml`; cursors switch automatically between arrow, I-beam, hand, and resize arrows.
+- **Resizable panes & native cursors:** Drag the handle between two panes to resize them: the outline, the drawer, and the columns and rows of the split view. Double-click a divider for its default size. Sizes are kept in `~/.fly/pane_sizes.toml`; cursors switch automatically between arrow, I-beam, hand, and resize arrows.
 - **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit`, `Regen`, and `Rewind` on user prompt blocks branch non-destructively strictly before that turn in SQLite (`Rewind` also restores workspace files from the turn's shadow-git snapshot and saves a safety checkpoint first); `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
-- **Paginated sidebar & cwd filter:** Initially loads 50 SQLite sessions with `Load N more` pagination and an `All` / `This folder` filter toggle; FTS5 search queries the full database.
+- **Outline:** The left sidebar lists your prompts in this session, with the files changed and any errors under each one. Click an entry to jump to it. Files changed by shell commands or MCP tools are not listed. In the split view it follows the active pane, and a click maximizes that pane.
+- **Control:** The sidebar's second tab shows what applies to this conversation. **Global** lists the agent tools, loaded `AGENTS.md`/`CLAUDE.md` files (click one to open it), MCP servers, `SKILL.md` skills (click one to open it), and the session defaults (model, thinking, tool mode). **This Project** shows the folder, its trust decision, what this session pins, memories and `/allow` rules for the folder. **Inherited** summarizes which of these come from Global. Rows expand in place, and buttons open the matching command (`/allow`, `/guardrails`, `/mcp`, `/skills`, `/config`, `/mode`, `/trust`, `/cwd`). Counts refresh when you switch back to the tab.
+- **Sessions:** `Cmd+K`, `Cmd+F` or a click on the session title finds sessions; ones from the current folder come first.
 - **Per-session pins:** Each session stores its own pinned `cwd`, `model_provider`, `model_id`, and `thinking_level` in SQLite (restored on switch and honored independently per pane in `2x2` mode).
 - **Favorites:** Click `Fav` on any text-bearing block header to star/unstar it into SQLite `favorites`.
 - **Save As:** Click `Save As` on any block header (or right-click → **Save As...**) to export via the native macOS save dialog (`.svg` for SVG/charts, `.csv` for tables, `.json` for widgets/JSON, `.patch` for diffs, auto-detected source extensions, or `.md`).
