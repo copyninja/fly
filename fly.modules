@@ -22,3 +22,4 @@ ext_mcp_client  src/modules/ext/mcp_client.c
 # Example user compile-time extensions (uncomment and rebuild to enable)
 example_hello  ext/example_hello.c
 list_modules   ext/list_modules.c
+mini_repo_dash ext/mini_repo_dash.c

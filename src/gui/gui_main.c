@@ -728,6 +728,48 @@ int fly_gui_self_test(void) {
     printf("  top3        checkpoint/worktree git e2e + stats + repomap %s\n", top3_ok ? "ok" : "FAILED");
     if (!top3_ok) failed++;
 
+    bool app_ok = false;
+    {
+        fly_host_ext_state_t *ast = fly_host_ext_create();
+        fly_api_t aapi = {};
+        if (ast) {
+            fly_host_ext_bind_api(&aapi, ast);
+            extern const fly_module_t fly_mod_mini_repo_dash;
+            void *mstate = nullptr;
+            if (fly_mod_mini_repo_dash.init && fly_mod_mini_repo_dash.init(&aapi, &mstate) == FLY_OK) {
+                const fly_ui_widget_def_t *wd = fly_host_ui_widget_find(ast, "repo-pulse");
+                if (wd && wd->render_json && wd->on_action) {
+                    fly_buf_t j1, j2;
+                    fly_buf_init(&j1);
+                    fly_buf_init(&j2);
+                    if (wd->render_json("", wd->user_ctx, &j1) == FLY_OK && j1.len > 0) {
+                        char werr[128] = { 0 };
+                        fly_widget_tree_t *wt1 = fly_widget_parse(j1.data, j1.len, werr, sizeof(werr));
+                        const char *act = "{\"type\":\"widget_action\",\"action\":\"refresh\",\"values\":{\"scope\":\"GUI\",\"show_spark\":false}}";
+                        if (wt1 && wd->on_action(act, wd->user_ctx, &j2) == FLY_OK && j2.len > 0) {
+                            fly_widget_tree_t *wt2 = fly_widget_parse(j2.data, j2.len, werr, sizeof(werr));
+                            if (wt2 && strstr(j2.data, "\"GUI — ") != nullptr &&
+                                strstr(j2.data, "\"type\":\"sparkline\"") == nullptr) {
+                                app_ok = true;
+                            } else if (!wt2) {
+                                fprintf(stderr, "  mini_apps wt2 parse err: %s\n", werr);
+                            }
+                            fly_widget_tree_free(wt2);
+                        } else if (!wt1) {
+                            fprintf(stderr, "  mini_apps wt1 parse err: %s\n", werr);
+                        }
+                        fly_widget_tree_free(wt1);
+                    }
+                    fly_buf_free(&j1);
+                    fly_buf_free(&j2);
+                }
+            }
+            fly_host_ext_destroy(ast);
+        }
+    }
+    printf("  mini_apps   FLY_MOD_UI repo-pulse render+on_action %s\n", app_ok ? "ok" : "FAILED");
+    if (!app_ok) failed++;
+
     char tbuf[128] = { 0 };
     bool title_ok = true;
     title_ok = title_ok && (fly_title_sanitize("  \"Fix SQLite WAL locking.\"  ", tbuf, sizeof(tbuf)) == FLY_OK &&
@@ -3119,6 +3161,24 @@ static void drain_agent_events(gui_app_t *app) {
                                  res->mod_name, res->generation, res->elapsed_ms);
                         FLY_LOGI("hot", "%s", okmsg);
                         snprintf(app->status_msg, sizeof(app->status_msg), "%s", okmsg);
+                        if (app->show_drawer && app->drawer_mode == 6 && app->active_app_name[0]) {
+                            const fly_ui_widget_def_t *rwd = fly_host_ui_widget_find(app->rt->ext_state, app->active_app_name);
+                            if (rwd && rwd->render_json) {
+                                fly_buf_t jb;
+                                fly_buf_init(&jb);
+                                if (rwd->render_json(app->active_app_args, rwd->user_ctx, &jb) == FLY_OK && jb.data) {
+                                    char werr[128] = { 0 };
+                                    fly_widget_tree_t *nwt = fly_widget_parse(jb.data, jb.len, werr, sizeof(werr));
+                                    if (nwt) {
+                                        snprintf(nwt->app_name, sizeof(nwt->app_name), "%s", app->active_app_name);
+                                        snprintf(nwt->app_args, sizeof(nwt->app_args), "%s", app->active_app_args);
+                                        fly_widget_tree_free(app->active_app_tree);
+                                        app->active_app_tree = nwt;
+                                    }
+                                }
+                                fly_buf_free(&jb);
+                            }
+                        }
                     } else {
                         FLY_LOGE("hot", "activate failed %s: %s", res->sym, res->err);
                         fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Module Activate Failed",
@@ -3332,6 +3392,74 @@ static void tour_run_step(gui_app_t *app, size_t idx) {
         snprintf(app->status_msg, sizeof(app->status_msg),
                  st->action == FLY_TOUR_ACT_COMPOSER ? "Popup open — use arrows/Esc" : "Prompt ready — press Enter to send");
     }
+}
+
+static bool open_mini_app(gui_app_t *app, const char *name, const char *args, bool inline_mode) {
+    if (!app || !app->rt || !app->rt->ext_state) return false;
+    const fly_ui_widget_def_t *wd = (name && name[0])
+        ? fly_host_ui_widget_find(app->rt->ext_state, name)
+        : fly_host_ui_widget_at(app->rt->ext_state, 0);
+    if (!wd || !wd->name || !wd->render_json) return false;
+    fly_buf_t jb;
+    fly_buf_init(&jb);
+    if (wd->render_json(args ? args : "", wd->user_ctx, &jb) != FLY_OK || !jb.data) {
+        fly_buf_free(&jb);
+        return false;
+    }
+    char werr[128] = { 0 };
+    fly_widget_tree_t *wt = fly_widget_parse(jb.data, jb.len, werr, sizeof(werr));
+    fly_buf_free(&jb);
+    if (!wt) {
+        FLY_LOGW("mini-app", "parse failed for %s: %s", wd->name, werr);
+        return false;
+    }
+    snprintf(wt->app_name, sizeof(wt->app_name), "%s", wd->name);
+    snprintf(wt->app_args, sizeof(wt->app_args), "%s", args ? args : "");
+    if (inline_mode) {
+        persist_widget_entry(app, wt);
+        fly_blocks_push_viz(&app->blocks, FLY_BLK_WIDGET, wt->title, wt, fly_widget_tree_free);
+        app->auto_scroll = true;
+        return true;
+    }
+    fly_widget_tree_free(app->active_app_tree);
+    app->active_app_tree = wt;
+    snprintf(app->active_app_name, sizeof(app->active_app_name), "%s", wd->name);
+    snprintf(app->active_app_args, sizeof(app->active_app_args), "%s", args ? args : "");
+    app->show_config = false;
+    app->show_drawer = true;
+    app->drawer_mode = 6;
+    if (app->drawer_w < 400.0f) app->drawer_w = 400.0f;
+    snprintf(app->status_msg, sizeof(app->status_msg), "Mini-app: %s", wd->title ? wd->title : wd->name);
+    return true;
+}
+
+static bool dispatch_mini_app_action(gui_app_t *app, fly_widget_tree_t **tree_slot, const char *action_json) {
+    if (!app || !app->rt || !app->rt->ext_state || !tree_slot || !*tree_slot) return false;
+    const char *aname = (*tree_slot)->app_name;
+    if (!aname[0]) return false;
+    const fly_ui_widget_def_t *wd = fly_host_ui_widget_find(app->rt->ext_state, aname);
+    if (!wd) return false;
+    fly_buf_t jb;
+    fly_buf_init(&jb);
+    fly_status_t st = wd->on_action
+        ? wd->on_action(action_json ? action_json : "", wd->user_ctx, &jb)
+        : (wd->render_json ? wd->render_json(action_json ? action_json : "", wd->user_ctx, &jb) : FLY_ERR_NOT_FOUND);
+    if (st != FLY_OK || !jb.data) {
+        fly_buf_free(&jb);
+        return false;
+    }
+    char werr[128] = { 0 };
+    fly_widget_tree_t *nwt = fly_widget_parse(jb.data, jb.len, werr, sizeof(werr));
+    fly_buf_free(&jb);
+    if (!nwt) {
+        FLY_LOGW("mini-app", "action re-render failed for %s: %s", aname, werr);
+        return false;
+    }
+    snprintf(nwt->app_name, sizeof(nwt->app_name), "%s", (*tree_slot)->app_name);
+    snprintf(nwt->app_args, sizeof(nwt->app_args), "%s", (*tree_slot)->app_args);
+    fly_widget_tree_free(*tree_slot);
+    *tree_slot = nwt;
+    return true;
 }
 
 static void submit_prompt(gui_app_t *app, const char *raw) {
@@ -4206,6 +4334,57 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
     }
     if (strcmp(raw, "/reload") == 0) {
         start_hot_reload(app);
+        return;
+    }
+    if (strcmp(raw, "/apps") == 0) {
+        size_t wc = fly_host_ui_widget_count(app->rt->ext_state);
+        fly_buf_t b;
+        fly_buf_init(&b);
+        if (wc == 0) {
+            (void)fly_buf_append_cstr(&b, "No live `FLY_MOD_UI` mini-apps registered.");
+        } else {
+            (void)fly_buf_append_fmt(&b, "## Live Native Mini-Apps (%zu)\n\n", wc);
+            for (size_t i = 0; i < wc; i++) {
+                const fly_ui_widget_def_t *wd = fly_host_ui_widget_at(app->rt->ext_state, i);
+                if (!wd || !wd->name) continue;
+                (void)fly_buf_append_fmt(&b, "- **`%s`** — %s%s\n", wd->name,
+                                         wd->description ? wd->description : (wd->title ? wd->title : "Live native widget"),
+                                         wd->on_action ? " *(interactive C actions)*" : "");
+            }
+            (void)fly_buf_append_cstr(&b, "\nOpen in side drawer with `/app <name>`, or inline with `/app inline <name>`.\n"
+                                          "Build your own in `ext/mini_<name>.c`, register in `fly.modules`, and hot-load with `/hot ext/mini_<name>.c`.");
+        }
+        fly_blocks_append_markdown(&app->blocks, b.data ? b.data : "");
+        fly_buf_free(&b);
+        app->auto_scroll = true;
+        return;
+    }
+    if (strcmp(raw, "/app") == 0 || strncmp(raw, "/app ", 5) == 0) {
+        const char *arg = (strcmp(raw, "/app") == 0) ? "" : (raw + 5);
+        while (*arg == ' ') arg++;
+        bool inline_mode = false;
+        if (strncmp(arg, "inline ", 7) == 0) {
+            inline_mode = true;
+            arg += 7;
+            while (*arg == ' ') arg++;
+        }
+        char aname[64] = "", aargs[256] = "";
+        const char *sp = strchr(arg, ' ');
+        if (sp) {
+            size_t nl = (size_t)(sp - arg);
+            if (nl >= sizeof(aname)) nl = sizeof(aname) - 1;
+            memcpy(aname, arg, nl);
+            aname[nl] = '\0';
+            while (*sp == ' ') sp++;
+            snprintf(aargs, sizeof(aargs), "%s", sp);
+        } else {
+            snprintf(aname, sizeof(aname), "%s", arg);
+        }
+        if (!open_mini_app(app, aname, aargs, inline_mode)) {
+            fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Mini-App",
+                            "No matching FLY_MOD_UI mini-app found. Run `/apps` to list installed mini-apps.", false);
+            app->auto_scroll = true;
+        }
         return;
     }
     if (strcmp(raw, "/ctx") == 0 || strcmp(raw, "/context") == 0) {
@@ -6271,6 +6450,8 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/compact",         "/compact [focus notes]",         "Compact older context into a summary",       "session", false },
         { "/stats",           "/stats",                         "Show session token, context & cost stats",   "session", false },
         { "/ctx",             "/ctx",                           "Open visual context breakdown inspector",    "session", false },
+        { "/app",             "/app [inline] [name [args]]",    "Open live native FLY_MOD_UI mini-app drawer", "ext",   false },
+        { "/apps",            "/apps",                          "List installed live native mini-apps",       "ext",     false },
         { "/map",             "/map [subdir]",                  "Generate tree-sitter repo symbol outline",   "code",    false },
         { "/rewind",          "/rewind [apply]",                "Preview or restore shadow-git checkpoint",   "git",     false },
         { "/worktree",        "/worktree [on|off|diff|clean]",  "Isolate 2x2 panes in git worktrees",         "git",     false },
@@ -6395,6 +6576,8 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Compact Session Context",         "/compact", "/compact" },
         { "Show Session Token & Cost Stats", "/stats",   "/stats" },
         { "Open Context Breakdown Inspector","/ctx",     "/ctx" },
+        { "Open Live Mini-App Drawer",       "/app",     "/app" },
+        { "List Live Native Mini-Apps",      "/apps",    "/apps" },
         { "Build tree-sitter Repo Map",      "/map",     "/map" },
         { "Rewind Checkpoint Preview",       "/rewind",  "/rewind" },
         { "Toggle 2x2 Git Worktrees",        "/worktree", "/worktree on" },
@@ -6530,25 +6713,7 @@ static void exec_palette_cmd(gui_app_t *app, const char *cmd) {
     if (strcmp(cmd, "@config") == 0) { open_config_modal(app); return; }
     if (strncmp(cmd, "@ui:", 4) == 0) {
         const char *name = cmd + 4;
-        size_t wc = fly_host_ui_widget_count(app->rt->ext_state);
-        for (size_t i = 0; i < wc; i++) {
-            const fly_ui_widget_def_t *wd = fly_host_ui_widget_at(app->rt->ext_state, i);
-            if (wd && wd->name && strcmp(wd->name, name) == 0 && wd->render_json) {
-                fly_buf_t jb;
-                fly_buf_init(&jb);
-                if (wd->render_json("", wd->user_ctx, &jb) == FLY_OK && jb.data) {
-                    char werr[128] = { 0 };
-                    fly_widget_tree_t *wt = fly_widget_parse(jb.data, jb.len, werr, sizeof(werr));
-                    if (wt) {
-                        persist_widget_entry(app, wt);
-                        fly_blocks_push_viz(&app->blocks, FLY_BLK_WIDGET, wt->title, wt, fly_widget_tree_free);
-                        app->auto_scroll = true;
-                    }
-                }
-                fly_buf_free(&jb);
-                return;
-            }
-        }
+        (void)open_mini_app(app, name, "", false);
         return;
     }
     submit_prompt(app, cmd);
@@ -9284,6 +9449,73 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         }
+                    } else if (app.show_drawer && app.drawer_mode == 6 &&
+                               Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ArtifactDrawer")))) {
+                        if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("MiniAppCloseBtn")))) {
+                            app.show_drawer = false;
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("MiniAppRefreshBtn")))) {
+                            (void)open_mini_app(&app, app.active_app_name, app.active_app_args, false);
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("MiniAppPinBtn")))) {
+                            (void)open_mini_app(&app, app.active_app_name, app.active_app_args, true);
+                        } else {
+                            size_t acnt = fly_host_ui_widget_count(app.rt ? app.rt->ext_state : nullptr);
+                            bool tab_hit = false;
+                            for (size_t ai = 0; ai < acnt && ai < 8; ai++) {
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("MiniAppTab"), (uint32_t)ai))) {
+                                    const fly_ui_widget_def_t *wd = fly_host_ui_widget_at(app.rt->ext_state, ai);
+                                    if (wd && wd->name) (void)open_mini_app(&app, wd->name, "", false);
+                                    tab_hit = true;
+                                    break;
+                                }
+                            }
+                            if (!tab_hit && app.active_app_tree) {
+                                fly_widget_tree_t *wt = app.active_app_tree;
+                                for (size_t wi = 0; wi < wt->flat_count; wi++) {
+                                    fly_widget_node_t *wn = wt->flat[wi];
+                                    uint32_t id_base = 9000u * 1000u + wn->uid;
+                                    if (wn->kind == FLY_W_TOGGLE || wn->kind == FLY_W_CHECKBOX) {
+                                        if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WNode"), id_base))) {
+                                            wn->bool_val = !wn->bool_val;
+                                        }
+                                    } else if (wn->kind == FLY_W_SLIDER) {
+                                        Clay_ElementId eid = Clay_GetElementIdWithIndex(CLAY_STRING("WNode"), id_base);
+                                        if (Clay_PointerOver(eid)) {
+                                            Clay_ElementData ed = Clay_GetElementData(eid);
+                                            if (ed.found && ed.boundingBox.width > 1.0f) {
+                                                wn->track_x = ed.boundingBox.x;
+                                                wn->track_w = ed.boundingBox.width;
+                                                fly_widget_slider_set_norm(wn, (mx - ed.boundingBox.x) / ed.boundingBox.width);
+                                                app.dragging_slider = wn;
+                                            }
+                                        }
+                                    } else if (wn->kind == FLY_W_TABS || wn->kind == FLY_W_CHOICE) {
+                                        for (size_t oi = 0; oi < wn->option_count; oi++) {
+                                            if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WOpt"), id_base * 16u + (uint32_t)oi))) {
+                                                wn->int_val = (int)oi;
+                                            }
+                                        }
+                                    } else if (wn->kind == FLY_W_BUTTON) {
+                                        if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WNode"), id_base))) {
+                                            fly_buf_t ab;
+                                            fly_buf_init(&ab);
+                                            if (fly_widget_build_action_json(wt, wn->action[0] ? wn->action : wn->label, &ab) == FLY_OK && ab.data) {
+                                                snprintf(wt->last_action_json, sizeof(wt->last_action_json), "%s", ab.data);
+                                                snprintf(app.status_msg, sizeof(app.status_msg), "app action: %s", wn->action[0] ? wn->action : "submit");
+                                                if (wn->submit) {
+                                                    submit_prompt(&app, ab.data);
+                                                } else {
+                                                    (void)dispatch_mini_app_action(&app, &app.active_app_tree, ab.data);
+                                                }
+                                            }
+                                            fly_buf_free(&ab);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        dirty = true;
+                        break;
                     } else if (app.show_drawer && app.drawer_mode == 5 &&
                                Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ArtifactDrawer")))) {
                         if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CtxCloseBtn")))) {
@@ -9897,7 +10129,16 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                         if (fly_widget_build_action_json(wt, wn->action[0] ? wn->action : wn->label, &ab) == FLY_OK && ab.data) {
                                             snprintf(wt->last_action_json, sizeof(wt->last_action_json), "%s", ab.data);
                                             snprintf(app.status_msg, sizeof(app.status_msg), "action: %s", wn->action[0] ? wn->action : "submit");
-                                            if (wn->submit) submit_prompt(&app, ab.data);
+                                            if (wn->submit) {
+                                                submit_prompt(&app, ab.data);
+                                            } else if (wt->app_name[0]) {
+                                                fly_widget_tree_t *slot = wt;
+                                                if (dispatch_mini_app_action(&app, &slot, ab.data)) {
+                                                    blk->viz_data = slot;
+                                                }
+                                                fly_buf_free(&ab);
+                                                break;
+                                            }
                                         }
                                         fly_buf_free(&ab);
                                     }

@@ -127,6 +127,100 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                             CLAY_TEXT(CLAY_STRING("No log entries match this filter."),
                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = text_dim }));
                         }
+                    } else if (app->drawer_mode == 6) {
+                        /* --- Live Native Mini-Apps slide-out panel (FLY_MOD_UI) --- */
+                        size_t app_cnt = fly_host_ui_widget_count(app->rt ? app->rt->ext_state : nullptr);
+                        CLAY({
+                            .layout = {
+                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                .childGap = 6,
+                            },
+                        }) {
+                            CLAY_TEXT(CLAY_STRING("Mini-Apps"),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 16, .textColor = text_hi }));
+                            char cb[24];
+                            snprintf(cb, sizeof(cb), "(%zu)", app_cnt);
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, cb),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                            if (app->active_app_tree) {
+                                CLAY({
+                                    .id = CLAY_ID("MiniAppPinBtn"),
+                                    .layout = { .padding = { 8, 8, 4, 4 } },
+                                    .backgroundColor = Clay_Hovered() ? card_hi : card,
+                                    .cornerRadius = CLAY_CORNER_RADIUS(6),
+                                }) {
+                                    CLAY_TEXT(CLAY_STRING("Inline"),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                                }
+                                CLAY({
+                                    .id = CLAY_ID("MiniAppRefreshBtn"),
+                                    .layout = { .padding = { 8, 8, 4, 4 } },
+                                    .backgroundColor = Clay_Hovered() ? accent_bg : card,
+                                    .cornerRadius = CLAY_CORNER_RADIUS(6),
+                                }) {
+                                    CLAY_TEXT(CLAY_STRING("Refresh"),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = accent }));
+                                }
+                            }
+                            CLAY({
+                                .id = CLAY_ID("MiniAppCloseBtn"),
+                                .layout = { .padding = { 8, 8, 4, 4 } },
+                                .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("x"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                            }
+                        }
+                        if (app_cnt > 0) {
+                            CLAY({
+                                .layout = {
+                                    .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                    .childGap = 6,
+                                },
+                            }) {
+                                for (size_t ai = 0; ai < app_cnt && ai < 8; ai++) {
+                                    const fly_ui_widget_def_t *wd = fly_host_ui_widget_at(app->rt->ext_state, ai);
+                                    if (!wd || !wd->name) continue;
+                                    bool act = (strcmp(app->active_app_name, wd->name) == 0);
+                                    CLAY({
+                                        .id = CLAY_IDI("MiniAppTab", (uint32_t)ai),
+                                        .layout = { .padding = { 10, 10, 4, 4 } },
+                                        .backgroundColor = act ? accent_bg : card,
+                                        .cornerRadius = CLAY_CORNER_RADIUS(6),
+                                    }) {
+                                        CLAY_TEXT(str_arena_cstr(&app->sarena, wd->title ? wd->title : wd->name),
+                                                  CLAY_TEXT_CONFIG({ .fontId = act ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 12, .textColor = act ? accent : text_dim }));
+                                    }
+                                }
+                            }
+                        }
+                        if (app->active_app_tree && app->active_app_tree->root) {
+                            CLAY({
+                                .layout = {
+                                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                    .padding = { 12, 12, 12, 12 },
+                                    .childGap = 8,
+                                },
+                                .backgroundColor = card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(10),
+                            }) {
+                                emit_widget_node(app, 9000u, app->active_app_tree->root, d_inner_w - 24.0f);
+                            }
+                            if (app->active_app_tree->last_action_json[0]) {
+                                emit_wrapped_text(app, app->active_app_tree->last_action_json,
+                                                  strlen(app->active_app_tree->last_action_json),
+                                                  FLY_FONT_MONO, 10, d_inner_w, text_dim);
+                            }
+                        } else {
+                            emit_wrapped_text(app, "No mini-app loaded. Run /app repo-pulse, or ask fly to build a new FLY_MOD_UI mini-app in ext/mini_<name>.c and hot-load it with /hot.",
+                                              134, FLY_FONT_UI, 12, d_inner_w, text_dim);
+                        }
                     } else if (app->drawer_mode == 5) {
                         /* --- Context Breakdown Inspector slide-out panel --- */
                         fly_context_stats_t cs = {};

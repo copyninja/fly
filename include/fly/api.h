@@ -61,12 +61,14 @@ typedef struct fly_flag_def {
     const char     *default_str;
 } fly_flag_def_t;
 
-/* Compile-time FLY_MOD_UI native widget registration (backend-agnostic). */
+/* Compile-time FLY_MOD_UI native widget / live mini-app registration (backend-agnostic). */
 typedef struct fly_ui_widget_def {
-    const char   *name;        /* unique identifier (matched by custom_type or /ui <name>) */
+    const char   *name;        /* unique identifier (matched by custom_type, /app <name>, or @ui:<name>) */
     const char   *title;
     const char   *description;
     fly_status_t (*render_json)(const char *args, void *user_ctx, fly_buf_t *out_fly_ui_json);
+    /* Optional bidirectional handler invoked immediately in-process when a button is clicked. */
+    fly_status_t (*on_action)(const char *action_json, void *user_ctx, fly_buf_t *out_fly_ui_json);
     void         *user_ctx;
 } fly_ui_widget_def_t;
 
@@ -108,5 +110,6 @@ void                                fly_host_ext_unregister_owner(fly_host_ext_s
 [[nodiscard]] const fly_command_def_t *fly_host_command_at(const fly_host_ext_state_t *st, size_t idx);
 [[nodiscard]] size_t                fly_host_ui_widget_count(const fly_host_ext_state_t *st);
 [[nodiscard]] const fly_ui_widget_def_t *fly_host_ui_widget_at(const fly_host_ext_state_t *st, size_t idx);
+[[nodiscard]] const fly_ui_widget_def_t *fly_host_ui_widget_find(const fly_host_ext_state_t *st, const char *name);
 
 #endif /* FLY_API_H */

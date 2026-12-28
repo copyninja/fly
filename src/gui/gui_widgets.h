@@ -65,6 +65,8 @@ typedef struct fly_widget_tree {
     fly_widget_node_t **flat;
     size_t              flat_count;
     size_t              flat_cap;
+    char                app_name[64];  /* owning FLY_MOD_UI mini-app name (for live in-place updates) */
+    char                app_args[256];
     char                last_action_json[1024];
 } fly_widget_tree_t;
 

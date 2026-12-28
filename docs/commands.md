@@ -40,6 +40,8 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/compact [focus notes]` — summarize older conversation turns into a compaction entry (also runs automatically at 80% of context window)
 - `/stats` — display session token/cost stats (with local fallback pricing when omitted), a native model usage bar chart, a 14-day daily token sparkline, and optional `daily_budget_usd` warning
 - `/ctx` (or `/context`) — open the visual Context Inspector slide-out drawer with proportional per-bucket token bars (`System`, `AGENTS.md`, `Plan & Memory`, `User`, `Assistant`, `Tool outputs`, `Images`) and one-click `Compact` (also click `ctx %` in the bottom status bar)
+- `/app [inline] [name [args]]` — open a live native `FLY_MOD_UI` mini-app in the persistent side drawer (or inline in chat with `inline`); buttons with `on_action` execute instantaneously in-process in C without an LLM round-trip, and hot-reload automatically on `/hot`
+- `/apps` — list all installed `FLY_MOD_UI` live mini-apps (includes built-in **`repo-pulse`** dashboard showcase from `ext/mini_repo_dash.c`)
 - `/map [subdir]` — generate a compact `tree-sitter` symbol outline of the workspace (C/Python/JS)
 - `/rewind [apply]` — preview (`git diff --stat`) or restore workspace files to the latest shadow-git turn checkpoint (saves a safety snapshot first; hover any user prompt for per-turn **Rewind** combining file + DAG fork)
 - `/worktree [on|off|status|diff|clean]` — isolate 2×2 parallel panes in lightweight `git worktree` checkouts under `.fly-worktrees/<slot>` on branch `fly/<slot>` (toggleable via the `WT` pill in 2×2 headers; merge or drop directly from `/changes`)

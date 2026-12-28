@@ -271,10 +271,13 @@ typedef struct gui_app {
     char                 *q_prompt_queue[4][8];
     size_t                q_queue_len[4];
 
-    /* G4: Pinned split Artifact Drawer (0=pinned block, 1=Tour, 2=Workspace git changes) */
+    /* G4: Pinned split Artifact Drawer (0=pinned, 1=Tour, 2=Changes, 3=Settings, 4=Logs, 5=Ctx, 6=Mini-App) */
     bool                  show_drawer;
     int                   drawer_mode;
     uint32_t              pinned_block_id;
+    char                  active_app_name[64];
+    char                  active_app_args[256];
+    fly_widget_tree_t    *active_app_tree;
     size_t                tour_active_idx;
     uint32_t              tour_done_mask;
     fly_git_changes_t     git_changes;

@@ -374,3 +374,13 @@ const fly_ui_widget_def_t *fly_host_ui_widget_at(const fly_host_ext_state_t *st,
     if (st == nullptr || idx >= st->ui_widgets_len) return nullptr;
     return &st->ui_widgets[idx];
 }
+
+const fly_ui_widget_def_t *fly_host_ui_widget_find(const fly_host_ext_state_t *st, const char *name) {
+    if (st == nullptr || name == nullptr || !name[0]) return nullptr;
+    for (size_t i = 0; i < st->ui_widgets_len; ++i) {
+        if (st->ui_widgets[i].name != nullptr && strcmp(st->ui_widgets[i].name, name) == 0) {
+            return &st->ui_widgets[i];
+        }
+    }
+    return nullptr;
+}
