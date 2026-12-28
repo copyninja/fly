@@ -6362,7 +6362,7 @@ static void emit_markdown_block(gui_app_t *app, uint32_t sel_block_id, const cha
                         .backgroundColor = app->th.card_hi,
                     }) {
                         for (size_t c = 0; c < ncols; c++) {
-                            CLAY({ .layout = { .sizing = { CLAY_SIZING_PERCENT(1.0f / (float)ncols), CLAY_SIZING_FIT(0) } } }) {
+                            CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_PERCENT(1.0f / (float)ncols), CLAY_SIZING_FIT(0) } } }) {
                                 emit_md_inline(app, hcells[c], hlens[c], FLY_FONT_UI_BOLD, 14, (table_w - 20.0f) / (float)ncols, text_hi);
                             }
                         }
@@ -6378,7 +6378,7 @@ static void emit_markdown_block(gui_app_t *app, uint32_t sel_block_id, const cha
                             .backgroundColor = (ridx % 2 == 1) ? app->th.card : app->th.bg,
                         }) {
                             for (size_t c = 0; c < ncols; c++) {
-                                CLAY({ .layout = { .sizing = { CLAY_SIZING_PERCENT(1.0f / (float)ncols), CLAY_SIZING_FIT(0) } } }) {
+                                CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_PERCENT(1.0f / (float)ncols), CLAY_SIZING_FIT(0) } } }) {
                                     if (c < nc) emit_md_inline(app, cells[c], clens[c], FLY_FONT_UI, 14, (table_w - 20.0f) / (float)ncols, text_dim);
                                 }
                             }
@@ -6421,6 +6421,7 @@ static void emit_markdown_block(gui_app_t *app, uint32_t sel_block_id, const cha
             case FLY_MD_QUOTE:
                 CLAY({
                     .layout = {
+                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
                         .sizing = { CLAY_SIZING_GROW(0, max_w), CLAY_SIZING_FIT(0) },
                         .padding = { 10, 10, 4, 4 },
                     },
@@ -6440,7 +6441,7 @@ static void emit_markdown_block(gui_app_t *app, uint32_t sel_block_id, const cha
                     },
                 }) {
                     CLAY_TEXT(CLAY_STRING("-"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = accent }));
-                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                    CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
                         emit_md_inline(app, ml.text, ml.len, FLY_FONT_UI, 15, max_w - 24.0f - (float)ml.level * 12.0f, text_hi);
                     }
                 }
@@ -6456,7 +6457,7 @@ static void emit_markdown_block(gui_app_t *app, uint32_t sel_block_id, const cha
                 }) {
                     CLAY_TEXT(str_arena_put(&app->sarena, ml.prefix, ml.prefix_len),
                               CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = accent }));
-                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                    CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
                         emit_md_inline(app, ml.text, ml.len, FLY_FONT_UI, 15, max_w - 30.0f - (float)ml.level * 12.0f, text_hi);
                     }
                 }
@@ -6472,7 +6473,7 @@ static void emit_markdown_block(gui_app_t *app, uint32_t sel_block_id, const cha
                     },
                 }) {
                     emit_ui_icon(app, ml.checked ? FLY_ICON_CHECK : FLY_ICON_CIRCLE, 15.0f, ml.checked ? app->th.green : text_dim);
-                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                    CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
                         emit_md_inline(app, ml.text, ml.len, FLY_FONT_UI, 15, max_w - 30.0f - (float)ml.level * 12.0f, ml.checked ? text_hi : text_dim);
                     }
                 }
@@ -6564,7 +6565,7 @@ static void emit_diff_block(gui_app_t *app, fly_ui_block_t *blk, float max_w) {
         fly_diff_pair_t *pairs = nullptr;
         size_t pcnt = 0;
         fly_diff_build_split(blk->text, blk->len, &pairs, &pcnt);
-        float half_w = (max_w - 24.0f) * 0.5f;
+        float half_w = (max_w - 40.0f) * 0.5f; /* gap and padding, plus a little so Clay never wraps a line again */
         for (size_t i = 0; i < pcnt; i++) {
             const fly_diff_pair_t *p = &pairs[i];
             if (p->is_hunk) {
@@ -6604,7 +6605,7 @@ static void emit_diff_block(gui_app_t *app, fly_ui_block_t *blk, float max_w) {
             } else {
                 CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 6 } }) {
                     CLAY({
-                        .layout = { .sizing = { CLAY_SIZING_PERCENT(0.5f), CLAY_SIZING_FIT(0) }, .padding = { 5, 5, 2, 2 } },
+                        .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_PERCENT(0.5f), CLAY_SIZING_FIT(0) }, .padding = { 5, 5, 2, 2 } },
                         .backgroundColor = (p->left_kind == FLY_DIFF_DEL) ? bg_del : bg_none,
                         .cornerRadius = CLAY_CORNER_RADIUS(3),
                     }) {
@@ -6614,7 +6615,7 @@ static void emit_diff_block(gui_app_t *app, fly_ui_block_t *blk, float max_w) {
                         }
                     }
                     CLAY({
-                        .layout = { .sizing = { CLAY_SIZING_PERCENT(0.5f), CLAY_SIZING_FIT(0) }, .padding = { 5, 5, 2, 2 } },
+                        .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_PERCENT(0.5f), CLAY_SIZING_FIT(0) }, .padding = { 5, 5, 2, 2 } },
                         .backgroundColor = (p->right_kind == FLY_DIFF_ADD) ? bg_add : bg_none,
                         .cornerRadius = CLAY_CORNER_RADIUS(3),
                     }) {
@@ -6677,7 +6678,7 @@ static void emit_diff_block(gui_app_t *app, fly_ui_block_t *blk, float max_w) {
             if (ll >= 1 && ln[0] == '+' && (ll < 2 || ln[1] != '+')) { tc = c_add; bg = bg_add; }
             else if (ll >= 1 && ln[0] == '-' && (ll < 2 || ln[1] != '-')) { tc = c_del; bg = bg_del; }
             CLAY({
-                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 6, 6, 2, 2 } },
+                .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 6, 6, 2, 2 } },
                 .backgroundColor = bg,
                 .cornerRadius = CLAY_CORNER_RADIUS(3),
             }) {
@@ -6709,6 +6710,7 @@ void emit_diff_lines(gui_app_t *app, const char *text, size_t len, float max_w) 
 
         CLAY({
             .layout = {
+                .layoutDirection = CLAY_TOP_TO_BOTTOM,
                 .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
                 .padding = { 6, 6, 2, 2 },
             },
@@ -6795,10 +6797,14 @@ void emit_widget_node(gui_app_t *app, uint32_t blk_id, fly_widget_node_t *wn, fl
             break;
         }
         case FLY_W_HEADING:
-            emit_wrapped_text(app, wn->label, strlen(wn->label), FLY_FONT_UI, 15, max_w, widget_tone_color(&app->th, wn->tone, accent));
+            CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM } }) {
+                emit_wrapped_text(app, wn->label, strlen(wn->label), FLY_FONT_UI, 15, max_w, widget_tone_color(&app->th, wn->tone, accent));
+            }
             break;
         case FLY_W_TEXT:
-            emit_wrapped_text(app, wn->label, strlen(wn->label), FLY_FONT_UI, 14, max_w, widget_tone_color(&app->th, wn->tone, text_hi));
+            CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM } }) {
+                emit_wrapped_text(app, wn->label, strlen(wn->label), FLY_FONT_UI, 14, max_w, widget_tone_color(&app->th, wn->tone, text_hi));
+            }
             break;
         case FLY_W_BADGE: {
             Clay_Color tc = widget_tone_color(&app->th, wn->tone, green);
@@ -9446,7 +9452,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
 
                         if (app->favorite_count == 0) {
                             CLAY({
-                                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 18, 18, 18, 18 } },
+                                .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 18, 18, 18, 18 } },
                                 .backgroundColor = card,
                                 .cornerRadius = CLAY_CORNER_RADIUS(9),
                                 .border = { .color = border, .width = { 1, 1, 1, 1, 0 } },
@@ -9848,7 +9854,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                             .cornerRadius = CLAY_CORNER_RADIUS(6),
                                             .border = { .color = border, .width = { 1, 1, 1, 1, 0 } },
                                         }) {
-                                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                                            CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
                                                 emit_wrapped_text(app, wt->last_action_json, strlen(wt->last_action_json),
                                                                   FLY_FONT_MONO, 12, stream_inner_w - 130.0f, text_hi);
                                             }
@@ -11217,6 +11223,29 @@ static bool selftest_window(void) {
         Clay_BoundingBox last = Clay_GetElementData(CLAY_IDI("GridPane", 3)).boundingBox;
         Clay_BoundingBox comp = Clay_GetElementData(CLAY_ID("ComposerRow")).boundingBox;
         ok = ok && fabsf(last.x + last.width - 994.0f) < 1.5f && last.y + last.height <= comp.y && comp.y + comp.height <= 676.0f;
+        /* Wrapped lines stack; Clay lays children out sideways unless the container says otherwise. */
+        app->grid_2x2 = false;
+        app->auto_scroll = app->stream_follow = true;
+        char lng[1400] = "- ";
+        for (int i = 0; i < 90; i++) strcat(lng, "plain words ");
+        uint32_t li = fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Assistant", lng, false)->id;
+        lng[0] = '+';
+        uint32_t di = fly_blocks_push(&app->blocks, FLY_BLK_DIFF, "a.c", lng, false)->id;
+        (void)layout_frame(app, &unsettled);
+        size_t stacked = 0;
+        Clay_BoundingBox prev = { 0 };
+        for (size_t i = 0; i < app->sel_line_count; i++) {
+            if (app->sel_lines[i].block_id != li) continue;
+            Clay_BoundingBox b = Clay_GetElementData(CLAY_IDI("SelLn", (uint32_t)i)).boundingBox;
+            if (stacked > 0 && (fabsf(b.x - prev.x) > 0.5f || b.y <= prev.y)) { stacked = 0; break; }
+            prev = b;
+            stacked++;
+        }
+        float dh = Clay_GetElementData(CLAY_IDI("BlockCard", di)).boundingBox.height;
+        if (stacked < 3 || dh < 90.0f) {
+            printf("  window      wrapped lines FAILED (list lines %zu, diff height %.0f)\n", stacked, (double)dh);
+            ok = false;
+        }
         fly_clay_destroy(&app->clay);
     }
     char esc[] = "a\\nb\\\\n";

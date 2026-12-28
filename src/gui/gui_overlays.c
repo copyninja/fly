@@ -167,7 +167,7 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                 }
 
                 CLAY({
-                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 10, 10, 6, 6 } },
+                    .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 10, 10, 6, 6 } },
                     .backgroundColor = bg, .cornerRadius = CLAY_CORNER_RADIUS(6),
                     .border = { .color = border, .width = { 1, 1, 1, 1, 0 } },
                 }) {
