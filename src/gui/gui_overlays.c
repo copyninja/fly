@@ -320,6 +320,43 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                     CLAY_TEXT(str_arena_cstr(&app->sarena, more),
                               CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = amber }));
                 }
+                if (app->approval_can_exact || app->approval_can_tool || app->approval_prefix[0]) {
+                    CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 8, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+                        CLAY_TEXT(CLAY_STRING("Always allow in"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_dim }));
+                        if (true) {
+                            CLAY({
+                                .id = CLAY_ID("ApproveScope"),
+                                .layout = { .padding = { 10, 10, 6, 6 } },
+                                .backgroundColor = Clay_Hovered() ? accent_bg : card_hi, .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) { CLAY_TEXT(app->approval_session_only ? CLAY_STRING("this session (click to change)") : CLAY_STRING("this project (click to change)"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_hi, .wrapMode = CLAY_TEXT_WRAP_NONE })); }
+                        }
+                    }
+                    CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 8 } }) {
+                        char plabel[96];
+                        snprintf(plabel, sizeof(plabel), "Anything starting with: %s", app->approval_prefix);
+                        if (app->approval_can_exact) {
+                            CLAY({
+                                .id = CLAY_ID("ApproveExact"),
+                                .layout = { .padding = { 10, 10, 6, 6 } },
+                                .backgroundColor = Clay_Hovered() ? accent_bg : card_hi, .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) { CLAY_TEXT(CLAY_STRING("This exact command"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_hi, .wrapMode = CLAY_TEXT_WRAP_NONE })); }
+                        }
+                        if (app->approval_prefix[0]) {
+                            CLAY({
+                                .id = CLAY_ID("ApprovePrefix"),
+                                .layout = { .padding = { 10, 10, 6, 6 } },
+                                .backgroundColor = Clay_Hovered() ? accent_bg : card_hi, .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) { CLAY_TEXT(str_arena_cstr(&app->sarena, plabel), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_hi, .wrapMode = CLAY_TEXT_WRAP_NONE })); }
+                        }
+                        if (app->approval_can_tool) {
+                            CLAY({
+                                .id = CLAY_ID("ApproveTool"),
+                                .layout = { .padding = { 10, 10, 6, 6 } },
+                                .backgroundColor = Clay_Hovered() ? accent_bg : card_hi, .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) { CLAY_TEXT(CLAY_STRING("This tool, with any input"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_hi, .wrapMode = CLAY_TEXT_WRAP_NONE })); }
+                        }
+                    }
+                }
                 CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 8 } }) {
                     CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                     CLAY({
@@ -581,7 +618,7 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
             }
         }
 
-        /* --- Sidebar Session Right-Click Menu (Rename / Fork / Delete) --- */
+        /* --- Session Right-Click Menu (Rename / Fork / Delete) --- */
         if (app->show_sess_ctx) {
             float mx0 = app->sess_ctx_x, my0 = app->sess_ctx_y;
             if (mx0 + 180.0f > (float)app->win_w) mx0 = (float)app->win_w - 186.0f;
@@ -829,6 +866,10 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                         CLAY_TEXT(str_arena_cstr(&app->sarena, items[i].hint),
                                   CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = sel ? accent : text_dim }));
                     }
+                }
+                if (sess_mode && pcount > 0) {
+                    CLAY_TEXT(CLAY_STRING("Right-click a session to rename, fork or delete it"),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
                 }
                 if (pcount > FLY_PALETTE_ROWS) {
                     char pos[48];

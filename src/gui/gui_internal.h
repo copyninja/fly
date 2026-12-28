@@ -106,6 +106,8 @@ typedef enum : uint8_t {
     UI_EV_MODEL_TEST_DONE,
     UI_EV_RELOAD_DONE,
     UI_EV_HOT_MOD_DONE,
+    UI_EV_HISTORY_JOB_DONE,
+    UI_EV_TOOL_ALLOWED, /* name = slot digit, or "" for the main agent; text = why it ran without asking */
 } ui_ev_kind_t;
 
 typedef struct ui_ev {
@@ -132,9 +134,20 @@ typedef struct ui_ev_queue {
 #define FLY_PALETTE_MAX  128
 #define FLY_PALETTE_ROWS 10
 
+typedef enum : uint8_t { OUTLINE_PROMPT, OUTLINE_FILE, OUTLINE_ERROR } outline_kind_t;
+
+typedef struct outline_row {
+    uint32_t       block; /* index in the block stream */
+    outline_kind_t kind;
+} outline_row_t;
+
+/* Control tab cache: filenames and skill paths, rebuilt only when cwd/session/tools change. */
+#define FLY_CONTROL_MAX 32
+enum { CTRL_TOOLS = 1 << 0, CTRL_AGENTS = 1 << 1, CTRL_MCP = 1 << 2, CTRL_SKILLS = 1 << 3,
+       CTRL_DEFAULTS = 1 << 4, CTRL_PROJECT = 1 << 5, CTRL_INHERITED = 1 << 6 };
+
 typedef enum : uint8_t {
     FOCUS_COMPOSER = 0,
-    FOCUS_SEARCH,
     FOCUS_PALETTE,
     FOCUS_MODELS,
     FOCUS_CFG_MODEL,
@@ -154,6 +167,8 @@ typedef struct history_item {
     char *text;
     char *dir;  /* folder it was last used in */
     int   uses;
+    uint64_t ts_ms; /* last use; 0 = unknown */
+    int   ok;       /* last run of a !command: 1 worked, 0 failed, -1 unknown */
 } history_item_t;
 
 typedef struct history_vec {
@@ -247,18 +262,30 @@ typedef struct gui_app {
     char                  title_requested_sid[64];
 
 
-    /* Sidebar: SQLite sessions & FTS5 search (lazy paginated loading) */
+    /* Sidebar: outline of the current session, or the Control tab. Outline rows are rebuilt every frame. */
     bool                  show_sidebar;
+    int                   sidebar_tab; /* 0 = Outline, 1 = Control */
+    uint32_t              control_open; /* CTRL_* sections expanded in the Control tab */
+    char                  control_key_cwd[1024];
+    char                  control_key_session[64];
+    size_t                control_key_tools, control_key_mcp;
+    char                  control_agents[FLY_CONTROL_MAX][1152];
+    size_t                control_agents_len;
+    bool                  control_agents_blocked; /* folder trust is "deny": no project files are loaded */
+    fly_skill_entry_t     control_skills[FLY_CONTROL_MAX];
+    size_t                control_skills_len;
+    size_t                control_allow_project, control_allow_session, control_memory_project;
+    char                  control_trust[16];
+    outline_row_t        *outline;
+    size_t                outline_len, outline_cap;
+    size_t                outline_first, outline_end; /* rows on screen */
+    size_t                outline_seen;               /* row count at the last frame, 0 = just opened */
+    bool                  outline_follow;
+    /* Sessions and text search hits, shown in the palette */
     fly_session_record_t *sessions;
     size_t                session_count;
-    size_t                session_total;
-    size_t                session_limit;
-    bool                  sidebar_cwd_only;
     fly_fts_hit_t        *fts_hits;
     size_t                fts_count;
-    char                  search_buf[256];
-    size_t                search_len;
-    size_t                search_caret;
 
     /* Composer (Indic-safe grapheme cluster caret + IME) */
     char                  input_buf[FLY_COMPOSER_MAX];
@@ -269,6 +296,11 @@ typedef struct gui_app {
     char                  ime_preedit[256];
     focus_target_t        focus;
     history_vec_t         history;
+    char                  ghost[304];      /* grey rest of a suggested !command, drawn after the caret; empty = none */
+    char                  ghost_for[304];  /* the line it was made for; empty = look again */
+    pthread_t             history_worker;  /* /history import and /history test */
+    bool                  history_worker_active;
+    char                  history_import_path[1080]; /* empty = the job is /history test */
 
     /* Input field selection & kill-ring (Cmd+A, Shift+arrows, Ctrl+K/U/W/Y) */
     bool                  input_sel_active;
@@ -281,6 +313,7 @@ typedef struct gui_app {
     float                 stream_scroll_y;
     bool                  auto_scroll;     /* one-shot: jump to the bottom on the next frame */
     bool                  stream_follow;   /* the reader is at the bottom, so new output keeps scrolling */
+    size_t                stream_clear_at; /* block count when Ctrl+L / /clear pushed the view down; 0 = none */
     float                 stream_view_w, stream_view_h;
     bool                  pane_follow[4];
     scrollbar_info_t      scrollbars[3]; /* 0=Stream, 1=Sidebar, 2=ArtifactDrawer */
@@ -539,7 +572,10 @@ typedef struct gui_app {
     bool                   approval_closing;
     bool                   approval_abort[5]; /* [slot + 1]: that agent was stopped */
     bool                   approval_decided;
-    bool                   approval_allow;
+    int                    approval_answer;    /* fly_approval_t */
+    char                   approval_prefix[64]; /* what "always allow" can offer; see fly_approval_req_t */
+    bool                   approval_can_exact;
+    bool                   approval_can_tool;
     int                    approval_slot;
     char                   approval_tool[64];
     char                   approval_cwd[1024];
@@ -547,6 +583,7 @@ typedef struct gui_app {
     approval_ctx_t         approval_ctx[5];
     /* UI thread only */
     bool                   show_approval;
+    bool                   approval_session_only; /* "always" means this session, not this project */
     fly_wrapped_line_t    *approval_lines;
     size_t                 approval_line_count;
     bool                   main_stopped;

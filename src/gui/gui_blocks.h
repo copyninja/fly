@@ -42,6 +42,7 @@ typedef struct fly_ui_block {
     char             meta[128];    /* duration, exit pill, line counts */
     char             summary[160]; /* tools: the command, path or query, on one line */
     char             call_id[64];  /* tools: matches a result to its start when several run at once */
+    char             allowed_by[64]; /* tools: why it ran without asking in ask mode */
     uint64_t         start_ms;     /* tools: when it started, 0 for reloaded sessions */
     char            *args;         /* tools: heap-owned readable input */
     char            *text;         /* heap-owned UTF-8 (tools: output) */

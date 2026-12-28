@@ -1,5 +1,6 @@
 #include "gui_docx.h"
 #include "gui_export.h"
+#include "gui_md.h"
 #include "gui_viz.h"
 #include "gui_widgets.h"
 
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -234,6 +236,141 @@ static void render_markdown(const fly_block_stream_t *bs, const fly_export_meta_
     }
 }
 
+/* Replies are untrusted text, so only plain web and mail links become clickable. */
+static bool md_safe_url(const char *u, size_t n) {
+    static const char *const ok[] = { "https://", "http://", "mailto:" };
+    for (int i = 0; i < 3; i++) if (n > strlen(ok[i]) && strncasecmp(u, ok[i], strlen(ok[i])) == 0) return true;
+    return false;
+}
+
+static void md_html_inline(fly_buf_t *b, const char *text, size_t len) {
+    static const char *const tags[] = {
+        [FLY_MD_SPAN_BOLD] = "strong", [FLY_MD_SPAN_ITALIC] = "em", [FLY_MD_SPAN_CODE] = "code", [FLY_MD_SPAN_LINK] = "a", [FLY_MD_SPAN_STRIKE] = "del",
+    };
+    if (len == 0) return;
+    fly_md_span_t *sp = malloc(len * sizeof(*sp)); /* a span has at least one byte, so nothing is cut off */
+    if (!sp) { buf_html_esc(b, text, len); return; }
+    size_t n = fly_md_parse_inline(text, len, sp, len);
+    for (size_t i = 0; i < n; i++) {
+        const char *tag = sp[i].kind == FLY_MD_SPAN_LINK && !md_safe_url(sp[i].url, sp[i].url_len) ? nullptr : tags[sp[i].kind];
+        if (tag) { buf_cstr(b, "<"); buf_cstr(b, tag); }
+        if (tag && sp[i].kind == FLY_MD_SPAN_LINK) { buf_cstr(b, " href=\""); buf_html_esc(b, sp[i].url, sp[i].url_len); buf_cstr(b, "\""); }
+        if (tag) buf_cstr(b, ">");
+        buf_html_esc(b, sp[i].ptr, sp[i].len);
+        if (tag) { buf_cstr(b, "</"); buf_cstr(b, tag); buf_cstr(b, ">"); }
+    }
+    free(sp);
+}
+
+/* Close the open p, ul, ol or blockquote and open `want` (nullptr = none). False = it was already open. */
+static bool md_html_open(fly_buf_t *b, const char **open, const char *want) {
+    if (*open && want && strcmp(*open, want) == 0) return false;
+    if (*open) { buf_cstr(b, "</"); buf_cstr(b, *open); buf_cstr(b, ">"); }
+    if (want) { buf_cstr(b, "<"); buf_cstr(b, want); buf_cstr(b, ">"); }
+    *open = want;
+    return true;
+}
+
+static void md_html_row(fly_buf_t *b, const char *line, size_t len, const char *cell) {
+    const char *cells[64];
+    size_t lens[64];
+    size_t n = fly_md_split_table_row(line, len, cells, lens, 64);
+    buf_cstr(b, "<tr>");
+    for (size_t c = 0; c < n; c++) {
+        buf_cstr(b, "<"); buf_cstr(b, cell); buf_cstr(b, ">");
+        md_html_inline(b, cells[c], lens[c]);
+        buf_cstr(b, "</"); buf_cstr(b, cell); buf_cstr(b, ">");
+    }
+    buf_cstr(b, "</tr>");
+}
+
+/* The line at *pos, without its line ending; moves *pos past it. */
+static const char *md_next_line(const char *text, size_t len, size_t *pos, size_t *out_len) {
+    const char *line = text + *pos, *nl = memchr(line, '\n', len - *pos);
+    size_t n = nl ? (size_t)(nl - line) : len - *pos;
+    *pos += n + (nl ? 1 : 0);
+    *out_len = n > 0 && line[n - 1] == '\r' ? n - 1 : n;
+    return line;
+}
+
+static void md_html(fly_buf_t *b, const char *text, size_t len) {
+    const char *open = nullptr;
+    bool fence = false; /* finished replies have code split out already, stopped ones may not */
+    size_t pos = 0;
+    while (pos < len) {
+        size_t n, next_n = 0;
+        const char *line = md_next_line(text, len, &pos, &n);
+        size_t ind = 0;
+        while (ind < n && (line[ind] == ' ' || line[ind] == '\t')) ind++;
+        if (n - ind >= 3 && strncmp(line + ind, "```", 3) == 0) {
+            (void)md_html_open(b, &open, nullptr);
+            buf_cstr(b, fence ? "</pre>" : "<pre>");
+            fence = !fence;
+            continue;
+        }
+        if (fence) { buf_html_esc(b, line, n); buf_cstr(b, "\n"); continue; }
+        if (ind == n) { /* a blank line ends a paragraph or quote, but not a list */
+            if (open && (strcmp(open, "p") == 0 || strcmp(open, "blockquote") == 0)) (void)md_html_open(b, &open, nullptr);
+            continue;
+        }
+        size_t after = pos;
+        const char *next = pos < len ? md_next_line(text, len, &after, &next_n) : nullptr;
+        if (next && memchr(line, '|', n) && fly_md_is_table_sep(next, next_n)) {
+            (void)md_html_open(b, &open, nullptr);
+            buf_cstr(b, "<table>");
+            md_html_row(b, line, n, "th");
+            pos = after;
+            while (pos < len) {
+                after = pos;
+                line = md_next_line(text, len, &after, &n);
+                if (!memchr(line, '|', n)) break;
+                md_html_row(b, line, n, "td");
+                pos = after;
+            }
+            buf_cstr(b, "</table>");
+            continue;
+        }
+
+        fly_md_line_t ml = fly_md_classify_line(line, n);
+        char tag[96];
+        switch (ml.kind) {
+            case FLY_MD_RULE:
+                (void)md_html_open(b, &open, nullptr);
+                buf_cstr(b, "<hr>");
+                break;
+            case FLY_MD_HEADING: /* h1 is the page title */
+                (void)md_html_open(b, &open, nullptr);
+                snprintf(tag, sizeof(tag), "<h%d>", ml.level + 1);
+                buf_cstr(b, tag);
+                md_html_inline(b, ml.text, ml.len);
+                snprintf(tag, sizeof(tag), "</h%d>", ml.level + 1);
+                buf_cstr(b, tag);
+                break;
+            case FLY_MD_BULLET:
+            case FLY_MD_TASK:
+            case FLY_MD_ORDERED: {
+                /* Deeper items are indented, not nested; the value keeps the numbering when a bullet comes between. */
+                bool num = ml.kind == FLY_MD_ORDERED;
+                (void)md_html_open(b, &open, num ? "ol" : "ul");
+                char value[32] = "";
+                if (num) snprintf(value, sizeof(value), " value=\"%d\"", (int)strtol(ml.prefix, nullptr, 10));
+                snprintf(tag, sizeof(tag), "<li%s%s style=\"margin-left:%dem\">", value, ml.kind == FLY_MD_TASK ? " class=\"task\"" : "", ml.level * 3 / 2);
+                buf_cstr(b, tag);
+                if (ml.kind == FLY_MD_TASK) buf_cstr(b, ml.checked ? "<input type=\"checkbox\" disabled checked> " : "<input type=\"checkbox\" disabled> ");
+                md_html_inline(b, ml.text, ml.len);
+                buf_cstr(b, "</li>");
+                break;
+            }
+            default:
+                if (!md_html_open(b, &open, ml.kind == FLY_MD_QUOTE ? "blockquote" : "p")) buf_cstr(b, "<br>");
+                md_html_inline(b, ml.text, ml.len);
+                break;
+        }
+    }
+    (void)md_html_open(b, &open, nullptr);
+    if (fence) buf_cstr(b, "</pre>");
+}
+
 static void render_html(const fly_block_stream_t *bs, const fly_export_meta_t *meta, fly_buf_t *b) {
     const char *title = (meta && meta->session_name && meta->session_name[0])
         ? meta->session_name
@@ -259,6 +396,11 @@ static void render_html(const fly_block_stream_t *bs, const fly_export_meta_t *m
         ".user .hdr{color:#56a8ff}.error .hdr{color:#f87878}.diff .hdr{color:#70d6a4}.thinking .hdr{color:#f6ba5c}"
         "pre{background:#0e1117;border:1px solid #2b3344;border-radius:7px;padding:12px;overflow-x:auto;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0;white-space:pre-wrap;word-break:break-word}"
         ".prose{white-space:pre-wrap;word-break:break-word}"
+        ".md{overflow-wrap:break-word}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}"
+        ".md h2{font-size:20px}.md h3{font-size:18px}.md h4{font-size:16px}.md h5{font-size:15px}.md h2,.md h3,.md h4,.md h5{line-height:1.3;margin:18px 0 8px}"
+        ".md p,.md ul,.md ol,.md table,.md pre,.md blockquote{margin:10px 0}.md ul,.md ol{padding-left:24px}.md li{margin:3px 0}.md li.task{list-style:none}"
+        ".md code{background:#0e1117;border-radius:4px;padding:1px 5px;font:13px ui-monospace,SFMono-Regular,Menlo,monospace}.md a{color:#56a8ff}"
+        ".md blockquote{border-left:3px solid #56a8ff;padding:2px 12px;color:#96a4ba}.md hr{border:0;border-top:1px solid #323a4a;margin:16px 0}"
         ".d-add{background:#163427;color:#70e0a8;display:block;padding:1px 6px}"
         ".d-del{background:#3a1a1e;color:#f87a7a;display:block;padding:1px 6px}"
         ".d-hunk{background:#182a42;color:#66b8ff;display:block;padding:2px 6px}"
@@ -354,6 +496,10 @@ static void render_html(const fly_block_stream_t *bs, const fly_export_meta_t *m
             buf_cstr(b, "<pre>");
             if (wt->raw_json) buf_html_esc(b, wt->raw_json, strlen(wt->raw_json));
             buf_cstr(b, "</pre>");
+        } else if (blk->kind == FLY_BLK_PROSE && blk->text && blk->len > 0) {
+            buf_cstr(b, "<div class=\"md\">");
+            md_html(b, blk->text, blk->len);
+            buf_cstr(b, "</div>");
         } else if (blk->text && blk->len > 0) {
             buf_cstr(b, "<div class=\"prose\">");
             buf_html_esc(b, blk->text, blk->len);
@@ -604,6 +750,25 @@ bool fly_export_self_test(void) {
     bool html_ok = fly_export_render(&bs, &meta, FLY_EXPORT_HTML, &html, &html_len) &&
                    html && strstr(html, "&lt;script&gt;") && strstr(html, "<svg width=\"10\"");
     free(html);
+
+    static const struct { const char *md, *html; } k_md[] = {
+        { "## Hi **b**", "<h3>Hi <strong>b</strong></h3>" },
+        { "a `x<y`\nb\n\nc", "<p>a <code>x&lt;y</code><br>b</p><p>c</p>" },
+        { "- a\n\n- b\n2. c", "<ul><li style=\"margin-left:0em\">a</li><li style=\"margin-left:0em\">b</li></ul><ol><li value=\"2\" style=\"margin-left:0em\">c</li></ol>" },
+        { "|A|B|\r\n|-|-|\r\n|1|*2*|\r\nend", "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td><em>2</em></td></tr></table><p>end</p>" },
+        { "[s](https://x.y/?a=\"b) [j](javascript:x)", "<p><a href=\"https://x.y/?a=&quot;b\">s</a> j</p>" },
+        { "> q\n---\n```c\n**x** <b>", "<blockquote>q</blockquote><hr><pre>**x** &lt;b&gt;\n</pre>" },
+        { "<script>x</script>", "<p>&lt;script&gt;x&lt;/script&gt;</p>" },
+    };
+    for (size_t i = 0; i < sizeof(k_md) / sizeof(k_md[0]); i++) {
+        fly_buf_t mb;
+        fly_buf_init(&mb);
+        md_html(&mb, k_md[i].md, strlen(k_md[i].md));
+        bool same = mb.data && strcmp(mb.data, k_md[i].html) == 0;
+        if (!same) fprintf(stderr, "export markdown %zu: %s\n", i, mb.data ? mb.data : "");
+        html_ok = html_ok && same;
+        fly_buf_free(&mb);
+    }
 
     char *js = nullptr; size_t js_len = 0;
     bool js_ok = false;

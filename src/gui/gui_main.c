@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE 1 /* dirent d_type */
 #define _DEFAULT_SOURCE 1
 
+#include "fly/allow.h"
 #include "fly/docs.h"
 #include "fly/registry.h"
 #include "fly/runtime.h"
@@ -230,7 +231,7 @@ static void caret_reset(gui_app_t *app) {
 /* Newest at the end; using a text again moves it there. */
 static void history_push(history_vec_t *h, const char *s, const char *dir, int uses) {
     if (!s || s[0] == '\0') return;
-    history_item_t it = { .text = strdup(s), .dir = strdup(dir), .uses = uses };
+    history_item_t it = { .text = strdup(s), .dir = strdup(dir), .uses = uses, .ts_ms = fly_now_ms(), .ok = -1 };
     size_t at = h->count;
     while (at > 0 && strcmp(h->items[at - 1].text, s) != 0) at--;
     if (at > 0 && it.text && it.dir) {
@@ -305,15 +306,88 @@ static void history_import_file(fly_store_t *store, const char *db_path) {
     if (ok) (void)unlink(path);
 }
 
+static void history_free(history_vec_t *h);
+
 static void history_load(history_vec_t *h, fly_store_t *store, const char *db_path) {
     history_import_file(store, db_path);
     fly_history_record_t *rows = nullptr;
     size_t n = 0;
-    if (!store || fly_store_history_list(store, 5000, &rows, &n) != FLY_OK) return;
-    for (size_t i = 0; i < n; i++) {
-        if (rows[i].text && rows[i].cwd) history_push(h, rows[i].text, rows[i].cwd, (int)rows[i].uses);
+    if (!store || fly_store_history_list(store, 20000, &rows, &n) != FLY_OK) return;
+    history_item_t *items = n > 0 ? malloc(n * sizeof(*items)) : nullptr;
+    if (items) {
+        history_free(h);
+        h->items = items;
+        h->cap = n;
+        for (size_t i = 0; i < n; i++) {
+            if (!rows[i].text || !rows[i].cwd) continue;
+            h->items[h->count++] = (history_item_t){ .text = rows[i].text, .dir = rows[i].cwd, .uses = (int)rows[i].uses, .ts_ms = rows[i].ts_ms, .ok = rows[i].ok };
+            rows[i].text = rows[i].cwd = nullptr; /* moved, not copied */
+        }
+        h->cursor = (int)h->count;
     }
     fly_history_record_array_free(rows, n);
+}
+
+/* A typed path as a shell would read it: ~ is home, and anything relative starts in the workspace. */
+static void typed_path(const gui_app_t *app, const char *in, char *out, size_t cap) {
+    const char *home = getenv("HOME");
+    if (in[0] == '~' && (in[1] == '/' || in[1] == '\0') && home && home[0]) snprintf(out, cap, "%s%s", home, in + 1);
+    else if (in[0] == '/') snprintf(out, cap, "%s", in);
+    else snprintf(out, cap, "%s/%s", strcmp(app->rt->cwd, "/") == 0 ? "" : app->rt->cwd, in);
+}
+
+/* The shell history file to offer for import: $HISTFILE, then zsh, then bash. */
+static bool shell_history_path(char *out, size_t cap) {
+    const char *home = getenv("HOME"), *hf = getenv("HISTFILE");
+    if (hf && hf[0] && snprintf(out, cap, "%s", hf) < (int)cap && access(out, R_OK) == 0) return true;
+    static const char *const names[] = { ".zsh_history", ".bash_history" };
+    for (int i = 0; home && home[0] && i < 2; i++) {
+        if (snprintf(out, cap, "%s/%s", home, names[i]) < (int)cap && access(out, R_OK) == 0) return true;
+    }
+    return false;
+}
+
+/* Has its own database connection: a transaction on the shared one would mix with other threads' writes. */
+static void *history_worker_main(void *arg) {
+    gui_app_t *app = (gui_app_t *)arg;
+    const char *path = app->history_import_path;
+    char msg[640];
+    fly_store_t *store = nullptr;
+    bool ok = fly_store_open(app->rt->db_path, &store) == FLY_OK;
+    if (path[0]) {
+        size_t n = 0;
+        fly_status_t st = ok ? fly_store_history_import(store, path, &n) : FLY_ERR_IO;
+        ok = st == FLY_OK;
+        const char *base = strrchr(path, '/');
+        if (ok) snprintf(msg, sizeof(msg), "Imported %zu commands, recognized secrets removed. Type ! to use them", n);
+        else snprintf(msg, sizeof(msg), st == FLY_ERR_NOT_FOUND ? "Can't read %.100s" : "Nothing imported from %.100s", base ? base + 1 : path);
+    } else {
+        fly_history_replay_t r = {};
+        ok = ok && fly_store_history_replay(store, 500, &r) == FLY_OK;
+        if (!ok) snprintf(msg, sizeof(msg), "Couldn't read the history.");
+        else if (r.commands == 0) snprintf(msg, sizeof(msg), "No shell commands saved yet. Run one with `!`, or use `/history import`.");
+        else snprintf(msg, sizeof(msg),
+                      "Replayed your last %zu commands, guessing each one only from what came before it.\n\n"
+                      "| Typed | Guess shown | Guess right |\n| --- | --- | --- |\n"
+                      "| nothing | %zu of %zu | %zu (%zu%%) |\n| first 3 letters | %zu of %zu | %zu (%zu%%) |\n",
+                      r.commands, r.next_shown, r.commands, r.next_right, r.next_right * 100 / r.commands,
+                      r.typed_shown, r.typed, r.typed_right, r.typed ? r.typed_right * 100 / r.typed : 0);
+    }
+    fly_store_close(store);
+    ui_ev_push(&app->evq, UI_EV_HISTORY_JOB_DONE, path[0] ? "import" : "test", msg, !ok);
+    return nullptr;
+}
+
+/* `import_path` nullptr = /history test. */
+static void history_job_start(gui_app_t *app, const char *import_path) {
+    if (app->history_worker_active) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Still working on the history");
+        return;
+    }
+    snprintf(app->history_import_path, sizeof(app->history_import_path), "%s", import_path ? import_path : "");
+    app->history_worker_active = pthread_create(&app->history_worker, nullptr, history_worker_main, app) == 0;
+    snprintf(app->status_msg, sizeof(app->status_msg), "%s", !app->history_worker_active ? "Couldn't start the history job"
+             : import_path ? "Importing shell history" : "Testing suggestions");
 }
 
 static void history_free(history_vec_t *h) {
@@ -475,6 +549,7 @@ static bool selftest_hot_reload_owners(void) {
     return ok;
 }
 
+static bool selftest_allow(void);
 static bool selftest_trust(void);
 static bool selftest_theme(void);
 static bool selftest_flow(void);
@@ -1077,6 +1152,9 @@ int fly_gui_self_test(void) {
     flow_ok = flow_ok && window_ok;
     printf("  flow        tool cards, palette ranking, drafts, scroll follow %s\n", flow_ok ? "ok" : "FAILED");
     if (!flow_ok) failed++;
+    bool allow_ok = selftest_allow();
+    printf("  allow       unasked commands, saved rules, MCP asks, tool_allow %s\n", allow_ok ? "ok" : "FAILED");
+    if (!allow_ok) failed++;
     bool trust_ok = selftest_trust();
     printf("  trust       approvals, pane stop, focus, worktree merge, undo %s\n", trust_ok ? "ok" : "FAILED");
     if (!trust_ok) failed++;
@@ -1136,41 +1214,51 @@ static bool approval_dead(const gui_app_t *app, int slot) {
 }
 
 /* Runs on an agent thread and blocks it until the user decides, the agent is stopped, or fly quits. */
-static bool gui_approve_tool_cb(const char *tool_name, const char *args_json, const char *cwd, void *ctx) {
+static int gui_approve_tool_cb(const fly_approval_req_t *req, void *ctx) {
     const approval_ctx_t *ac = (const approval_ctx_t *)ctx;
     gui_app_t *app = ac ? ac->app : nullptr;
-    if (!app || !app->approval_sync_init) return false;
-    const char *tool = tool_name ? tool_name : "tool";
-    char *text = fly_tool_describe(tool, args_json ? args_json : "{}");
-    if (!text) return false;
+    if (!app || !app->approval_sync_init) return FLY_APPROVE_NO;
+    const char *tool = req->tool ? req->tool : "tool";
+    char *text = fly_tool_describe(tool, req->args_json ? req->args_json : "{}");
+    if (!text) return FLY_APPROVE_NO;
 
     pthread_mutex_lock(&app->approval_mu);
     while (app->approval_busy && !approval_dead(app, ac->slot)) pthread_cond_wait(&app->approval_cv, &app->approval_mu);
     if (approval_dead(app, ac->slot)) {
         pthread_mutex_unlock(&app->approval_mu);
         free(text);
-        return false;
+        return FLY_APPROVE_NO;
     }
     app->approval_busy = true;
     app->approval_decided = false;
-    app->approval_allow = false;
+    app->approval_answer = FLY_APPROVE_NO;
     app->approval_slot = ac->slot;
     app->approval_text = text;
     snprintf(app->approval_tool, sizeof(app->approval_tool), "%s", tool);
-    snprintf(app->approval_cwd, sizeof(app->approval_cwd), "%s", cwd ? cwd : "");
+    snprintf(app->approval_cwd, sizeof(app->approval_cwd), "%s", req->cwd ? req->cwd : "");
+    snprintf(app->approval_prefix, sizeof(app->approval_prefix), "%s", req->prefix ? req->prefix : "");
+    app->approval_can_exact = req->can_exact;
+    app->approval_can_tool = req->can_tool;
     pthread_mutex_unlock(&app->approval_mu);
 
     ui_ev_push(&app->evq, UI_EV_APPROVAL_REQ, nullptr, nullptr, false);
 
     pthread_mutex_lock(&app->approval_mu);
     while (!app->approval_decided && !approval_dead(app, ac->slot)) pthread_cond_wait(&app->approval_cv, &app->approval_mu);
-    bool allow = app->approval_decided && app->approval_allow && !approval_dead(app, ac->slot);
+    int answer = app->approval_decided && !approval_dead(app, ac->slot) ? app->approval_answer : FLY_APPROVE_NO;
     app->approval_text = nullptr;
     app->approval_busy = false;
     pthread_cond_broadcast(&app->approval_cv);
     pthread_mutex_unlock(&app->approval_mu);
     free(text);
-    return allow;
+    return answer;
+}
+
+static void gui_tool_allowed_cb(const char *tool_call_id, const char *why, void *ctx) {
+    const approval_ctx_t *ac = (const approval_ctx_t *)ctx;
+    char slot[8] = "";
+    if (ac->slot >= 0) snprintf(slot, sizeof(slot), "%d", ac->slot);
+    ui_ev_push_id(&ac->app->evq, UI_EV_TOOL_ALLOWED, slot, tool_call_id, why, false);
 }
 
 /* Must run before the waiting agent is woken: it frees approval_text. */
@@ -1186,6 +1274,7 @@ static void approval_show_pending(gui_app_t *app) {
     bool live = app->approval_busy && !app->approval_decided && !approval_dead(app, app->approval_slot);
     pthread_mutex_unlock(&app->approval_mu);
     if (!live) return; /* stopped before we got here */
+    app->approval_session_only = false;
     approval_hide(app);
     fly_text_wrap(&app->te, app->approval_text, strlen(app->approval_text), FLY_FONT_MONO, 12, FLY_APPROVAL_W - 60.0f,
                   &app->approval_lines, &app->approval_line_count);
@@ -1202,13 +1291,14 @@ static void tour_mark(gui_app_t *app, fly_tour_idx_t step) {
     if (app->tour_active_idx == (size_t)step && step < FLY_TOUR_COMMIT) app->tour_active_idx++;
 }
 
-static void resolve_tool_approval(gui_app_t *app, bool allow) {
+static void resolve_tool_approval(gui_app_t *app, int answer) { /* fly_approval_t */
     if (!app || !app->show_approval) return;
     approval_hide(app);
     tour_mark(app, FLY_TOUR_APPROVE);
     pthread_mutex_lock(&app->approval_mu);
-    snprintf(app->status_msg, sizeof(app->status_msg), allow ? "Allowed %s" : "Denied %s", app->approval_tool);
-    app->approval_allow = allow;
+    snprintf(app->status_msg, sizeof(app->status_msg), answer == FLY_APPROVE_NO ? "Denied %s" : answer == FLY_APPROVE_ONCE ? "Allowed %s" : "Always allowed. /allow lists and removes rules.",
+             app->approval_tool);
+    app->approval_answer = answer;
     app->approval_decided = true;
     pthread_cond_broadcast(&app->approval_cv);
     pthread_mutex_unlock(&app->approval_mu);
@@ -1278,7 +1368,6 @@ static void normalize_focus(gui_app_t *app) {
         case FOCUS_CFG_MODEL: case FOCUS_CFG_AUX: case FOCUS_CFG_URL: case FOCUS_CFG_KEY: case FOCUS_CFG_NAME:
             ok = settings_open(app) && app->cfg_tab == 0; break;
         case FOCUS_CFG_MCP:    ok = settings_open(app) && app->cfg_tab == 3; break;
-        case FOCUS_SEARCH:     ok = app->show_sidebar; break;
         case FOCUS_PALETTE:    ok = app->show_palette; break;
         case FOCUS_MODELS:     ok = app->show_models; break;
         case FOCUS_EXP_DIR: case FOCUS_EXP_NAME: ok = app->show_export; break;
@@ -1843,18 +1932,13 @@ static void refresh_sessions(gui_app_t *app) {
     free(app->sessions);
     app->sessions = nullptr;
     app->session_count = 0;
-    app->session_total = 0;
-    if (app->session_limit == 0) app->session_limit = 50;
-    if (app->rt && app->rt->store) {
-        (void)fly_store_session_count(app->rt->store, &app->session_total);
-        (void)fly_store_session_list_page(app->rt->store, app->session_limit, 0, &app->sessions, &app->session_count);
-    }
+    /* shortcut: names are searched in the newest 500 sessions, text in all; search names in SQL if that is too few. */
+    if (app->rt && app->rt->store) (void)fly_store_session_list_page(app->rt->store, 500, 0, &app->sessions, &app->session_count);
     if (app->undo.kind != UNDO_DELETE_SESSION) return;
     for (size_t i = 0; i < app->session_count; i++) {
         if (strcmp(app->sessions[i].id, app->undo.sid) != 0) continue;
         memmove(&app->sessions[i], &app->sessions[i + 1], (app->session_count - i - 1u) * sizeof(app->sessions[0]));
         app->session_count--;
-        if (app->session_total > 0) app->session_total--;
         break;
     }
 }
@@ -2571,6 +2655,7 @@ static void *quad_worker_entry(void *arg) {
     }
     qrt.tool_mode = app->qworkers[s].tool_mode;
     qrt.approve_tool_fn = gui_approve_tool_cb;
+    qrt.tool_allowed_fn = gui_tool_allowed_cb;
     qrt.approve_tool_ctx = &app->approval_ctx[s + 1];
     if (app->qworkers[s].mu_init) {
         pthread_mutex_lock(&app->qworkers[s].mu);
@@ -2765,6 +2850,7 @@ static void open_rename_modal(gui_app_t *app, const char *sid) {
     app->rename_caret = app->rename_len;
     app->show_rename = true;
     app->show_sess_ctx = false;
+    app->show_palette = false;
     app->focus = FOCUS_RENAME;
     input_sel_clear(app);
     caret_reset(app);
@@ -2985,18 +3071,19 @@ static void jump_to_favorite(gui_app_t *app, const fly_favorite_record_t *fv) {
     }
 }
 
+/* Text search across all sessions, for "session: words" in the palette. */
 static void run_fts_search(gui_app_t *app) {
     free(app->fts_hits);
     app->fts_hits = nullptr;
     app->fts_count = 0;
-    if (app->search_len == 0 || !app->rt || !app->rt->store) return;
-    (void)fly_store_search_fts(app->rt->store, app->search_buf, 20, &app->fts_hits, &app->fts_count);
-    if (app->undo.kind != UNDO_DELETE_SESSION) return;
-    size_t w = 0;
-    for (size_t i = 0; i < app->fts_count; i++) {
-        if (strcmp(app->fts_hits[i].session_id, app->undo.sid) != 0) app->fts_hits[w++] = app->fts_hits[i];
-    }
-    app->fts_count = w;
+    if (!app->rt || !app->rt->store || strncasecmp(app->palette_buf, "session:", 8) != 0) return;
+    const char *q = app->palette_buf + 8;
+    while (*q == ' ') q++;
+    if (!q[0]) return;
+    char query[300];
+    /* The last word is still being typed, so match words that start with it. */
+    snprintf(query, sizeof(query), "%s%s", q, isalnum((unsigned char)q[strlen(q) - 1]) || (unsigned char)q[strlen(q) - 1] >= 0x80 ? "*" : "");
+    (void)fly_store_search_fts(app->rt->store, query, 40, &app->fts_hits, &app->fts_count);
 }
 
 static void clear_blocks_with_textures(gui_app_t *app) {
@@ -3009,7 +3096,16 @@ static void clear_blocks_with_textures(gui_app_t *app) {
     }
     app->pinned_block_id = 0;
     app->selected_block_id = 0;
+    app->stream_clear_at = 0;
     fly_blocks_clear(&app->blocks);
+}
+
+/* Push the viewport past existing blocks like a terminal's Ctrl+L, keeping scrollback above. */
+static void clear_stream_view(gui_app_t *app) {
+    app->stream_clear_at = app->blocks.count;
+    app->stream_follow = true;
+    app->auto_scroll = true;
+    snprintf(app->status_msg, sizeof(app->status_msg), "Cleared view (scroll up for earlier messages)");
 }
 
 static void load_session_blocks(gui_app_t *app, const char *session_id) {
@@ -3201,9 +3297,7 @@ static void handle_menu_action(gui_app_t *app, fly_menu_action_t action) {
             input_sel_clear(app);
             break;
         case FLY_MENU_SEARCH_SESSIONS:
-            app->show_sidebar = true;
-            app->focus = FOCUS_SEARCH;
-            input_sel_clear(app);
+            palette_open(app, "session: ");
             break;
         case FLY_MENU_CLEAR_STREAM:     submit_prompt(app, "/clear"); break;
         case FLY_MENU_COMMAND_PALETTE:
@@ -3327,6 +3421,16 @@ static void drain_agent_events(gui_app_t *app) {
                 app->active_prose_id = 0;
                 app->auto_scroll |= app->stream_follow;
                 break;
+            case UI_EV_TOOL_ALLOWED: {
+                int s = e->name[0] ? e->name[0] - '0' : -1;
+                if (s >= 4 || !e->text) break;
+                fly_ui_block_t *blk = fly_blocks_find_running(s >= 0 ? &app->grid_blocks[s] : &app->blocks, e->id);
+                if (blk) {
+                    size_t n = fly_utf8_clip(e->text, strlen(e->text), sizeof(blk->allowed_by) - 1);
+                    snprintf(blk->allowed_by, sizeof(blk->allowed_by), "%.*s", (int)n, e->text);
+                }
+                break;
+            }
             case UI_EV_TOOL_UPDATE: {
                 fly_ui_block_t *blk = fly_blocks_find_running(&app->blocks, e->id);
                 if (blk && e->text) {
@@ -3696,11 +3800,37 @@ static void drain_agent_events(gui_app_t *app) {
                     sb->collapsed = false;
                 }
                 snprintf(app->status_msg, sizeof(app->status_msg), app->main_stopped ? "Command stopped" : (e->is_error ? "Command failed" : "Command done"));
+                app->ghost_for[0] = '\0';
+                for (size_t i = app->history.count; !app->main_stopped && app->shell_cmd && i-- > 0;) {
+                    history_item_t *hi = &app->history.items[i];
+                    if (hi->text[0] != '!' || strcmp(hi->text + 1 + strspn(hi->text + 1, " "), app->shell_cmd) != 0) continue;
+                    hi->ok = !e->is_error;
+                    break;
+                }
+                if (e->is_error && app->shell_hist_id && !app->main_stopped) {
+                    bool fix = false;
+                    char *s = fly_store_history_suggest(app->rt->store, app->shell_cwd, "", &fix);
+                    if (s && fix) snprintf(app->status_msg, sizeof(app->status_msg), "Command failed. Type ! for a fix: %.*s", (int)fly_utf8_clip(s, strlen(s), 100), s);
+                    free(s);
+                }
                 app->auto_scroll |= app->stream_follow;
                 refresh_workspace_changes(app);
                 run_next_queued(app, false);
                 break;
             }
+            case UI_EV_HISTORY_JOB_DONE:
+                pthread_join(app->history_worker, nullptr);
+                app->history_worker_active = false;
+                app->ghost_for[0] = '\0';
+                if (strcmp(e->name, "test") == 0) {
+                    fly_blocks_append_markdown(&app->blocks, e->text ? e->text : "");
+                    app->auto_scroll = true;
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Suggestions tested");
+                } else {
+                    if (!e->is_error) history_load(&app->history, app->rt->store, app->rt->db_path);
+                    snprintf(app->status_msg, sizeof(app->status_msg), "%s", e->text ? e->text : "");
+                }
+                break;
             case UI_EV_COMPACT_DONE:
                 if (app->worker_active) {
                     pthread_join(app->worker, nullptr);
@@ -4057,6 +4187,52 @@ static void confirm_run(gui_app_t *app) {
     }
 }
 
+/* `arg` is what follows "/allow". */
+static void run_allow_command(gui_app_t *app, const char *arg) {
+    while (*arg == ' ') arg++;
+    fly_store_t *st = app->rt->store;
+    if (!st) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Rules need the history database, which is not open");
+        return;
+    }
+    if (*arg) {
+        char *end = nullptr;
+        bool all = strcmp(arg, "clear") == 0;
+        long long id = strncmp(arg, "remove ", 7) == 0 ? strtoll(arg + 7, &end, 10) : 0;
+        if (!all && (id <= 0 || *end != '\0')) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "Use /allow, /allow remove <id> or /allow clear");
+            return;
+        }
+        fly_status_t rs = fly_store_allow_remove(st, all ? 0 : (int64_t)id);
+        snprintf(app->status_msg, sizeof(app->status_msg), rs == FLY_OK ? "Removed. fly will ask again." : rs == FLY_ERR_NOT_FOUND ? "No such rule" : "Could not remove it");
+        if (rs != FLY_OK) return;
+    }
+    fly_allow_rule_t *rules = nullptr;
+    size_t n = 0;
+    if (fly_store_allow_list(st, nullptr, &rules, &n) != FLY_OK) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Could not read the rules");
+        return;
+    }
+    fly_buf_t b;
+    fly_buf_init(&b);
+    (void)fly_buf_append_cstr(&b, "In `ask` mode, commands that only read (`ls`, `rg`, `git status`...) run without asking.\n\n");
+    if (n == 0) (void)fly_buf_append_cstr(&b, "You have not allowed anything else. Pick **Always allow** when fly asks.");
+    else (void)fly_buf_append_cstr(&b, "You also allowed these. Remove one with `/allow remove <id>`, or all with `/allow clear`.");
+    fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Allowed", b.data ? b.data : "", false);
+    fly_buf_free(&b);
+    fly_buf_init(&b);
+    for (size_t i = 0; i < n; i++) {
+        for (char *p = rules[i].text; *p; p++) if (*p == '\n') *p = ' ';
+        bool prefix = strcmp(rules[i].kind, "prefix") == 0, tool = strcmp(rules[i].kind, "tool") == 0;
+        (void)fly_buf_append_fmt(&b, "%lld  %s%s%s\n    in %s%s\n", (long long)rules[i].id, tool ? "tool " : "", rules[i].text, prefix ? " ..." : "",
+                                 rules[i].dir, rules[i].session_id[0] == '\0' ? "" : strcmp(rules[i].session_id, app->rt->session.id) == 0 ? ", this session only" : ", another session only");
+    }
+    if (n > 0) fly_blocks_push(&app->blocks, FLY_BLK_CODE, "rules", b.data ? b.data : "", false);
+    fly_buf_free(&b);
+    fly_allow_rule_array_free(rules, n);
+    app->auto_scroll = true;
+}
+
 static void submit_prompt(gui_app_t *app, const char *raw) {
     if (!raw) return;
     bool keep = raw[0] != ' '; /* as in a shell, a leading space keeps the line out of saved history */
@@ -4220,6 +4396,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             "| `/lsp` | Show connected LSP servers & diagnostics status |\n"
             "| `/history [clear]` | Search what you typed before, or erase it |\n"
             "| `/guardrails` | Inspect active bash/path/secret guardrail rules |\n"
+            "| `/allow [remove <id>\\|clear]` | What may run without asking in `ask` mode |\n"
             "| `/skills` / `/trust [allow\\|deny]` | Multi-harness `SKILL.md` skills / project trust |\n"
             "| `/docs [search <q>]` | Search embedded documentation offline |\n"
             "| `/viz` `/widget` `/charts` `/graph` `/table` | Insert native GPU charts, DAG, widgets & tables |\n"
@@ -4377,7 +4554,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
                 memcpy(fmt_str, args, fl);
                 fmt_str[fl] = '\0';
                 while (*sp == ' ') sp++;
-                snprintf(out_path, sizeof(out_path), "%s", sp);
+                if (sp[0]) typed_path(app, sp, out_path, sizeof(out_path));
             } else {
                 snprintf(fmt_str, sizeof(fmt_str), "%s", args);
             }
@@ -4420,7 +4597,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         return;
     }
     if (strcmp(raw, "/clear") == 0) {
-        clear_blocks_with_textures(app);
+        clear_stream_view(app);
         return;
     }
     if (strcmp(raw, "/new") == 0) {
@@ -4835,6 +5012,10 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         app->auto_scroll = true;
         return;
     }
+    if (strcmp(raw, "/allow") == 0 || strncmp(raw, "/allow ", 7) == 0) {
+        run_allow_command(app, raw + 6);
+        return;
+    }
     if (strcmp(raw, "/trust") == 0 || strncmp(raw, "/trust ", 7) == 0) {
         const char *arg = (raw[6] == ' ') ? raw + 7 : "";
         while (*arg == ' ') arg++;
@@ -4912,12 +5093,9 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
                                      false);
             return;
         }
-        char exp_path[1024];
-        if (arg[0] == '~' && (arg[1] == '/' || arg[1] == '\0')) {
-            const char *h = getenv("HOME");
-            snprintf(exp_path, sizeof(exp_path), "%s%s", h ? h : "", arg + 1);
-            arg = exp_path;
-        }
+        char exp_path[2048];
+        typed_path(app, arg, exp_path, sizeof(exp_path));
+        arg = exp_path;
         if (fly_runtime_set_cwd(app->rt, arg) == FLY_OK) {
             snprintf(app->launch_cwd, sizeof(app->launch_cwd), "%s", app->rt->cwd);
             save_last_workspace_dir(app->rt->cwd);
@@ -4937,9 +5115,25 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         palette_open(app, "history: ");
         return;
     }
+    if (strcmp(raw, "/history test") == 0) {
+        history_job_start(app, nullptr);
+        return;
+    }
+    if (strcmp(raw, "/history import") == 0 || strncmp(raw, "/history import ", 16) == 0) {
+        const char *arg = raw + 15;
+        while (*arg == ' ') arg++;
+        char path[1080];
+        bool found = arg[0] != '\0' || shell_history_path(path, sizeof(path));
+        if (arg[0]) typed_path(app, arg, path, sizeof(path));
+        if (!fly_toml_get_bool(&app->rt->config, "history.save", true)) snprintf(app->status_msg, sizeof(app->status_msg), "Saving history is off (history.save in config.toml)");
+        else if (!found) snprintf(app->status_msg, sizeof(app->status_msg), "No zsh or bash history found. Use /history import <file>");
+        else history_job_start(app, path);
+        return;
+    }
     if (strcmp(raw, "/history clear") == 0) {
         bool cleared = app->rt->store && fly_store_history_clear(app->rt->store) == FLY_OK;
         if (cleared) history_free(&app->history);
+        app->ghost_for[0] = '\0';
         snprintf(app->status_msg, sizeof(app->status_msg), "%s", cleared ? "Input history cleared, sessions kept" : "Couldn't clear the history");
         return;
     }
@@ -4953,10 +5147,9 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
     if (strcmp(raw, "/sessions") == 0 || strncmp(raw, "/sessions ", 10) == 0) {
         const char *arg = (raw[9] == ' ') ? raw + 10 : "";
         while (*arg == ' ') arg++;
-        if (strcmp(arg, "bar") == 0 || strcmp(arg, "sidebar") == 0) {
+        if (strcmp(arg, "bar") == 0 || strcmp(arg, "sidebar") == 0 || strcmp(arg, "outline") == 0) {
             app->show_sidebar = !app->show_sidebar;
-            if (app->show_sidebar) refresh_sessions(app);
-            snprintf(app->status_msg, sizeof(app->status_msg), app->show_sidebar ? "Sidebar shown" : "Sidebar hidden");
+            snprintf(app->status_msg, sizeof(app->status_msg), app->show_sidebar ? "Outline shown" : "Outline hidden");
         } else {
             palette_open(app, "session: ");
         }
@@ -5811,11 +6004,10 @@ static void save_export_modal(gui_app_t *app) {
         snprintf(app->exp_dir, sizeof(app->exp_dir), ".");
         app->exp_dir_len = 1;
     }
-    (void)mkdir(app->exp_dir, 0755);
-
-    char full_path[1088];
-    if (strcmp(app->exp_dir, "/") == 0) snprintf(full_path, sizeof(full_path), "/%s", app->exp_name);
-    else snprintf(full_path, sizeof(full_path), "%s/%s", app->exp_dir, app->exp_name);
+    char dir[1600], full_path[2048];
+    typed_path(app, app->exp_dir, dir, sizeof(dir));
+    (void)mkdir(dir, 0755);
+    snprintf(full_path, sizeof(full_path), "%s/%s", strcmp(dir, "/") == 0 ? "" : dir, app->exp_name);
 
     fly_export_meta_t meta = {
         .session_id = app->rt->session.id,
@@ -5826,8 +6018,8 @@ static void save_export_modal(gui_app_t *app) {
     size_t bytes = 0;
     char eerr[256] = { 0 };
     if (fly_export_write_file(&app->blocks, &meta, fmt, full_path, &bytes, eerr, sizeof(eerr))) {
-        (void)fly_export_save_last_dir(app->exp_dir);
-        char msg[1280];
+        (void)fly_export_save_last_dir(dir);
+        char msg[2200];
         snprintf(msg, sizeof(msg), "Exported **%s** (%zu bytes) to:\n`%s`",
                  fly_export_fmt_name(fmt), bytes, full_path);
         fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Export", msg, false);
@@ -6805,14 +6997,6 @@ static void draw_caret_overlay(gui_app_t *app) {
         pad_x = 8.0f; pad_y = 4.0f;
         font_size = 11;
         multiline = false;
-    } else if (app->focus == FOCUS_SEARCH) {
-        box_id = CLAY_ID("SearchBox");
-        text = app->search_buf;
-        text_len = app->search_len;
-        caret = app->search_caret;
-        pad_x = 10.0f; pad_y = 6.0f;
-        font_size = 13;
-        multiline = false;
     }
 
     Clay_ElementData ed = Clay_GetElementData(box_id);
@@ -7040,6 +7224,13 @@ static float block_height_estimate(const fly_ui_block_t *b, float w) {
     return lines * 20.0f + 34.0f;
 }
 
+static float stream_clear_pad(const gui_app_t *app, float view_h) {
+    if (app->stream_clear_at == 0 || app->stream_clear_at > app->blocks.count) return 0.0f;
+    float after = 0.0f;
+    for (size_t i = app->stream_clear_at; i < app->blocks.count; i++) after += app->blocks.items[i].lay_h + STREAM_GAP;
+    return fmaxf(0.0f, view_h - after);
+}
+
 /* Range of the stream, in content coordinates, that build_ui must lay out. */
 static void stream_window(gui_app_t *app, float w, float view_h, float *top, float *bot) {
     float total = 0.0f, target = -1.0f;
@@ -7049,6 +7240,7 @@ static void stream_window(gui_app_t *app, float w, float view_h, float *top, flo
         if (app->scroll_to_block_id != 0 && b->id == app->scroll_to_block_id) target = total;
         total += b->lay_h + STREAM_GAP;
     }
+    total += stream_clear_pad(app, view_h);
     Clay_ScrollContainerData sc = Clay_GetScrollContainerData(CLAY_ID("Stream"));
     float y = (sc.found && sc.scrollPosition) ? -sc.scrollPosition->y : 0.0f;
     if (target >= 0.0f) y = target;
@@ -7097,6 +7289,13 @@ static bool update_scroll_follow(gui_app_t *app) {
         app->stream_follow = scrolled_to_bottom(sc);
     }
     app->auto_scroll = false;
+    sc = Clay_GetScrollContainerData(CLAY_ID("OutlineList"));
+    if (app->show_sidebar && sc.found && sc.scrollPosition) {
+        /* New rows keep the newest in view, unless you scrolled up to read. */
+        if (app->outline_len != app->outline_seen && (app->outline_seen == 0 || app->outline_follow)) moved |= scroll_to_bottom(sc);
+        app->outline_seen = app->outline_len;
+        app->outline_follow = scrolled_to_bottom(sc);
+    }
     for (int s = 0; app->grid_2x2 && s < 4; s++) {
         sc = Clay_GetScrollContainerData(CLAY_IDI("PaneBody", (uint32_t)s));
         if (!sc.found || !sc.scrollPosition) continue;
@@ -7209,13 +7408,14 @@ static void draw_scrollbars_overlay(gui_app_t *app) {
     }
     Clay_ElementId ids[3] = {
         CLAY_ID("Stream"),
-        CLAY_ID("Sidebar"),
+        CLAY_ID("OutlineList"),
         CLAY_ID("ArtifactDrawer"),
     };
     for (int i = 0; i < 3; i++) {
         scrollbar_info_t *sb = &app->scrollbars[i];
         sb->id = ids[i];
         sb->visible = false;
+        if (i == 1 && !app->show_sidebar) continue;
         if (i == 0 && app->show_more) continue; /* the menu covers it, and this overlay draws on top */
         Clay_ScrollContainerData sc = Clay_GetScrollContainerData(ids[i]);
         Clay_ElementData ed = Clay_GetElementData(ids[i]);
@@ -7435,6 +7635,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/memory",          "/memory [search|set|del]",       "Cross-session SQLite FTS5 memory store",     "memory",  false },
         { "/lsp",             "/lsp",                           "Show connected LSP servers & status",        "code",    false },
         { "/guardrails",      "/guardrails",                    "Show active bash/path/secret guardrails",    "safety",  false },
+        { "/allow",           "/allow [remove <id>|clear]",     "Commands that may run without asking",       "safety",  false },
         { "/logs",            "/logs",                          "Open live slide-out Debug Logs drawer",      "debug",   false },
         { "/reload",          "/reload",                        "Rebuild, self-test & hot-restart fly",       "dev",     false },
         { "/hot",             "/hot [ext/mod.c]",               "Flicker-free .dylib module hot reload",      "dev",     false },
@@ -7442,7 +7643,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/tree",           "/tree",                          "Visual DAG of session branches & forks",     "session", false },
         { "/sessions",       "/sessions [bar]",                "Switch sessions via Cmd+K (or toggle bar)",  "session", false },
         { "/find",           "/find",                          "Find text inside active session (Cmd+Shift+F)", "session", false },
-        { "/history",        "/history [clear]",               "Search input history, or erase it",         "session", false },
+        { "/history",        "/history [import|test|clear]",   "Search, import or erase input history",        "session", false },
         { "/queue",          "/queue <prompt>",                "Queue follow-up turn while streaming",       "chat",    true  },
         { "/mcp",            "/mcp [resources|prompts|reload]","MCP servers, resources, prompts & reload",   "ext",     false },
         { "/trust",           "/trust [allow|deny]",            "View/set project trust in SQLite",           "safety",  false },
@@ -7566,6 +7767,44 @@ static int palette_add(palette_item_t *out, int *scores, int n, int max, const p
     return n < max ? n + 1 : max;
 }
 
+/* Every word of the query is in the text, give or take a typing slip in longer words. */
+static bool typo_match(const char *text, const char *query) {
+    static const char seps[] = " \t\n/=:,;|&\"'()";
+    for (const char *q = query + strspn(query, seps); *q; q += strspn(q, seps)) {
+        size_t ql = strcspn(q, seps);
+        int allow = ql >= 8 ? 2 : ql >= 4 ? 1 : 0;
+        bool hit = false;
+        for (const char *t = text + strspn(text, seps); *t && !hit; t += strspn(t, seps)) {
+            size_t tl = strcspn(t, seps);
+            hit = fly_typo_distance(t, tl, q, ql) <= allow;
+            t += tl;
+        }
+        if (!hit) return false;
+        q += ql;
+    }
+    return true;
+}
+
+typedef struct history_filter {
+    bool failed, today;
+    char dir[64];    /* in:<part of the folder name> */
+    char words[300]; /* the rest of the query */
+} history_filter_t;
+
+static history_filter_t history_filter_parse(const char *q) {
+    history_filter_t f = {};
+    size_t n = 0;
+    for (q += strspn(q, " "); *q; q += strspn(q, " ")) {
+        size_t len = strcspn(q, " ");
+        if (len == 7 && strncasecmp(q, "failed:", 7) == 0) f.failed = true;
+        else if (len == 6 && strncasecmp(q, "today:", 6) == 0) f.today = true;
+        else if (len >= 3 && strncasecmp(q, "in:", 3) == 0) snprintf(f.dir, sizeof(f.dir), "%.*s", (int)len - 3, q + 3);
+        else if (n + len + 2 < sizeof(f.words)) n += (size_t)snprintf(f.words + n, sizeof(f.words) - n, "%s%.*s", n ? " " : "", (int)len, q);
+        q += len;
+    }
+    return f;
+}
+
 int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
     static const palette_item_t k_base[] = {
         { "New session",                     FLY_MOD_LABEL "+N", "/new" },
@@ -7574,6 +7813,7 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Change tool approval mode",       "/mode",    "/mode" },
         { "Find in this session",            FLY_MOD_LABEL "+Shift+F", "/find" },
         { "Search prompt history",           "Ctrl+R",   "@history" },
+        { "Import shell history",            "/history import", "/history import" },
         { "Split into four panes",           "/split",   "/split" },
         { "Settings and API keys",           "/config",  "@config" },
         { "Change folder",                   "/cwd",     "/cwd" },
@@ -7582,7 +7822,7 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Fork this session",               "/fork",    "/fork" },
         { "Favorites",                       "/favorites", "/favorites" },
         { "Pinned item",                     "",         "@drawer" },
-        { "Toggle sidebar",                  FLY_MOD_LABEL "+B", "@sidebar" },
+        { "Show or hide the outline",        FLY_MOD_LABEL "+B", "@sidebar" },
         { "Change thinking level",           "",         "@thinking" },
         { "Token use and cost",              "/stats",   "/stats" },
         { "Context breakdown",               "/ctx",     "/ctx" },
@@ -7606,6 +7846,7 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Reload MCP servers",              "/mcp reload", "/mcp reload" },
         { "Language servers",                "/lsp",     "/lsp" },
         { "Project trust",                   "/trust",   "/trust" },
+        { "Commands that run without asking", "/allow",     "/allow" },
         { "Guardrail rules",                 "/guardrails", "/guardrails" },
         { "Debug logs",                      "/logs",    "/logs" },
         { "Tour",                            "/tour",    "/tour" },
@@ -7637,19 +7878,32 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
     if (only_history) q += 8;
     while (*q == ' ') q++;
     if (only_history) {
-        for (size_t i = app->history.count; i-- > 0;) {
+        history_filter_t f = history_filter_parse(q);
+        q = f.words;
+        time_t now = time(nullptr);
+        struct tm day;
+        localtime_r(&now, &day);
+        day.tm_hour = day.tm_min = day.tm_sec = 0;
+        uint64_t midnight = (uint64_t)mktime(&day) * 1000u;
+        /* Second pass, only when nothing matched: allow typing slips. */
+        for (int pass = 0; pass < 2 && n == 0; pass++) for (size_t i = app->history.count; i-- > 0;) {
             const history_item_t *hi = &app->history.items[i];
             const char *t = hi->text;
+            if ((f.failed && hi->ok != 0) || (f.today && hi->ts_ms < midnight)) continue;
+            const char *last = strrchr(hi->dir, '/');
+            if (f.dir[0] && !str_contains_ci(last ? last + 1 : hi->dir, f.dir)) continue;
+            if (pass == 1 && !typo_match(t + (t[0] == '!'), q)) continue;
             palette_item_t it = {};
             snprintf(it.label, sizeof(it.label), "%.*s", (int)fly_utf8_clip(t, strlen(t), sizeof(it.label) - 1), t);
             for (char *p = it.label; *p; p++) if (*p == '\n') *p = ' ';
             snprintf(it.cmd, sizeof(it.cmd), "@hist:%zu", i);
+            if (hi->ok == 0) snprintf(it.hint, sizeof(it.hint), "failed");
             size_t age = app->history.count - i;
             /* This folder first, then recent and often used. shortcut: knows only the last folder of each
              * text, count uses per folder in SQL if common commands rank too low. */
             int bias = strcmp(hi->dir, app->rt->cwd) == 0 ? (q[0] ? 200 : 2000) : 0;
             bias += (hi->uses < 10 ? hi->uses : 10) * 10 + (age < 500 ? 500 - (int)age : 0);
-            n = palette_add(out, scores, n, max_items, &it, q, bias);
+            n = palette_add(out, scores, n, max_items, &it, pass == 0 ? q : "", bias);
         }
         return n;
     }
@@ -7666,8 +7920,25 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         const char *dir = strrchr(sr->cwd, '/');
         snprintf(it.hint, sizeof(it.hint), "%s%.40s", cur ? "current, " : "session, ", dir && dir[1] ? dir + 1 : "/");
         snprintf(it.cmd, sizeof(it.cmd), "@sess:%s", sr->id);
-        n = palette_add(out, scores, n, max_items, &it, q, q[0] ? -20 : 200);
+        bool here = only_sessions && strcmp(sr->cwd, app->rt->cwd) == 0; /* this folder first */
+        n = palette_add(out, scores, n, max_items, &it, q, (q[0] ? -20 : 200) + (here ? 30 : 0));
         shown++;
+    }
+    /* Then sessions that contain the text, once each. */
+    for (size_t h = 0; only_sessions && q[0] && h < app->fts_count && n < max_items; h++) {
+        const fly_fts_hit_t *hit = &app->fts_hits[h];
+        if (app->undo.kind == UNDO_DELETE_SESSION && strcmp(app->undo.sid, hit->session_id) == 0) continue;
+        palette_item_t it = {};
+        char name[256], line[560];
+        snprintf(it.cmd, sizeof(it.cmd), "@sess:%s", hit->session_id);
+        bool listed = false;
+        for (int k = 0; k < n && !listed; k++) listed = strcmp(out[k].cmd, it.cmd) == 0;
+        if (listed) continue;
+        snprintf(line, sizeof(line), "%s: %s", grid_session_label(app, hit->session_id, name, sizeof(name)), hit->snippet);
+        for (char *p = line; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+        snprintf(it.label, sizeof(it.label), "%.*s", (int)fly_utf8_clip(line, strlen(line), 72), line);
+        snprintf(it.hint, sizeof(it.hint), "text match");
+        out[n++] = it;
     }
     if (only_sessions) return n;
 
@@ -7716,6 +7987,8 @@ static void palette_open(gui_app_t *app, const char *prefill) {
     snprintf(app->palette_buf, sizeof(app->palette_buf), "%s", prefill);
     app->palette_len = strlen(app->palette_buf);
     app->palette_caret = app->palette_len;
+    app->show_sess_ctx = false;
+    run_fts_search(app);
     input_sel_clear(app);
 }
 
@@ -7731,6 +8004,7 @@ static void palette_move(gui_app_t *app, int dir) {
 
 static void exec_palette_cmd(gui_app_t *app, const char *cmd) {
     app->show_palette = false;
+    app->show_sess_ctx = false;
     app->palette_buf[0] = '\0';
     app->palette_len = 0;
     app->palette_caret = 0;
@@ -7759,10 +8033,7 @@ static void exec_palette_cmd(gui_app_t *app, const char *cmd) {
             snprintf(app->status_msg, sizeof(app->status_msg), "Wait for response or press Esc before switching sessions");
             return;
         }
-        load_session_blocks(app, sid);
-        if (app->grid_2x2 && app->grid_active >= 0 && app->grid_active < 4) {
-            snprintf(app->grid_sids[app->grid_active], sizeof(app->grid_sids[0]), "%s", app->rt->session.id);
-        }
+        open_session_in_ui(app, sid);
         app->show_favorites = false;
         app->stream_scroll_y = 0.0f;
         app->auto_scroll = true;
@@ -7883,11 +8154,13 @@ static void update_cursor(gui_app_t *app, float mx, float my) {
             Clay_PointerOver(CLAY_ID("ThinkPill")) ||
             Clay_PointerOver(CLAY_ID("CtxPill")) ||
             Clay_PointerOver(CLAY_ID("NewSessionBtn")) ||
-            Clay_PointerOver(CLAY_ID("WorkspaceBtn")) ||
+            Clay_PointerOver(CLAY_ID("SidebarTabOutline")) ||
+            Clay_PointerOver(CLAY_ID("SidebarTabControl")) ||
+            (app->show_sidebar && app->sidebar_tab == 1 && Clay_PointerOver(CLAY_ID("ControlList"))) ||
+            (app->show_sidebar && app->outline_len > 0 && Clay_PointerOver(CLAY_ID("OutlineList"))) ||
             Clay_PointerOver(CLAY_ID("SendStopBtn"))) {
             want = app->cur_hand;
         } else if (Clay_PointerOver(CLAY_ID("ComposerBox")) ||
-                   Clay_PointerOver(CLAY_ID("SearchBox")) ||
                    (app->show_palette && Clay_PointerOver(CLAY_ID("PaletteInput")))) {
             want = app->cur_ibeam;
         } else if (!app->show_favorites && !app->show_export && !app->show_palette && !app->show_ctx_menu) {
@@ -7991,6 +8264,34 @@ static bool setup_visible(const gui_app_t *app) {
     return strcmp(app->rt->cwd, "/") == 0 || !fly_tour_is_done(app->tour_done_mask, FLY_TOUR_ASK);
 }
 
+/* Things to try from the empty screen, best first. One goes away once used, so the next can show.
+ * "Used" is read from the input history, so /history clear brings them back. */
+static const struct { const char *label, *cmd; } k_discover[] = {
+    { "Import shell history",   "/history import" },
+    { "Run a shell command",    "!" }, /* only typed for you */
+    { "Split into four panes",  "/split" },
+    { "Connect tools with MCP", "/mcp" },
+    { "Take the tour",          "/tour" },
+};
+enum { FLY_DISCOVER_COUNT = sizeof(k_discover) / sizeof(k_discover[0]), FLY_DISCOVER_SHOWN = 3 };
+
+static int discover_items(const gui_app_t *app, int out[FLY_DISCOVER_SHOWN]) {
+    bool used[FLY_DISCOVER_COUNT] = {};
+    char path[1080];
+    used[0] = !shell_history_path(path, sizeof(path));
+    for (size_t i = 0; i < app->history.count; i++) {
+        const history_item_t *hi = &app->history.items[i];
+        if (hi->text[0] != '/' && hi->text[0] != '!') continue;
+        for (int k = 0; k < FLY_DISCOVER_COUNT; k++) {
+            /* An imported command has no folder, and is not one that was run here. */
+            if (!used[k] && strncmp(hi->text, k_discover[k].cmd, strlen(k_discover[k].cmd)) == 0) used[k] = hi->text[0] == '/' || (hi->dir[0] && hi->text[1]);
+        }
+    }
+    int n = 0;
+    for (int k = 0; k < FLY_DISCOVER_COUNT && n < FLY_DISCOVER_SHOWN; k++) if (!used[k]) out[n++] = k;
+    return n;
+}
+
 static void emit_text_button(gui_app_t *app, Clay_ElementId id, const char *label, bool on) {
     CLAY({
         .id = id,
@@ -8058,6 +8359,527 @@ static void emit_setup(gui_app_t *app, float w) {
     emit_setup_row(app, app->mode_chosen, "Choose how much fly can do alone", k_what[cur], th->text_dim, w, sb, 3);
 }
 
+#define OUTLINE_ROW_H 24.0f
+
+/* The file a finished edit changed, or null. Diffs the model only proposed do not count.
+ * shortcut: files changed by shell commands or MCP tools are not known here, compare git snapshots per turn if they matter. */
+static const char *block_changed_file(const fly_ui_block_t *b) {
+    if (!b->file_path[0] || b->is_error || b->is_running) return nullptr;
+    if (b->kind == FLY_BLK_TOOL) return strcmp(b->title, "edit") == 0 || strcmp(b->title, "write") == 0 ? b->file_path : nullptr;
+    if (b->kind != FLY_BLK_DIFF) return nullptr;
+    bool rejected = false;
+    for (size_t i = 0; i < sizeof(b->hunk_state); i++) {
+        if (b->hunk_state[i] == 1) return b->file_path;
+        rejected = rejected || b->hunk_state[i] == -1;
+    }
+    return !rejected && strcmp(b->meta, "ok") == 0 ? b->file_path : nullptr; /* "ok": an edit from a reopened session */
+}
+
+static fly_block_stream_t *outline_blocks(gui_app_t *app) {
+    return app->grid_2x2 && app->qworkers[app->grid_active].running ? &app->grid_blocks[app->grid_active] : &app->blocks;
+}
+
+/* One row per prompt, then each file changed (once per prompt) and each error. */
+static void outline_build(gui_app_t *app) {
+    const fly_block_stream_t *bs = outline_blocks(app);
+    size_t turn = 0;
+    app->outline_len = 0;
+    for (size_t i = 0; i < bs->count; i++) {
+        const fly_ui_block_t *b = &bs->items[i];
+        outline_row_t row = { .block = (uint32_t)i };
+        const char *file = block_changed_file(b);
+        if (b->kind == FLY_BLK_USER) {
+            row.kind = OUTLINE_PROMPT;
+            turn = app->outline_len;
+        } else if (b->is_error || b->kind == FLY_BLK_ERROR) {
+            row.kind = OUTLINE_ERROR;
+        } else if (file) {
+            row.kind = OUTLINE_FILE;
+            bool seen = false;
+            for (size_t k = turn; k < app->outline_len && !seen; k++) {
+                seen = app->outline[k].kind == OUTLINE_FILE && strcmp(bs->items[app->outline[k].block].file_path, file) == 0;
+            }
+            if (seen) continue;
+        } else {
+            continue;
+        }
+        if (app->outline_len == app->outline_cap) {
+            size_t cap = app->outline_cap ? app->outline_cap * 2 : 64;
+            outline_row_t *g = realloc(app->outline, cap * sizeof(*g));
+            if (!g) return;
+            app->outline = g;
+            app->outline_cap = cap;
+        }
+        app->outline[app->outline_len++] = row;
+    }
+}
+
+static void outline_label(const gui_app_t *app, const fly_ui_block_t *b, outline_kind_t kind, char *out, size_t cap) {
+    const char *t = b->text ? b->text : "";
+    while (*t == ' ' || *t == '\n' || *t == '\r' || *t == '\t') t++;
+    int n = (int)fly_utf8_clip(t, strcspn(t, "\r\n"), 200);
+    if (kind == OUTLINE_FILE) {
+        size_t cl = strlen(app->rt->cwd);
+        bool inside = cl > 1 && strncmp(b->file_path, app->rt->cwd, cl) == 0 && b->file_path[cl] == '/';
+        snprintf(out, cap, "%s", b->file_path + (inside ? cl + 1 : 0));
+    } else if (kind == OUTLINE_PROMPT) {
+        if (n > 0) snprintf(out, cap, "%.*s", n, t);
+        else snprintf(out, cap, "(no text)");
+    } else if (b->kind == FLY_BLK_ERROR) {
+        snprintf(out, cap, "%s: %.*s", b->title, n, t);
+    } else {
+        snprintf(out, cap, "Failed: %s %s", b->title, b->summary);
+    }
+}
+
+/* Shorten to fit, at the start for paths so the file name stays visible. */
+static Clay_String fit_text(gui_app_t *app, const char *text, uint16_t font, uint16_t size, float max_w, bool keep_end) {
+    size_t len = strlen(text);
+    const fly_shaped_line_t *sl = fly_text_shape(&app->te, text, len, font, size);
+    if (sl->width <= max_w) return str_arena_cstr(&app->sarena, text);
+    float room = fmaxf(0.0f, max_w - 16.0f);
+    size_t at = fly_text_hit_test(sl, text, len, keep_end ? sl->width - room : room);
+    char buf[640];
+    if (keep_end) snprintf(buf, sizeof(buf), "...%s", text + at);
+    else snprintf(buf, sizeof(buf), "%.*s...", (int)at, text);
+    return str_arena_cstr(&app->sarena, buf);
+}
+
+/* --- Control tab: Global settings and this project's share of them ---
+ * shortcut: counts are cached and rebuilt on cwd/session/tool changes or when the tab is clicked again;
+ * a /allow or /trust typed in the composer therefore shows up after switching tabs. */
+
+enum { CACT_ALLOW, CACT_GUARDRAILS, CACT_MCP, CACT_SKILLS, CACT_CONFIG, CACT_MODE, CACT_TRUST, CACT_CWD, CACT_COUNT };
+
+static void control_rebuild(gui_app_t *app) {
+    fly_runtime_t *rt = app->rt;
+    if (rt == nullptr) return;
+    if (strcmp(app->control_key_cwd, rt->cwd) == 0 && strcmp(app->control_key_session, rt->session.id) == 0 &&
+        app->control_key_tools == rt->agent.tools_len && app->control_key_mcp == rt->mcp_servers_len) return;
+    snprintf(app->control_key_cwd, sizeof(app->control_key_cwd), "%s", rt->cwd);
+    snprintf(app->control_key_session, sizeof(app->control_key_session), "%s", rt->session.id);
+    app->control_key_tools = rt->agent.tools_len;
+    app->control_key_mcp = rt->mcp_servers_len;
+    app->control_agents_len = 0;
+    app->control_agents_blocked = false;
+    app->control_skills_len = 0;
+    app->control_allow_project = app->control_allow_session = app->control_memory_project = 0;
+    snprintf(app->control_trust, sizeof(app->control_trust), "unset");
+    if (rt->store != nullptr && fly_store_trust_get(rt->store, rt->cwd, app->control_trust) != FLY_OK) {
+        snprintf(app->control_trust, sizeof(app->control_trust), "unset");
+    }
+    app->control_agents_blocked = strcmp(app->control_trust, "deny") == 0;
+    /* Same walk as the prompt builder in runtime.c, root first. */
+    if (!app->control_agents_blocked && rt->cwd[0] != '\0' && strcmp(rt->cwd, "/") != 0) {
+        const char *home = getenv("HOME");
+        char dirs[16][1024];
+        int ndirs = 0;
+        char cur[1024];
+        snprintf(cur, sizeof(cur), "%s", rt->cwd);
+        while (ndirs < 16 && cur[0] != '\0' && strcmp(cur, "/") != 0) {
+            snprintf(dirs[ndirs++], sizeof(dirs[0]), "%s", cur);
+            if (home != nullptr && home[0] != '\0' && strcmp(cur, home) == 0) break;
+            char *sl = strrchr(cur, '/');
+            if (sl == nullptr || sl == cur) break;
+            *sl = '\0';
+        }
+        static const char *const k_names[] = { "AGENTS.md", "CLAUDE.md", ".fly/AGENTS.md", ".claude/AGENTS.md",
+                                               ".codex/AGENTS.md", ".opencode/AGENTS.md", ".agents/AGENTS.md" };
+        for (int i = ndirs - 1; i >= 0; i--) {
+            for (size_t k = 0; k < sizeof(k_names) / sizeof(k_names[0]); k++) {
+                char path[1152];
+                struct stat st;
+                snprintf(path, sizeof(path), "%s/%s", dirs[i], k_names[k]);
+                if (app->control_agents_len < FLY_CONTROL_MAX && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                    snprintf(app->control_agents[app->control_agents_len++], sizeof(app->control_agents[0]), "%s", path);
+                }
+            }
+        }
+    }
+    app->control_skills_len = fly_runtime_discover_skills(rt, app->control_skills, FLY_CONTROL_MAX);
+    if (rt->store != nullptr) {
+        fly_allow_rule_t *rules = nullptr;
+        size_t n = 0;
+        char dir[1024];
+        bool have_dir = fly_allow_dir(rt->cwd, dir);
+        if (fly_store_allow_list(rt->store, rt->session.id, &rules, &n) == FLY_OK) {
+            for (size_t i = 0; i < n; i++) {
+                if (rules[i].session_id[0] != '\0') app->control_allow_session++;
+                else if (have_dir && strcmp(rules[i].dir, dir) == 0) app->control_allow_project++;
+            }
+        }
+        fly_allow_rule_array_free(rules, n);
+        const char *scope = (rt->cwd[0] != '\0' && strcmp(rt->cwd, "/") != 0) ? rt->cwd : "global";
+        fly_memory_record_t *items = nullptr;
+        size_t cnt = 0;
+        if (fly_store_memory_list(rt->store, scope, 128, &items, &cnt) == FLY_OK) app->control_memory_project = cnt;
+        fly_memory_record_array_free(items, cnt);
+    }
+}
+
+static void control_head(gui_app_t *app, int sec, uint32_t bit, const char *title, const char *right) {
+    const gui_theme_t *th = &app->th;
+    bool open = (app->control_open & bit) != 0;
+    CLAY({
+        .id = CLAY_IDI("ControlRow", (uint32_t)sec),
+        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) }, .padding = { 8, 8, 0, 0 },
+                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .childGap = 6 },
+        .backgroundColor = Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 },
+        .cornerRadius = CLAY_CORNER_RADIUS(5),
+    }) {
+        emit_ui_icon(app, open ? FLY_ICON_CHEVRON_DOWN : FLY_ICON_CHEVRON_RIGHT, 12.0f, th->text_dim);
+        CLAY_TEXT(str_arena_cstr(&app->sarena, title),
+                  CLAY_TEXT_CONFIG({ .fontId = open ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 13, .textColor = th->text_hi }));
+        CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+        if (right[0] != '\0') {
+            CLAY_TEXT(str_arena_cstr(&app->sarena, right),
+                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = th->text_dim }));
+        }
+    }
+}
+
+static void control_line(gui_app_t *app, float w, const char *text, bool mono, Clay_Color color) {
+    CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = { 26, 10, 2, 2 } } }) {
+        emit_wrapped_text(app, text, strlen(text), mono ? FLY_FONT_MONO : FLY_FONT_UI, 12, w - 36.0f, color);
+    }
+}
+
+static void control_action(gui_app_t *app, int act, const char *label) {
+    const gui_theme_t *th = &app->th;
+    CLAY({ .layout = { .padding = { 26, 8, 3, 3 } } }) {
+        CLAY({
+            .id = CLAY_IDI("ControlAct", (uint32_t)act),
+            .layout = { .padding = { 9, 9, 4, 4 } },
+            .backgroundColor = Clay_Hovered() ? th->accent_bg : th->card,
+            .cornerRadius = CLAY_CORNER_RADIUS(5),
+        }) {
+            CLAY_TEXT(str_arena_cstr(&app->sarena, label),
+                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = th->accent }));
+        }
+    }
+}
+
+static void control_label(gui_app_t *app, const char *text) {
+    const gui_theme_t *th = &app->th;
+    CLAY({ .layout = { .padding = { 8, 8, 8, 2 } } }) {
+        CLAY_TEXT(str_arena_cstr(&app->sarena, text),
+                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11, .textColor = th->text_dim }));
+    }
+}
+
+static void emit_control(gui_app_t *app, float w) {
+    const gui_theme_t *th = &app->th;
+    fly_runtime_t *rt = app->rt;
+    control_rebuild(app);
+    char num[48], line[640];
+    size_t project_skills = 0;
+    for (size_t i = 0; i < app->control_skills_len; i++) {
+        if (strcmp(app->control_skills[i].scope, "project") == 0) project_skills++;
+    }
+    const char *mode_word = rt->tool_mode == 1 ? "ask" : (rt->tool_mode == 2 ? "readonly" : "auto");
+    CLAY({
+        .id = CLAY_ID("ControlList"),
+        .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } },
+        .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
+    }) {
+        control_label(app, "GLOBAL");
+        snprintf(num, sizeof(num), "%zu", rt->agent.tools_len);
+        control_head(app, 0, CTRL_TOOLS, "Agent tools", num);
+        if ((app->control_open & CTRL_TOOLS) != 0) {
+            if (rt->agent.tools_len == 0) control_line(app, w, "No tools registered.", false, th->text_dim);
+            for (size_t i = 0; i < rt->agent.tools_len; i++) {
+                control_line(app, w, rt->agent.tools[i].name ? rt->agent.tools[i].name : "?", true, th->text_hi);
+            }
+            snprintf(line, sizeof(line), "Run without asking: %zu rule(s) here, %zu for this session", app->control_allow_project, app->control_allow_session);
+            control_line(app, w, line, false, th->text_dim);
+            control_action(app, CACT_ALLOW, "Allow rules  /allow");
+            control_action(app, CACT_GUARDRAILS, "Guardrails  /guardrails");
+        }
+        snprintf(num, sizeof(num), "%s", app->control_agents_blocked ? "blocked" : "");
+        if (!app->control_agents_blocked) snprintf(num, sizeof(num), "%zu", app->control_agents_len);
+        control_head(app, 1, CTRL_AGENTS, "AGENTS.md files", num);
+        if ((app->control_open & CTRL_AGENTS) != 0) {
+            if (app->control_agents_blocked) {
+                control_line(app, w, "Not loaded: this folder's trust is deny. Change it with /trust.", false, th->red);
+            } else if (app->control_agents_len == 0) {
+                control_line(app, w, "No AGENTS.md or CLAUDE.md from here up to your home folder.", false, th->text_dim);
+            } else {
+                for (size_t i = 0; i < app->control_agents_len; i++) {
+                    CLAY({
+                        .id = CLAY_IDI("ControlAgent", (uint32_t)i),
+                        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(24) }, .padding = { 26, 10, 0, 0 },
+                                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                        .backgroundColor = Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                        .cornerRadius = CLAY_CORNER_RADIUS(5),
+                    }) {
+                        CLAY_TEXT(fit_text(app, app->control_agents[i], FLY_FONT_MONO, 12, w - 36.0f, true),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->accent }));
+                    }
+                }
+                control_line(app, w, "Loaded root-first into every prompt. Click a file to open it.", false, th->text_dim);
+            }
+        }
+        if (rt->mcp_servers_len > 0) snprintf(num, sizeof(num), "%zu", rt->mcp_servers_len);
+        else if (rt->mcp_commands_len > 0) snprintf(num, sizeof(num), "0 of %zu", rt->mcp_commands_len);
+        else snprintf(num, sizeof(num), "0");
+        control_head(app, 2, CTRL_MCP, "MCP servers", num);
+        if ((app->control_open & CTRL_MCP) != 0) {
+            if (rt->mcp_servers_len == 0) {
+                control_line(app, w, rt->mcp_commands_len > 0 ? "Configured, but none connected. See Settings > MCP."
+                                                             : "No MCP servers. Add one in Settings > MCP.", false, th->text_dim);
+            }
+            for (size_t i = 0; i < rt->mcp_servers_len; i++) {
+                const fly_mcp_server_t *ms = rt->mcp_servers[i];
+                snprintf(line, sizeof(line), "%s — %s, %zu tool(s)", fly_mcp_server_name(ms), fly_mcp_server_protocol(ms), fly_mcp_server_tool_count(ms));
+                control_line(app, w, line, false, th->text_hi);
+            }
+            control_action(app, CACT_MCP, "Details  /mcp");
+        }
+        snprintf(num, sizeof(num), "%zu", app->control_skills_len);
+        control_head(app, 3, CTRL_SKILLS, "Skills", num);
+        if ((app->control_open & CTRL_SKILLS) != 0) {
+            if (app->control_skills_len == 0) {
+                control_line(app, w, "No SKILL.md in your ~/.fly/skills or in this project.", false, th->text_dim);
+            }
+            for (size_t i = 0; i < app->control_skills_len; i++) {
+                const fly_skill_entry_t *sk = &app->control_skills[i];
+                snprintf(line, sizeof(line), "%s  [%s/%s]", sk->name, sk->harness, sk->scope);
+                CLAY({
+                    .id = CLAY_IDI("ControlSkill", (uint32_t)i),
+                    .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(24) }, .padding = { 26, 10, 0, 0 },
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                    .backgroundColor = Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                    .cornerRadius = CLAY_CORNER_RADIUS(5),
+                }) {
+                    CLAY_TEXT(fit_text(app, line, FLY_FONT_UI, 12, w - 36.0f, false),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->text_hi }));
+                }
+            }
+            control_action(app, CACT_SKILLS, "List  /skills");
+        }
+        control_head(app, 4, CTRL_DEFAULTS, "Session defaults", mode_word);
+        if ((app->control_open & CTRL_DEFAULTS) != 0) {
+            snprintf(line, sizeof(line), "Model: %s / %s", rt->provider_buf, rt->model_buf);
+            if (rt->active_profile[0]) {
+                size_t at = strlen(line);
+                snprintf(line + at, sizeof(line) - at, " (profile %s)", rt->active_profile);
+            }
+            control_line(app, w, line, false, th->text_hi);
+            if (rt->aux_model_buf[0]) {
+                snprintf(line, sizeof(line), "Aux model: %s / %s", rt->aux_provider_buf, rt->aux_model_buf);
+                control_line(app, w, line, false, th->text_dim);
+            }
+            snprintf(line, sizeof(line), "Thinking: %s", thinking_name(rt->agent.config.thinking_level));
+            control_line(app, w, line, false, th->text_hi);
+            snprintf(line, sizeof(line), "Tool mode: %s — %s", mode_word,
+                     rt->tool_mode == 1 ? "fly asks first; read-only commands and your rules run without asking"
+                     : rt->tool_mode == 2 ? "bash, write and edit are blocked unless tool_allow matches"
+                                          : "tools run without asking");
+            control_line(app, w, line, false, th->text_hi);
+            control_action(app, CACT_CONFIG, "Settings  /config");
+            control_action(app, CACT_MODE, "Cycle tool mode  /mode");
+        }
+        control_label(app, "THIS PROJECT");
+        control_line(app, w, rt->cwd[0] ? rt->cwd : "(no folder)", true, th->text_dim);
+        control_head(app, 5, CTRL_PROJECT, "Project defaults", app->control_trust);
+        if ((app->control_open & CTRL_PROJECT) != 0) {
+            snprintf(line, sizeof(line), "Folder trust: %s", app->control_trust);
+            control_line(app, w, line, false, th->text_hi);
+            if (rt->session.model_id[0]) {
+                snprintf(line, sizeof(line), "This session pins: %s / %s", rt->session.model_provider, rt->session.model_id);
+            } else {
+                snprintf(line, sizeof(line), "Model: Global (this session has no pin)");
+            }
+            control_line(app, w, line, false, th->text_hi);
+            snprintf(line, sizeof(line), "Thinking: %s", rt->session.thinking_level[0] ? rt->session.thinking_level : "Global");
+            control_line(app, w, line, false, th->text_hi);
+            snprintf(line, sizeof(line), "Memories for this folder: %zu", app->control_memory_project);
+            control_line(app, w, line, false, th->text_dim);
+            snprintf(line, sizeof(line), "Allow rules: %zu for this folder, %zu for this session", app->control_allow_project, app->control_allow_session);
+            control_line(app, w, line, false, th->text_dim);
+            control_action(app, CACT_TRUST, "Trust  /trust");
+            control_action(app, CACT_CWD, "Folder  /cwd");
+        }
+        control_head(app, 6, CTRL_INHERITED, "Inherited", "");
+        if ((app->control_open & CTRL_INHERITED) != 0) {
+            control_line(app, w, rt->session.model_id[0] ? "Model and thinking: this session's pin wins." : "Model and thinking: Global defaults.", false, th->text_hi);
+            control_line(app, w, "Tool mode: Global, until you change it here with /mode.", false, th->text_hi);
+            snprintf(line, sizeof(line), "Tools and MCP: the Global list (%zu tools, %zu server(s))", rt->agent.tools_len, rt->mcp_servers_len);
+            control_line(app, w, line, false, th->text_hi);
+            snprintf(line, sizeof(line), "Skills: Global, plus %zu from this project", project_skills);
+            control_line(app, w, line, false, th->text_hi);
+            if (app->control_agents_blocked) control_line(app, w, "Project files: none loaded (trust is deny).", false, th->red);
+            else {
+                snprintf(line, sizeof(line), "Project files: %zu AGENTS.md/CLAUDE.md loaded from this folder upward", app->control_agents_len);
+                control_line(app, w, line, false, th->text_hi);
+            }
+            snprintf(line, sizeof(line), "Allow rules: %zu in this folder, %zu in this session only", app->control_allow_project, app->control_allow_session);
+            control_line(app, w, line, false, th->text_dim);
+        }
+    }
+}
+
+static bool control_click(gui_app_t *app) {
+    if (!app->show_sidebar || app->sidebar_tab != 1) return false;
+    static const uint32_t k_bits[7] = { CTRL_TOOLS, CTRL_AGENTS, CTRL_MCP, CTRL_SKILLS, CTRL_DEFAULTS, CTRL_PROJECT, CTRL_INHERITED };
+    for (size_t i = 0; i < 7; i++) {
+        if (!Clay_PointerOver(CLAY_IDI("ControlRow", (uint32_t)i))) continue;
+        app->control_open ^= k_bits[i];
+        return true;
+    }
+    for (size_t i = 0; i < app->control_agents_len; i++) {
+        if (!Clay_PointerOver(CLAY_IDI("ControlAgent", (uint32_t)i))) continue;
+        snprintf(app->status_msg, sizeof(app->status_msg), "%s %s", fly_link_open(app->control_agents[i], false) ? "Opened" : "Could not open", app->control_agents[i]);
+        return true;
+    }
+    for (size_t i = 0; i < app->control_skills_len; i++) {
+        if (!Clay_PointerOver(CLAY_IDI("ControlSkill", (uint32_t)i))) continue;
+        snprintf(app->status_msg, sizeof(app->status_msg), "%s %s", fly_link_open(app->control_skills[i].path, false) ? "Opened" : "Could not open", app->control_skills[i].path);
+        return true;
+    }
+    for (int a = 0; a < CACT_COUNT; a++) {
+        if (!Clay_PointerOver(CLAY_IDI("ControlAct", (uint32_t)a))) continue;
+        app->control_key_cwd[0] = '\0'; /* counts may change (mode, trust, rules) */
+        static const char *const k_cmd[CACT_COUNT] = { "/allow", "/guardrails", "/mcp", "/skills", "/config", "/mode", "/trust", "/cwd" };
+        submit_prompt(app, k_cmd[a]);
+        return true;
+    }
+    return Clay_PointerOver(CLAY_ID("ControlList"));
+}
+
+static void emit_outline(gui_app_t *app, float body_h) {
+    const gui_theme_t *th = &app->th;
+    const fly_block_stream_t *bs = outline_blocks(app);
+    outline_build(app);
+    float w = app->sidebar_w - 12.0f;
+    CLAY({
+        .id = CLAY_ID("Sidebar"),
+        .layout = {
+            .layoutDirection = CLAY_TOP_TO_BOTTOM,
+            .sizing = { CLAY_SIZING_FIXED(app->sidebar_w), CLAY_SIZING_FIXED(body_h) },
+            .padding = { 6, 6, 4, 4 },
+            .childGap = 4,
+        },
+        .backgroundColor = th->sidebar_bg,
+    }) {
+        CLAY({
+            .layout = {
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(26) },
+                .padding = { 8, 0, 0, 0 },
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+            },
+        }) {
+            CLAY({
+                .id = CLAY_ID("SidebarTabOutline"),
+                .layout = { .padding = { 8, 8, 4, 4 } },
+                .backgroundColor = app->sidebar_tab == 0 ? th->accent_bg : (Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                .cornerRadius = CLAY_CORNER_RADIUS(5),
+            }) {
+                CLAY_TEXT(CLAY_STRING("Outline"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = app->sidebar_tab == 0 ? th->text_hi : th->text_dim }));
+            }
+            CLAY({ .layout = { .sizing = { CLAY_SIZING_FIXED(4), CLAY_SIZING_FIXED(1) } } }) {}
+            CLAY({
+                .id = CLAY_ID("SidebarTabControl"),
+                .layout = { .padding = { 8, 8, 4, 4 } },
+                .backgroundColor = app->sidebar_tab == 1 ? th->accent_bg : (Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                .cornerRadius = CLAY_CORNER_RADIUS(5),
+            }) {
+                CLAY_TEXT(CLAY_STRING("Control"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = app->sidebar_tab == 1 ? th->text_hi : th->text_dim }));
+            }
+            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+            if (app->sidebar_tab == 0) {
+                CLAY({
+                    .id = CLAY_ID("NewSessionBtn"),
+                    .layout = { .padding = { 8, 8, 4, 4 } },
+                    .backgroundColor = Clay_Hovered() ? th->accent_bg : (Clay_Color){ 0, 0, 0, 0 },
+                    .cornerRadius = CLAY_CORNER_RADIUS(5),
+                }) {
+                    CLAY_TEXT(CLAY_STRING("+ New session"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = th->accent }));
+                }
+            }
+        }
+        if (app->sidebar_tab == 1) {
+            emit_control(app, w);
+        } else {
+        if (app->outline_len == 0) {
+            CLAY({ .layout = { .padding = { 8, 8, 4, 4 } } }) {
+                const char *hint = "Your prompts appear here, with the files each one changed and any errors. Click one to jump to it.";
+                emit_wrapped_text(app, hint, strlen(hint), FLY_FONT_UI, 12, w - 16.0f, th->text_dim);
+            }
+        }
+        /* Only rows on screen are laid out; the rest are one spacer above and one below. */
+        Clay_ScrollContainerData sc = Clay_GetScrollContainerData(CLAY_ID("OutlineList"));
+        float top = sc.found && sc.scrollPosition ? fmaxf(0.0f, -sc.scrollPosition->y) : 0.0f;
+        size_t first = (size_t)(top / OUTLINE_ROW_H), end = first + (size_t)(body_h / OUTLINE_ROW_H) + 2;
+        if (end > app->outline_len) end = app->outline_len;
+        if (first > end) first = end;
+        app->outline_first = first;
+        app->outline_end = end;
+        CLAY({
+            .id = CLAY_ID("OutlineList"),
+            .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } },
+            .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
+        }) {
+            if (first > 0) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)first * OUTLINE_ROW_H) } } }) {}
+            for (size_t i = first; i < end; i++) {
+                outline_kind_t kind = app->outline[i].kind;
+                const fly_ui_block_t *b = &bs->items[app->outline[i].block];
+                bool prompt = kind == OUTLINE_PROMPT, on = b->id == app->selected_block_id;
+                uint16_t font = kind == OUTLINE_FILE ? FLY_FONT_MONO : FLY_FONT_UI, size = prompt ? 13 : 12, pad = prompt ? 8 : 20;
+                char label[640];
+                outline_label(app, b, kind, label, sizeof(label));
+                CLAY({
+                    .id = CLAY_IDI("OutlineRow", (uint32_t)i),
+                    .layout = {
+                        .sizing = { CLAY_SIZING_FIXED(w), CLAY_SIZING_FIXED(OUTLINE_ROW_H) },
+                        .padding = { pad, 12, 0, 0 },
+                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                    },
+                    .backgroundColor = on ? th->accent_bg : (Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                    .cornerRadius = CLAY_CORNER_RADIUS(5),
+                }) {
+                    CLAY_TEXT(fit_text(app, label, font, size, w - (float)pad - 12.0f, kind == OUTLINE_FILE),
+                              CLAY_TEXT_CONFIG({ .fontId = font, .fontSize = size, .wrapMode = CLAY_TEXT_WRAP_NONE,
+                                                 .textColor = prompt ? th->text_hi : (kind == OUTLINE_ERROR ? th->red : th->text_dim) }));
+                }
+            }
+            if (end < app->outline_len) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)(app->outline_len - end) * OUTLINE_ROW_H) } } }) {}
+        }
+        }
+    }
+}
+
+static void outline_jump(gui_app_t *app, size_t i) {
+    if (i >= app->outline_len) return;
+    if (app->grid_2x2) {
+        if (app->qworkers[app->grid_active].running) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "Pane %d is still working. Jump once it finishes", app->grid_active + 1);
+            return;
+        }
+        app->grid_2x2 = false; /* panes hold only the latest messages, the single view has them all */
+        snprintf(app->status_msg, sizeof(app->status_msg), "Maximized pane %d (" FLY_MOD_LABEL "+Shift+Enter for all panes)", app->grid_active + 1);
+    }
+    fly_ui_block_t *b = &app->blocks.items[app->outline[i].block];
+    if (app->outline[i].kind != OUTLINE_PROMPT) b->collapsed = false;
+    app->selected_block_id = b->id;
+    app->scroll_to_block_id = b->id;
+    app->auto_scroll = false;
+    app->show_favorites = false;
+    app->drawer_max = false;
+}
+
+static bool outline_click(gui_app_t *app) {
+    if (!app->show_sidebar || !Clay_PointerOver(CLAY_ID("OutlineList"))) return false;
+    for (size_t i = app->outline_first; i < app->outline_end; i++) {
+        if (!Clay_PointerOver(CLAY_IDI("OutlineRow", (uint32_t)i))) continue;
+        outline_build(app); /* messages may have arrived since the last frame */
+        outline_jump(app, i);
+        break;
+    }
+    return true;
+}
+
 static Clay_RenderCommandArray build_ui(gui_app_t *app) {
     g_ui_icon_tag_count = 0;
     str_arena_reset(&app->sarena);
@@ -8075,7 +8897,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
     }
 
     app->th = gui_theme_for(app->style_vibe == 1, app->theme_is_light);
-    const Clay_Color bg = app->th.bg, sidebar_bg = app->th.sidebar_bg, card = app->th.card, card_hi = app->th.card_hi;
+    const Clay_Color bg = app->th.bg, card = app->th.card, card_hi = app->th.card_hi;
     const Clay_Color user_bg = app->th.user_bg, err_bg = app->th.err_bg, border = app->th.border;
     const Clay_Color accent = app->th.accent, accent_bg = app->th.accent_bg, green = app->th.green, amber = app->th.amber, red = app->th.red;
     const Clay_Color text_hi = app->th.text_hi, text_dim = app->th.text_dim;
@@ -8219,202 +9041,8 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
             .clip = { .vertical = true },
         }) {
             /* Sidebar */
-            if (app->show_sidebar) {
-                CLAY({
-                    .id = CLAY_ID("Sidebar"),
-                    .layout = {
-                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                        .sizing = { CLAY_SIZING_FIXED(app->sidebar_w), CLAY_SIZING_FIXED(body_h) },
-                        .padding = { 8, 8, 6, 6 },
-                        .childGap = 4,
-                    },
-                    .backgroundColor = sidebar_bg,
-                    .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
-                }) {
-                    CLAY({
-                        .id = CLAY_ID("NewSessionBtn"),
-                        .layout = {
-                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-                            .padding = { 12, 12, 9, 9 },
-                            .childAlignment = { .x = CLAY_ALIGN_X_CENTER },
-                        },
-                        .backgroundColor = Clay_Hovered() ? accent_bg : card,
-                        .cornerRadius = CLAY_CORNER_RADIUS(8),
-                    }) {
-                        CLAY_TEXT(CLAY_STRING("+ New Session"),
-                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 14, .textColor = text_hi }));
-                    }
-
-                    /* Active Workspace Folder pill (fixes Finder cwd="/", shows AGENTS.md status) */
-                    {
-                        const char *cwd = app->rt->cwd;
-                        const char *base = (cwd[0] && strcmp(cwd, "/") != 0) ? strrchr(cwd, '/') : nullptr;
-                        const char *disp = (base && base[1]) ? (base + 1) : ((cwd[0] && strcmp(cwd, "/") != 0) ? cwd : "Choose folder...");
-                        char wlbl[96];
-                        if (app->rt->project_doc_count > 0) snprintf(wlbl, sizeof(wlbl), "%.48s", disp);
-                        else snprintf(wlbl, sizeof(wlbl), "%.64s", disp);
-                        CLAY({
-                            .id = CLAY_ID("WorkspaceBtn"),
-                            .layout = {
-                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
-                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-                                .padding = { 10, 10, 7, 7 },
-                                .childGap = 6,
-                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
-                            },
-                            .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
-                            .cornerRadius = CLAY_CORNER_RADIUS(7),
-                        }) {
-                            emit_ui_icon(app, FLY_ICON_FOLDER, 14.0f, accent);
-                            CLAY_TEXT(str_arena_cstr(&app->sarena, wlbl),
-                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = text_hi }));
-                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
-                            if (app->rt->project_doc_count > 0) {
-                                CLAY_TEXT(CLAY_STRING("AGENTS.md"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
-                            }
-                        }
-                    }
-
-                    /* FTS5 Search Input */
-                    CLAY({
-                        .id = CLAY_ID("SearchBox"),
-                        .layout = {
-                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(38) },
-                            .padding = { 10, 10, 6, 6 },
-                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
-                        },
-                        .backgroundColor = (app->focus == FOCUS_SEARCH) ? card_hi : card,
-                        .cornerRadius = CLAY_CORNER_RADIUS(8),
-                        .border = { .color = app->focus == FOCUS_SEARCH ? accent : border, .width = { 1, 1, 1, 1, 0 } },
-                        .clip = { .horizontal = true, .childOffset = { 0, 0 } },
-                    }) {
-                        const char *stext = (app->search_len > 0) ? app->search_buf : "Search sessions";
-                        CLAY_TEXT(str_arena_cstr(&app->sarena, stext),
-                                  CLAY_TEXT_CONFIG({
-                                      .fontId = FLY_FONT_MONO, .fontSize = 13,
-                                      .textColor = (app->search_len > 0) ? text_hi : text_dim
-                                  }));
-                    }
-
-                    /* FTS5 Hits or Session List */
-                    if (app->search_len > 0) {
-                        char hdr[64];
-                        snprintf(hdr, sizeof(hdr), "Results (%zu)", app->fts_count);
-                        CLAY_TEXT(str_arena_cstr(&app->sarena, hdr),
-                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
-                        for (size_t i = 0; i < app->fts_count && i < 12; i++) {
-                            CLAY({
-                                .id = CLAY_IDI("FtsHit", (uint32_t)i),
-                                .layout = {
-                                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-                                    .padding = { 8, 8, 6, 6 },
-                                    .childGap = 2,
-                                },
-                                .backgroundColor = Clay_Hovered() ? card_hi : card,
-                                .cornerRadius = CLAY_CORNER_RADIUS(6),
-                                .border = { .color = border, .width = { 1, 1, 1, 1, 0 } },
-                            }) {
-                                char sid_short[128];
-                                snprintf(sid_short, sizeof(sid_short), "%.10s", app->fts_hits[i].session_id);
-                                for (size_t si = 0; si < app->session_count; si++) {
-                                    if (app->sessions[si].name[0] && strcmp(app->sessions[si].id, app->fts_hits[i].session_id) == 0) {
-                                        snprintf(sid_short, sizeof(sid_short), "%.120s", app->sessions[si].name);
-                                        break;
-                                    }
-                                }
-                                CLAY_TEXT(str_arena_cstr(&app->sarena, sid_short),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
-                                emit_wrapped_text(app, app->fts_hits[i].snippet, strlen(app->fts_hits[i].snippet),
-                                                  FLY_FONT_UI, 12, app->sidebar_w - 36.0f, text_dim);
-                            }
-                        }
-                    } else {
-                        char hdr[64];
-                        if (app->session_total > app->session_count) {
-                            snprintf(hdr, sizeof(hdr), "Sessions (%zu/%zu)", app->session_count, app->session_total);
-                        } else {
-                            snprintf(hdr, sizeof(hdr), "Sessions (%zu)", app->session_count);
-                        }
-                        CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
-                            CLAY_TEXT(str_arena_cstr(&app->sarena, hdr),
-                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
-                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
-                            CLAY({
-                                .id = CLAY_ID("SidebarFilterCwd"),
-                                .layout = { .padding = { 8, 8, 4, 4 } },
-                                .backgroundColor = app->sidebar_cwd_only ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
-                                .cornerRadius = CLAY_CORNER_RADIUS(4),
-                            }) {
-                                CLAY_TEXT(str_arena_cstr(&app->sarena, app->sidebar_cwd_only ? "This folder" : "All"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = app->sidebar_cwd_only ? accent : text_dim }));
-                            }
-                        }
-                        for (size_t i = 0; i < app->session_count; i++) {
-                            const fly_session_record_t *sr = &app->sessions[i];
-                            if (app->sidebar_cwd_only && app->rt->cwd[0] && strcmp(sr->cwd, app->rt->cwd) != 0) continue;
-                            int slot = app->grid_2x2 ? grid_find_slot(app, sr->id) : -1;
-                            bool is_primary = app->grid_2x2 ? (slot >= 0 && slot == app->grid_active)
-                                                            : (strcmp(sr->id, app->rt->session.id) == 0);
-                            bool is_in_grid = (app->grid_2x2 && slot >= 0);
-                            char label[272];
-                            const char *fork_pfx = (sr->parent_session_id[0] != '\0') ? "> " : "";
-                            if (sr->name[0]) snprintf(label, sizeof(label), "%s%s", fork_pfx, sr->name);
-                            else snprintf(label, sizeof(label), "%s%.12s", fork_pfx, sr->id);
-                            CLAY({
-                                .id = CLAY_IDI("SessionRow", (uint32_t)i),
-                                .layout = {
-                                    .layoutDirection = CLAY_LEFT_TO_RIGHT,
-                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-                                    .padding = { 10, 8, 6, 6 },
-                                    .childGap = 6,
-                                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
-                                },
-                                .backgroundColor = is_primary ? accent_bg : (is_in_grid ? card_hi : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 })),
-                                .cornerRadius = (is_primary || is_in_grid) ? (Clay_CornerRadius){ 0, 6, 6, 0 } : CLAY_CORNER_RADIUS(6),
-                                .border = (is_primary || is_in_grid)
-                                    ? (Clay_BorderElementConfig){ .color = is_primary ? accent : (Clay_Color){ accent.r, accent.g, accent.b, 140 }, .width = { 2, 0, 0, 0, 0 } }
-                                    : (Clay_BorderElementConfig){ 0 },
-                            }) {
-                                CLAY_TEXT(str_arena_cstr(&app->sarena, label),
-                                          CLAY_TEXT_CONFIG({ .fontId = is_primary ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 13, .textColor = (is_primary || is_in_grid) ? text_hi : text_dim }));
-                                CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
-                                if (is_in_grid) {
-                                    bool srun = session_is_quad_running(app, sr->id);
-                                    char sbadge[8];
-                                    snprintf(sbadge, sizeof(sbadge), srun ? "%d*" : "%d", slot + 1);
-                                    CLAY({
-                                        .layout = { .padding = { 5, 5, 1, 1 } },
-                                        .backgroundColor = (srun || is_primary) ? accent : card,
-                                        .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                    }) {
-                                        CLAY_TEXT(str_arena_cstr(&app->sarena, sbadge),
-                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = (srun || is_primary) ? bg : accent }));
-                                    }
-                                }
-                            }
-                        }
-                        if (app->session_count < app->session_total) {
-                            char lml[48];
-                            size_t rem = app->session_total - app->session_count;
-                            size_t step = rem < 50 ? rem : 50;
-                            snprintf(lml, sizeof(lml), "Load %zu more (%zu left)", step, rem);
-                            CLAY({
-                                .id = CLAY_ID("LoadMoreSessions"),
-                                .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 8, 8, 6, 6 }, .childAlignment = { .x = CLAY_ALIGN_X_CENTER } },
-                                .backgroundColor = Clay_Hovered() ? card_hi : card,
-                                .cornerRadius = CLAY_CORNER_RADIUS(6),
-                            }) {
-                                CLAY_TEXT(str_arena_cstr(&app->sarena, lml),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
-                            }
-                        }
-                    }
-
-                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) } } }) {}
-                }
-            }
+            if (app->show_sidebar) emit_outline(app, body_h);
+            else app->outline_seen = 0; /* start at the newest prompt when it opens again */
 
             /* Right Pane: Stream + Composer (hidden while right drawer is maximized) */
             if (!(app->show_drawer && app->drawer_max)) CLAY({
@@ -8536,6 +9164,15 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                                 }
                                             } else {
                                                 CLAY({
+                                                    .id = CLAY_IDI("GridOpen", (uint32_t)s),
+                                                    .layout = { .padding = { 8, 8, 4, 4 } },
+                                                    .backgroundColor = Clay_Hovered() ? accent_bg : (Clay_Color){ 0, 0, 0, 0 },
+                                                    .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                                }) {
+                                                    CLAY_TEXT(CLAY_STRING("Open..."),
+                                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
+                                                }
+                                                CLAY({
                                                     .id = CLAY_IDI("GridNew", (uint32_t)s),
                                                     .layout = { .padding = { 8, 8, 4, 4 } },
                                                     .backgroundColor = Clay_Hovered() ? accent_bg : (Clay_Color){ 0, 0, 0, 0 },
@@ -8547,7 +9184,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                             }
                                         }
                                         if (bl->count == 0) {
-                                            CLAY_TEXT(str_arena_cstr(&app->sarena, app->grid_sids[s][0] ? "Empty session. Click here, then type below" : "Pick a session on the left, or start a new one"),
+                                            CLAY_TEXT(str_arena_cstr(&app->sarena, app->grid_sids[s][0] ? "Empty session. Click here, then type below" : "Open a session here, or start a new one"),
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
                                         } else {
                                             /* shortcut: only the last 60 blocks are drawn; maximize the pane to see older ones */
@@ -8722,6 +9359,13 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                 emit_text_button(app, CLAY_ID("TryExplain"), "Explain this repo", false);
                                 emit_text_button(app, CLAY_ID("TryReview"), "Review my changes", false);
                             }
+                            int more[FLY_DISCOVER_SHOWN];
+                            int mn = discover_items(app, more);
+                            if (mn > 0) {
+                                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8 } }) {
+                                    for (int i = 0; i < mn; i++) emit_text_button(app, CLAY_IDI("Discover", (uint32_t)more[i]), k_discover[more[i]].label, false);
+                                }
+                            }
                             CLAY_TEXT(CLAY_STRING(FLY_MOD_LABEL "+K for commands and sessions"),
                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_dim }));
                         }
@@ -8849,6 +9493,12 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                         } else if (blk->meta[0]) {
                                             CLAY_TEXT(str_arena_cstr(&app->sarena, blk->meta),
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = blk->kind != FLY_BLK_TOOL ? text_dim : (blk->is_error ? red : green) }));
+                                        }
+                                        if (blk->allowed_by[0]) {
+                                            char abuf[80];
+                                            snprintf(abuf, sizeof(abuf), "allowed: %s", blk->allowed_by);
+                                            CLAY_TEXT(str_arena_cstr(&app->sarena, abuf),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim, .wrapMode = CLAY_TEXT_WRAP_NONE }));
                                         }
                                         CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                                     }
@@ -9205,6 +9855,9 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                 }
                             }
                         }
+                        float cpad = stream_clear_pad(app, stream_h);
+                        if (cpad > 0.0f) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(cpad) } } }) {}
+                        else app->stream_clear_at = 0;
                     }
                 }
 
@@ -9373,6 +10026,24 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                             }
                             composed[n] = '\0';
                             emit_wrapped_text(app, composed, n, FLY_FONT_MONO, 14, composer_wrap_width(app), text_hi);
+                            float ghost_x = app->ghost[0] ? fly_text_caret_x(fly_text_shape(&app->te, app->input_buf, app->input_len, FLY_FONT_MONO, 14), app->input_len) : 0.0f;
+                            float ghost_w = composer_wrap_width(app) - ghost_x;
+                            if (app->ghost[0] && !composer_multiline && ghost_w > 8.0f) {
+                                CLAY({
+                                    .id = CLAY_ID("ComposerGhost"),
+                                    .layout = { .sizing = { CLAY_SIZING_FIXED(ghost_w), CLAY_SIZING_FIT(0) } },
+                                    .floating = {
+                                        .attachTo = CLAY_ATTACH_TO_PARENT,
+                                        .attachPoints = { .element = CLAY_ATTACH_POINT_LEFT_CENTER, .parent = CLAY_ATTACH_POINT_LEFT_CENTER },
+                                        .offset = { FLY_COMPOSER_PAD_X + ghost_x, 0 },
+                                        .pointerCaptureMode = CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH,
+                                    },
+                                    .clip = { .horizontal = true },
+                                }) {
+                                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->ghost),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 14, .textColor = text_dim, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                                }
+                            }
                         }
                     }
 
@@ -9655,8 +10326,6 @@ static edit_field_t active_edit_field(gui_app_t *app) {
         return (edit_field_t){ app->find.query, &app->find.query_len, &app->find.query_caret, sizeof(app->find.query), false };
     if (app->focus == FOCUS_GIT_COMMIT)
         return (edit_field_t){ app->git_commit_buf, &app->git_commit_len, &app->git_commit_caret, sizeof(app->git_commit_buf), false };
-    if (app->focus == FOCUS_SEARCH)
-        return (edit_field_t){ app->search_buf, &app->search_len, &app->search_caret, sizeof(app->search_buf), false };
     return (edit_field_t){ app->input_buf, &app->input_len, &app->input_caret, sizeof(app->input_buf), true };
 }
 
@@ -9817,14 +10486,13 @@ static bool insert_checked(gui_app_t *app, edit_field_t *f, const char *add) {
 }
 
 static void on_field_mutated(gui_app_t *app) {
-    if (app->show_palette) { app->palette_sel = 0; app->palette_top = 0; }
+    if (app->show_palette) { app->palette_sel = 0; app->palette_top = 0; run_fts_search(app); }
     else if (app->show_models) app->models_sel = 0;
     else if (app->focus == FOCUS_CFG_MODEL || app->focus == FOCUS_CFG_AUX) app->cfg_pick_sel = 0;
     else if (app->focus == FOCUS_FIND) {
         gui_find_scan(&app->find, &app->blocks);
         if (app->find.match_count > 0) app->scroll_to_block_id = app->find.match_ids[app->find.selected];
     }
-    else if (app->focus == FOCUS_SEARCH) run_fts_search(app);
     else if (app->focus == FOCUS_COMPOSER) {
         app->slash_dismissed = false;
         app->slash_sel = 0;
@@ -9993,8 +10661,7 @@ static bool handle_edit_key(gui_app_t *app, SDL_Keycode key, SDL_Keymod mod) {
 
     /* Clear visible stream: Ctrl+L (when in main workspace) */
     if (ctrl && !cmd && key == SDLK_L && !app->show_palette) {
-        clear_blocks_with_textures(app);
-        snprintf(app->status_msg, sizeof(app->status_msg), "Cleared view");
+        clear_stream_view(app);
         return true;
     }
 
@@ -10069,6 +10736,42 @@ static bool handle_edit_key(gui_app_t *app, SDL_Keycode key, SDL_Keymod mod) {
     return false;
 }
 
+/* Looks up the grey suggestion when a `!` line has changed. It is only ever text on screen until accepted. */
+static void ghost_update(gui_app_t *app) {
+    const char *in = app->input_buf;
+    app->ghost[0] = in[0] == '!' ? app->ghost[0] : '\0';
+    if (in[0] != '!') app->ghost_for[0] = '\0';
+    if (in[0] != '!' || app->input_caret != app->input_len || app->input_len >= sizeof(app->ghost_for) || strchr(in, '\n') ||
+        app->ime_preedit[0] || app->focus != FOCUS_COMPOSER || app->shell_running || !app->rt->store) {
+        app->ghost[0] = app->ghost_for[0] = '\0';
+        return;
+    }
+    if (strcmp(in, app->ghost_for) == 0) return;
+    snprintf(app->ghost_for, sizeof(app->ghost_for), "%s", in);
+    const char *typed = in + 1 + strspn(in + 1, " ");
+    char *s = fly_store_history_suggest(app->rt->store, app->rt->cwd, typed, nullptr);
+    snprintf(app->ghost, sizeof(app->ghost), "%s", s && strlen(s) < sizeof(app->ghost) ? s + strlen(typed) : "");
+    free(s);
+}
+
+/* Right, End or Tab takes the whole suggestion, Alt+Right the next word. */
+static bool ghost_key(gui_app_t *app, SDL_Keycode key, SDL_Keymod mod) {
+    bool cmd = (mod & SDL_KMOD_GUI) != 0, ctrl = (mod & SDL_KMOD_CTRL) != 0, alt = (mod & SDL_KMOD_ALT) != 0;
+    if (!app->ghost[0] || app->focus != FOCUS_COMPOSER || (mod & SDL_KMOD_SHIFT) || app->input_sel_active) return false;
+    if (app->input_caret != app->input_len || strcmp(app->input_buf, app->ghost_for) != 0) return false;
+    if (key != SDLK_RIGHT && key != SDLK_END && key != SDLK_TAB && !(ctrl && !cmd && (key == SDLK_E || key == SDLK_F))) return false;
+    size_t n = strlen(app->ghost);
+    if (alt && key == SDLK_RIGHT) {
+        n = strspn(app->ghost, " ");
+        n += strcspn(app->ghost + n, " ");
+    }
+    app->ghost[n] = '\0';
+    insert_utf8_at_caret(app->input_buf, &app->input_len, &app->input_caret, sizeof(app->input_buf), app->ghost);
+    app->ghost[0] = '\0';
+    on_field_mutated(app);
+    return true;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Entry point called from src/core/cli.c.                                   */
 /* ------------------------------------------------------------------------- */
@@ -10114,7 +10817,8 @@ typedef struct { gui_app_t *app; int slot; bool allowed; } trust_req_t;
 
 static void *trust_req_main(void *arg) {
     trust_req_t *r = (trust_req_t *)arg;
-    r->allowed = gui_approve_tool_cb("bash", "{\"command\":\"make test\"}", "/tmp/repo", &r->app->approval_ctx[r->slot + 1]);
+    fly_approval_req_t req = { .tool = "bash", .args_json = "{\"command\":\"make test\"}", .cwd = "/tmp/repo", .prefix = "make test", .can_exact = true };
+    r->allowed = gui_approve_tool_cb(&req, &r->app->approval_ctx[r->slot + 1]) == (FLY_APPROVE_PREFIX | FLY_APPROVE_SESSION);
     return nullptr;
 }
 
@@ -10268,6 +10972,34 @@ static bool selftest_window(void) {
             printf("  window      jump landed %.1f px from the top, expected 12\n", (double)jy);
             ok = false;
         }
+        /* Outline: opens at the newest prompt, draws only what is on screen, and jumps. */
+        app->show_sidebar = true;
+        app->sidebar_w = SIDEBAR_W;
+        (void)layout_frame(app, &unsettled);
+        Clay_BoundingBox ol = Clay_GetElementData(CLAY_ID("OutlineList")).boundingBox;
+        Clay_ElementData lr = Clay_GetElementData(CLAY_IDI("OutlineRow", (uint32_t)(app->outline_len - 1)));
+        bool ol_ok = app->outline_len == 2000 && app->outline_end - app->outline_first < 40 && lr.found &&
+                     fabsf(lr.boundingBox.y + lr.boundingBox.height - ol.y - ol.height) < 2.0f;
+        outline_jump(app, 700);
+        (void)layout_frame(app, &unsettled);
+        jy = Clay_GetElementData(CLAY_IDI("BlockCard", app->blocks.items[2100].id)).boundingBox.y - view.y;
+        ol_ok = ol_ok && fabsf(jy - 12.0f) < 1.5f;
+        if (!ol_ok) printf("  window      outline FAILED (rows %zu, jump %.1f)\n", app->outline_len, (double)jy);
+        ok = ok && ol_ok;
+        /* Control tab: Global + This Project sections lay out, and the cache rebuild runs. */
+        app->sidebar_tab = 1;
+        app->control_open = CTRL_AGENTS | CTRL_SKILLS | CTRL_INHERITED;
+        app->control_key_cwd[0] = '\0';
+        (void)layout_frame(app, &unsettled);
+        bool ctl_ok = Clay_GetElementData(CLAY_ID("ControlList")).found &&
+                      Clay_GetElementData(CLAY_IDI("ControlRow", 0)).found &&
+                      Clay_GetElementData(CLAY_IDI("ControlRow", 6)).found &&
+                      Clay_GetElementData(CLAY_ID("SidebarTabControl")).found &&
+                      strcmp(app->control_key_cwd, rt.cwd) == 0;
+        if (!ctl_ok) printf("  window      control tab FAILED\n");
+        ok = ok && ctl_ok;
+        app->sidebar_tab = 0;
+        app->show_sidebar = false;
         /* Split view: panes fill the space, and dragging each divider moves it to the mouse. */
         app->grid_2x2 = true;
         app->split_x = app->split_y = 0.5f;
@@ -10297,7 +11029,41 @@ static bool selftest_window(void) {
     fly_text_destroy(&app->te);
     free(app->sel_lines);
     free(app->sarena.buf);
+    free(app->outline);
     free(app);
+    return ok;
+}
+
+/* Files count once per prompt, only if really changed; errors are listed after them in order. */
+static bool selftest_outline(gui_app_t *app) {
+    fly_blocks_init(&app->blocks);
+    fly_block_stream_t *bs = &app->blocks;
+    snprintf(app->rt->cwd, sizeof(app->rt->cwd), "/r");
+    fly_blocks_push(bs, FLY_BLK_USER, "You", "\n Fix it\nplease", false);
+    for (int i = 0; i < 2; i++) fly_block_tool_end(fly_blocks_tool_start(bs, "edit", "e", "{\"path\":\"/r/src/a.c\",\"oldText\":\"x\",\"newText\":\"y\"}"), "done", false);
+    fly_block_tool_end(fly_blocks_tool_start(bs, "write", "w", "{\"path\":\"b.c\",\"content\":\"x\"}"), "done", false);
+    fly_block_tool_end(fly_blocks_tool_start(bs, "write", "w", "{\"path\":\"no.c\",\"content\":\"x\"}"), "denied", true);
+    fly_block_tool_end(fly_blocks_tool_start(bs, "read", "r", "{\"path\":\"c.c\"}"), "x", false);
+    fly_blocks_append_markdown(bs, "```diff\n--- a/p.c\n+++ b/p.c\n@@ -1 +1 @@\n-x\n+y\n```\n"); /* only proposed */
+    fly_blocks_push(bs, FLY_BLK_USER, "You", "again", false);
+    fly_block_tool_end(fly_blocks_tool_start(bs, "edit", "e", "{\"path\":\"/r/src/a.c\",\"oldText\":\"y\",\"newText\":\"z\"}"), "done", false);
+    fly_blocks_push(bs, FLY_BLK_ERROR, "Error", "timed out", false);
+    static const char *const want[] = { "Fix it", "src/a.c", "b.c", "Failed: write no.c", "again", "src/a.c", "Error: timed out" };
+    outline_build(app);
+    bool ok = app->outline_len == sizeof(want) / sizeof(want[0]);
+    for (size_t i = 0; i < app->outline_len; i++) {
+        char l[640];
+        outline_label(app, &bs->items[app->outline[i].block], app->outline[i].kind, l, sizeof(l));
+        if (ok && strcmp(l, want[i]) == 0) continue;
+        printf("  flow        outline row %zu: '%s'\n", i, l);
+        ok = false;
+    }
+    fly_blocks_destroy(bs);
+    fly_blocks_init(bs);
+    free(app->outline);
+    app->outline = nullptr;
+    app->outline_len = app->outline_cap = 0;
+    app->rt->cwd[0] = '\0';
     return ok;
 }
 
@@ -10349,7 +11115,46 @@ static bool selftest_flow(void) {
     snprintf(app->palette_buf, sizeof(app->palette_buf), "history: ");
     ok = ok && collect_palette_items(app, hits, 4) == 3 && strcmp(hits[0].label, "make test") == 0 &&
          strcmp(hits[1].label, "ls") == 0 && app->history.items[2].uses == 2;
+    app->history.items[1].ok = 0; /* git log */
+    app->history.items[0].ts_ms = 1; /* make test */
+    static const struct { const char *q; int n; const char *first; } k_find[] = {
+        { "history: failed:", 1, "git log" }, { "history: today: in:ther", 2, "ls" }, { "history: today: make", 0, "" },
+        { "history: maek test", 1, "make test" }, { "history: mxyk", 0, "" },
+    };
+    for (size_t i = 0; i < sizeof(k_find) / sizeof(k_find[0]); i++) {
+        snprintf(app->palette_buf, sizeof(app->palette_buf), "%s", k_find[i].q);
+        int hn = collect_palette_items(app, hits, 4);
+        ok = ok && hn == k_find[i].n && (hn == 0 || strcmp(hits[0].label, k_find[i].first) == 0);
+    }
     app->palette_buf[0] = '\0';
+
+    /* Used things leave the empty screen and the next ones take their place. */
+    int show[FLY_DISCOVER_SHOWN];
+    history_push(&app->history, "/history import", "/here", 1);
+    history_push(&app->history, "!imported", "", 1);
+    ok = ok && discover_items(app, show) == 3 && show[0] == 1 && show[1] == 2;
+    history_push(&app->history, "!ls", "/here", 1);
+    ok = ok && discover_items(app, show) == 3 && show[0] == 2 && show[2] == 4;
+
+    /* The suggestion shows only at the end of a `!` line and only a key takes it. */
+    if (fly_store_open(":memory:", &rt.store) != FLY_OK) ok = false;
+    ok = ok && fly_store_history_add(rt.store, 1, "s", "/here", "shell", "!git status --short", nullptr) == FLY_OK;
+    app->focus = FOCUS_COMPOSER;
+    composer_replace(app, "git s");
+    ghost_update(app);
+    ok = ok && !app->ghost[0] && !ghost_key(app, SDLK_TAB, SDL_KMOD_NONE);
+    composer_replace(app, "!git s");
+    ghost_update(app);
+    ok = ok && strcmp(app->ghost, "tatus --short") == 0 && strcmp(app->input_buf, "!git s") == 0 && ghost_key(app, SDLK_RIGHT, SDL_KMOD_LALT) &&
+         strcmp(app->input_buf, "!git status") == 0;
+    ghost_update(app);
+    ok = ok && ghost_key(app, SDLK_RIGHT, SDL_KMOD_NONE) && strcmp(app->input_buf, "!git status --short") == 0;
+    ghost_update(app);
+    ok = ok && !app->ghost[0];
+    fly_store_close(rt.store);
+    rt.store = nullptr;
+    composer_replace(app, "");
+
     history_push(&app->history, "old prompt", "/here", 1);
     composer_replace(app, "my draft");
     history_step(app, -1);
@@ -10371,10 +11176,32 @@ static bool selftest_flow(void) {
         free(big);
     }
 
+    /* Typed paths: ~ is home, relative ones start in the workspace. */
+    const char *home = getenv("HOME");
+    char tp[1088], want[1088];
+    typed_path(app, "~/a b.html", tp, sizeof(tp));
+    snprintf(want, sizeof(want), "%s/a b.html", home ? home : "");
+    ok = ok && (!home || !home[0] || strcmp(tp, want) == 0);
+    typed_path(app, "x.html", tp, sizeof(tp));
+    ok = ok && strcmp(tp, "/here/x.html") == 0;
+    typed_path(app, "/t/x.html", tp, sizeof(tp));
+    ok = ok && strcmp(tp, "/t/x.html") == 0;
+
     /* Following stops when the reader scrolls up and resumes at the bottom. */
     Clay_Vector2 pos = { 0, -500 };
     Clay_ScrollContainerData sc = { .scrollPosition = &pos, .scrollContainerDimensions = { 100, 400 }, .contentDimensions = { 100, 1000 }, .found = true };
     ok = ok && !scrolled_to_bottom(sc) && scroll_to_bottom(sc) && pos.y == -600.0f && scrolled_to_bottom(sc) && !scroll_to_bottom(sc);
+
+    /* Ctrl+L / /clear keeps blocks in scrollback and shrinks the spacer as new blocks arrive. */
+    fly_ui_block_t *cb = fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "a", "earlier", false);
+    if (cb) cb->lay_h = 80.0f;
+    clear_stream_view(app);
+    ok = ok && app->blocks.count == 1 && stream_clear_pad(app, 400.0f) == 400.0f;
+    cb = fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "b", "newer", false);
+    if (cb) cb->lay_h = 150.0f;
+    ok = ok && stream_clear_pad(app, 400.0f) < 400.0f && stream_clear_pad(app, 100.0f) == 0.0f;
+    clear_blocks_with_textures(app);
+    ok = ok && app->stream_clear_at == 0;
 
     /* A secret is not sent or queued until confirmed, and the dialog does not show it. */
     if (fly_store_open(":memory:", &rt.store) != FLY_OK) ok = false;
@@ -10389,6 +11216,21 @@ static bool selftest_flow(void) {
     composer_send(app, true, false);
     ok = ok && !app->show_confirm && app->prompt_queue_len == 2;
     while (app->prompt_queue_len > 0) free(prompt_queue_pop(app));
+
+    ok = selftest_outline(app) && ok;
+
+    /* "session: words" also finds sessions by what was said in them. */
+    fly_session_record_t fs = {};
+    fly_entry_record_t fe = { .kind = FLY_ENTRY_MESSAGE, .role = FLY_ROLE_USER, .ts_ms = 1, .text_body = strdup("tune the zebra cache") };
+    snprintf(fe.session_id, sizeof(fe.session_id), "s-text");
+    ok = ok && fly_store_session_create(rt.store, "/r", "s-text", nullptr, &fs) == FLY_OK && fly_store_entry_append(rt.store, &fe) == FLY_OK;
+    fly_entry_record_free(&fe);
+    snprintf(app->palette_buf, sizeof(app->palette_buf), "session: zeb");
+    run_fts_search(app);
+    palette_item_t *found = calloc(FLY_PALETTE_MAX, sizeof(*found));
+    ok = ok && found && collect_palette_items(app, found, FLY_PALETTE_MAX) == 1 && strcmp(found[0].cmd, "@sess:s-text") == 0;
+    free(found);
+    free(app->fts_hits);
     fly_store_close(rt.store);
 
     history_free(&app->history);
@@ -10440,6 +11282,89 @@ static bool selftest_theme(void) {
            status_color(&t, "Pane 2 active").r == t.text_dim.r;
 }
 
+typedef struct { int answer, asked; char prefix[64], why[64]; bool can_exact, can_tool; } allow_probe_t;
+
+static int allow_probe_ask(const fly_approval_req_t *req, void *ctx) {
+    allow_probe_t *p = (allow_probe_t *)ctx;
+    p->asked++;
+    p->can_exact = req->can_exact;
+    p->can_tool = req->can_tool;
+    snprintf(p->prefix, sizeof(p->prefix), "%s", req->prefix);
+    return p->answer;
+}
+
+static void allow_probe_why(const char *tool_call_id, const char *why, void *ctx) {
+    (void)tool_call_id;
+    snprintf(((allow_probe_t *)ctx)->why, sizeof(((allow_probe_t *)ctx)->why), "%s", why);
+}
+
+/* Runs one tool call through the real gate. Returns 'r' = ran unasked, 'y' = asked and ran, 'n' = asked and blocked, 'b' = blocked unasked. */
+static char allow_probe_run(fly_runtime_t *rt, allow_probe_t *p, const char *tool, const char *key, const char *val, int answer) {
+    fly_arena_t ar;
+    fly_arena_init(&ar, 0);
+    fly_buf_t b;
+    fly_buf_init(&b);
+    (void)fly_buf_append_fmt(&b, "{\"%s\":\"%s\"}", key, val);
+    fly_json_t *args = nullptr;
+    (void)fly_json_parse(&ar, b.data, b.len, &args, nullptr, 0);
+    fly_tool_call_t tc = { .id = (char *)"c1", .name = (char *)tool, .args_json = b.data };
+    fly_before_tool_result_t out = {};
+    p->answer = answer;
+    p->asked = 0;
+    p->why[0] = p->prefix[0] = '\0';
+    (void)rt->agent.config.hooks.before_tool_call(&tc, args, &out, rt);
+    free(out.reason);
+    fly_buf_free(&b);
+    fly_arena_destroy(&ar);
+    return p->asked ? (out.block ? 'n' : 'y') : (out.block ? 'b' : 'r');
+}
+
+static bool selftest_allow(void) {
+    fly_runtime_t rt = {};
+    fly_runtime_opts_t po = { .mode = FLY_MODE_PRINT, .db_path = ":memory:", .cwd = "/tmp", .no_tools = true, .provider = "anthropic", .model_id = "m" };
+    if (fly_runtime_init(&rt, &po) != FLY_OK) return false;
+    allow_probe_t p = {};
+    rt.tool_mode = 1;
+    rt.approve_tool_fn = allow_probe_ask;
+    rt.tool_allowed_fn = allow_probe_why;
+    rt.approve_tool_ctx = &p;
+    fly_toml_destroy(&rt.config);
+    static const char cfg[] = "tool_allow = \"bash:git push,write:docs/\"\n";
+    char err[128];
+    bool ok = rt.store && fly_toml_parse(&rt.config, cfg, strlen(cfg), err, sizeof(err)) == FLY_OK;
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "ls -la", 0) == 'r' && strcmp(p.why, "read-only") == 0;
+    ok = ok && allow_probe_run(&rt, &p, "read", "path", "a.c", 0) == 'r' && !p.why[0];
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test", FLY_APPROVE_ONCE) == 'y' && strcmp(p.prefix, "make test") == 0 && p.can_exact && !p.can_tool;
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test", FLY_APPROVE_PREFIX) == 'y';
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test V=1", 0) == 'r' && strcmp(p.why, "make test") == 0;
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test; rm -rf x", 0) == 'n';
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", FLY_APPROVE_EXACT | FLY_APPROVE_SESSION) == 'y' && !p.prefix[0];
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", 0) == 'r' && allow_probe_run(&rt, &p, "bash", "command", "rm xy", 0) == 'n';
+    /* A subagent has its own session but uses the rules of the one that started it. */
+    char own[64];
+    snprintf(own, sizeof(own), "%s", rt.session.id);
+    snprintf(rt.session.id, sizeof(rt.session.id), "other");
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", 0) == 'n';
+    snprintf(rt.allow_session_id, sizeof(rt.allow_session_id), "%s", own);
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", 0) == 'r';
+    snprintf(rt.session.id, sizeof(rt.session.id), "%s", own);
+    /* MCP tools ask; writes never get a lasting answer; a secret is never saved. */
+    ok = ok && allow_probe_run(&rt, &p, "mcp__a__b", "x", "1", FLY_APPROVE_TOOL) == 'y' && p.can_tool && !p.can_exact;
+    ok = ok && allow_probe_run(&rt, &p, "mcp__a__b", "x", "2", 0) == 'r' && allow_probe_run(&rt, &p, "mcp__a__c", "x", "1", 0) == 'n';
+    ok = ok && allow_probe_run(&rt, &p, "write", "path", "a.c", FLY_APPROVE_TOOL) == 'y' && !p.can_tool && !p.can_exact;
+    ok = ok && allow_probe_run(&rt, &p, "write", "path", "b.c", 0) == 'n';
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "curl -u bob:hunter2 https://x.io", FLY_APPROVE_EXACT) == 'y' && !p.can_exact;
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "curl -u bob:hunter2 https://x.io", 0) == 'n';
+    /* tool_allow used to match its text anywhere in the input. */
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "git push origin", 0) == 'r' && allow_probe_run(&rt, &p, "bash", "command", "echo git push > x", 0) == 'n';
+    ok = ok && allow_probe_run(&rt, &p, "write", "path", "docs/a.md", 0) == 'r' && allow_probe_run(&rt, &p, "write", "path", "docs/../a.c", 0) == 'n' &&
+         allow_probe_run(&rt, &p, "write", "path", "src/docs/a", 0) == 'n';
+    rt.tool_mode = 2; /* saved rules and the read-only list are for ask mode */
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test", 0) == 'b' && allow_probe_run(&rt, &p, "bash", "command", "git push", 0) == 'r';
+    fly_runtime_destroy(&rt);
+    return ok;
+}
+
 static bool selftest_trust(void) {
     /* Keys: only the chord allows, Esc denies, and typing (incl. held keys) does neither. */
     bool ok = approval_key(SDLK_RETURN, SDL_KMOD_LGUI, false) == 1 && approval_key(SDLK_RETURN, SDL_KMOD_LCTRL, false) == 1 &&
@@ -10473,7 +11398,8 @@ static bool selftest_trust(void) {
         (void)pthread_join(t1, nullptr);
         ok = ok && started && !r1.allowed && trust_wait_pending(app, -1);
         app->show_approval = true;
-        resolve_tool_approval(app, true);
+        ok = ok && strcmp(app->approval_prefix, "make test") == 0 && app->approval_can_exact && !app->approval_can_tool;
+        resolve_tool_approval(app, FLY_APPROVE_PREFIX | FLY_APPROVE_SESSION);
         if (started) (void)pthread_join(t2, nullptr);
         ok = ok && r2.allowed;
     }
@@ -10548,13 +11474,23 @@ static bool empty_screen_visible(const gui_app_t *app) {
     return app->blocks.count == 0 && !app->show_favorites && !app->grid_2x2 && !(app->show_drawer && app->drawer_max);
 }
 
-/* Setup buttons and starter prompts. The folder button shares WorkspaceBtn's handler. */
+/* Setup buttons and starter prompts. The folder button is handled in the event loop. */
 static bool empty_screen_click(gui_app_t *app) {
     bool explain = Clay_PointerOver(CLAY_ID("TryExplain")), review = Clay_PointerOver(CLAY_ID("TryReview"));
     if (explain || review) {
         if (strcmp(app->rt->cwd, "/") == 0) snprintf(app->status_msg, sizeof(app->status_msg), "Choose a folder first");
         else submit_prompt(app, explain ? "Explain what this project does, how it is organized and where to start reading. Don't change anything."
                                         : "Review my uncommitted changes. List bugs and risks first, with file and line. Don't change anything.");
+        return true;
+    }
+    for (int k = 0; k < FLY_DISCOVER_COUNT; k++) {
+        if (!Clay_PointerOver(CLAY_IDI("Discover", (uint32_t)k))) continue;
+        if (strcmp(k_discover[k].cmd, "!") == 0) {
+            composer_replace(app, "!");
+            snprintf(app->status_msg, sizeof(app->status_msg), "Type a command. Right arrow or Tab takes the grey suggestion");
+        } else {
+            submit_prompt(app, k_discover[k].cmd);
+        }
         return true;
     }
     if (!setup_visible(app)) return false;
@@ -10652,6 +11588,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
         app.approval_sync_init = true;
         for (int ai = 0; ai < 5; ai++) app.approval_ctx[ai] = (approval_ctx_t){ .app = &app, .slot = ai - 1 };
         rt->approve_tool_fn = gui_approve_tool_cb;
+        rt->tool_allowed_fn = gui_tool_allowed_cb;
         rt->approve_tool_ctx = &app.approval_ctx[0];
     }
     app.cur_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
@@ -10717,6 +11654,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
         if (dirty) {
             drain_agent_events(&app);
             normalize_focus(&app);
+            ghost_update(&app);
             if (app.pending_exec_restart) { running = false; break; }
             SDL_GetWindowSize(window, &app.win_w, &app.win_h);
             app.dpi = SDL_GetWindowDisplayScale(window);
@@ -10973,8 +11911,15 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     }
                     /* Clicks outside the approval card still work, so you can stop the agent or look around first. */
                     if (app.show_approval && Clay_PointerOver(CLAY_ID("ApprovalOverlay"))) {
-                        if (Clay_PointerOver(CLAY_ID("ApproveAllow"))) resolve_tool_approval(&app, true);
-                        else if (Clay_PointerOver(CLAY_ID("ApproveDeny"))) resolve_tool_approval(&app, false);
+                        if (Clay_PointerOver(CLAY_ID("ApproveAllow"))) resolve_tool_approval(&app, FLY_APPROVE_ONCE);
+                        else if (Clay_PointerOver(CLAY_ID("ApproveDeny"))) resolve_tool_approval(&app, FLY_APPROVE_NO);
+                        else if (Clay_PointerOver(CLAY_ID("ApproveScope"))) app.approval_session_only = !app.approval_session_only;
+                        else {
+                            int scope = app.approval_session_only ? FLY_APPROVE_SESSION : 0;
+                            if (app.approval_can_exact && Clay_PointerOver(CLAY_ID("ApproveExact"))) resolve_tool_approval(&app, FLY_APPROVE_EXACT | scope);
+                            else if (app.approval_prefix[0] && Clay_PointerOver(CLAY_ID("ApprovePrefix"))) resolve_tool_approval(&app, FLY_APPROVE_PREFIX | scope);
+                            else if (app.approval_can_tool && Clay_PointerOver(CLAY_ID("ApproveTool"))) resolve_tool_approval(&app, FLY_APPROVE_TOOL | scope);
+                        }
                         dirty = true;
                         break;
                     }
@@ -10984,23 +11929,24 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         break;
                     }
 
-                    /* Right-click context menu for sidebar sessions & stream blocks */
+                    /* Right-click menu for sessions in the palette and for stream blocks */
                     if (ev.button.button == SDL_BUTTON_RIGHT) {
-                        if (!app.show_export && !app.show_palette && !app.show_rename) {
-                            if (app.show_sidebar && app.search_len == 0) {
-                                for (size_t i = 0; i < app.session_count; i++) {
-                                    if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("SessionRow"), (uint32_t)i))) {
-                                        app.show_sess_ctx = true;
-                                        app.show_ctx_menu = false;
-                                        snprintf(app.sess_ctx_id, sizeof(app.sess_ctx_id), "%s", app.sessions[i].id);
-                                        app.sess_ctx_x = mx;
-                                        app.sess_ctx_y = my;
-                                        dirty = true;
-                                        break;
-                                    }
-                                }
-                                if (app.show_sess_ctx) break;
+                        app.show_sess_ctx = false;
+                        if (app.show_palette) {
+                            palette_item_t pit[FLY_PALETTE_MAX];
+                            int pn = collect_palette_items(&app, pit, FLY_PALETTE_MAX);
+                            for (int i = app.palette_top; i < pn && i < app.palette_top + FLY_PALETTE_ROWS; i++) {
+                                if (strncmp(pit[i].cmd, "@sess:", 6) != 0 || !Clay_PointerOver(CLAY_IDI("PaletteRow", (uint32_t)i))) continue;
+                                app.palette_sel = i;
+                                app.show_sess_ctx = true;
+                                app.show_ctx_menu = false;
+                                snprintf(app.sess_ctx_id, sizeof(app.sess_ctx_id), "%s", pit[i].cmd + 6);
+                                app.sess_ctx_x = mx;
+                                app.sess_ctx_y = my;
+                                break;
                             }
+                        }
+                        if (!app.show_export && !app.show_palette && !app.show_rename) {
                             if (!app.show_favorites) {
                                 uint32_t hit_id = 0;
                                 for (size_t i = 0; i < app.blocks.count; i++) {
@@ -11031,6 +11977,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             open_rename_modal(&app, app.sess_ctx_id);
                         } else if (Clay_PointerOver(CLAY_ID("SessCtxFork"))) {
                             if (!app.is_streaming) {
+                                app.show_palette = false;
+                                app.focus = FOCUS_COMPOSER;
                                 open_session_in_ui(&app, app.sess_ctx_id);
                                 if (fly_runtime_fork_session(app.rt, nullptr, 0) == FLY_OK) {
                                     load_session_blocks(&app, app.rt->session.id);
@@ -11574,6 +12522,16 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 break;
                             }
                         }
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarTabOutline")))) {
+                        app.sidebar_tab = 0;
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarTabControl")))) {
+                        app.sidebar_tab = 1;
+                        app.control_key_cwd[0] = '\0'; /* fresh counts every time the tab is opened */
+                        if (!app.control_open) app.control_open = CTRL_TOOLS | CTRL_DEFAULTS;
+                    } else if (control_click(&app)) {
+                        /* handled */
+                    } else if (outline_click(&app)) {
+                        /* handled */
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarToggle")))) {
                         app.show_sidebar = !app.show_sidebar;
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SessionTitleBtn")))) {
@@ -11606,8 +12564,6 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsRefreshBtn")))) {
                         refresh_workspace_changes(&app);
                         snprintf(app.status_msg, sizeof(app.status_msg), "%s", app.changes_msg);
-                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarFilterCwd")))) {
-                        app.sidebar_cwd_only = !app.sidebar_cwd_only;
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("BranchEditChip")))) {
                         app.edit_fork_text[0] = '\0';
                         snprintf(app.status_msg, sizeof(app.status_msg), "Branch-edit cancelled");
@@ -11623,9 +12579,6 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         }
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ModelPill")))) {
                         open_models_overlay(&app, app.models_count == 0);
-                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("LoadMoreSessions")))) {
-                        app.session_limit += 50;
-                        refresh_sessions(&app);
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("QueueBtn"))) && app.is_streaming && app.input_len > 0) {
                         composer_send(&app, true, false);
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("GridToggle")))) {
@@ -11664,8 +12617,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         remove_pending_img(&app, 3);
                     } else if (empty_screen_visible(&app) && empty_screen_click(&app)) {
                         /* handled */
-                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WorkspaceBtn"))) ||
-                               (empty_screen_visible(&app) && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SetupFolder"))))) {
+                    } else if (empty_screen_visible(&app) && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SetupFolder")))) {
                         SDL_ShowOpenFolderDialog(on_workspace_dir_picked, &app, app.window,
                                                  (app.rt->cwd[0] && strcmp(app.rt->cwd, "/") != 0) ? app.rt->cwd : nullptr,
                                                  false);
@@ -11679,9 +12631,6 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             refresh_sessions(&app);
                             snprintf(app.status_msg, sizeof(app.status_msg), "New session");
                         }
-                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SearchBox")))) {
-                        if (app.focus != FOCUS_SEARCH) input_sel_clear(&app);
-                        app.focus = FOCUS_SEARCH;
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ComposerBox")))) {
                         if (app.focus != FOCUS_COMPOSER) input_sel_clear(&app);
                         app.focus = FOCUS_COMPOSER;
@@ -11942,6 +12891,14 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                     dirty = true;
                                     break;
                                 }
+                                if (!app.grid_sids[gs][0] && Clay_PointerOver(CLAY_IDI("GridOpen", (uint32_t)gs))) {
+                                    if (!app.is_streaming) {
+                                        grid_select_slot(&app, gs);
+                                        palette_open(&app, "session: ");
+                                    }
+                                    dirty = true;
+                                    break;
+                                }
                                 if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("GridNew"), (uint32_t)gs))) {
                                     if (!app.is_streaming && fly_runtime_new_session(app.rt, nullptr, nullptr) == FLY_OK) {
                                         app.grid_active = gs;
@@ -11957,23 +12914,6 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                     if (!app.is_streaming) grid_select_slot(&app, gs);
                                     dirty = true;
                                     break;
-                                }
-                            }
-                        }
-                        /* Sidebar session selection */
-                        if (app.show_sidebar && app.search_len == 0) {
-                            for (size_t i = 0; i < app.session_count; i++) {
-                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("SessionRow"), (uint32_t)i))) {
-                                    if (!app.is_streaming) open_session_in_ui(&app, app.sessions[i].id);
-                                    break;
-                                }
-                            }
-                        }
-                        /* FTS5 hit selection */
-                        if (app.show_sidebar && app.search_len > 0) {
-                            for (size_t i = 0; i < app.fts_count && i < 12; i++) {
-                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("FtsHit"), (uint32_t)i))) {
-                                    if (!app.is_streaming) open_session_in_ui(&app, app.fts_hits[i].session_id);
                                 }
                             }
                         }
@@ -12302,7 +13242,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     if (app.show_approval) {
                         int verdict = approval_key(key, mod, ev.key.repeat);
                         if (verdict != 0) {
-                            resolve_tool_approval(&app, verdict > 0);
+                            resolve_tool_approval(&app, verdict > 0 ? FLY_APPROVE_ONCE : FLY_APPROVE_NO);
                             dirty = true;
                             break;
                         }
@@ -12319,7 +13259,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         dirty = true;
                         break;
                     }
-                    /* Cmd+B toggles left sidebar; Cmd+Option+B toggles right drawer; Cmd+Option+Shift+B maximizes right drawer. */
+                    /* Cmd+B toggles the outline; Cmd+Option+B toggles right drawer; Cmd+Option+Shift+B maximizes right drawer. */
                     if (cmd && !ctrl && key == SDLK_B) {
                         bool alt = (mod & SDL_KMOD_ALT) != 0;
                         if (alt && shift) {
@@ -12380,7 +13320,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         dirty = true;
                         break;
                     }
-                    /* Cmd+Shift+F opens Find-in-Session bar; Cmd+F opens sidebar FTS5 search. */
+                    /* Cmd+Shift+F opens Find-in-Session bar; Cmd+F searches all sessions. */
                     if (cmd && !ctrl && shift && key == SDLK_F) {
                         app.find.open = true;
                         app.focus = FOCUS_FIND;
@@ -12389,11 +13329,9 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         dirty = true;
                         break;
                     }
-                    /* Cmd+F opens sidebar & focuses SQLite FTS5 search. */
+                    /* Cmd+F searches all sessions, by name and by text. */
                     if (cmd && !ctrl && !shift && key == SDLK_F) {
-                        app.show_sidebar = true;
-                        app.focus = FOCUS_SEARCH;
-                        input_sel_clear(&app);
+                        palette_open(&app, "session: ");
                         dirty = true;
                         break;
                     }
@@ -12415,8 +13353,6 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             }
                             app.stream_scroll_y = 0.0f;
                             app.auto_scroll = true;
-                            Clay_ScrollContainerData ssc = Clay_GetScrollContainerData(CLAY_ID("Sidebar"));
-                            if (ssc.found && ssc.scrollPosition) ssc.scrollPosition->y = 0.0f;
                             update_window_title(&app);
                             refresh_sessions(&app);
                             snprintf(app.status_msg, sizeof(app.status_msg), "New session %.12s", app.rt->session.id);
@@ -12574,7 +13510,9 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     if (app.show_palette) {
                         palette_item_t pitems[FLY_PALETTE_MAX];
                         int pcount = collect_palette_items(&app, pitems, FLY_PALETTE_MAX);
-                        if (key == SDLK_ESCAPE) {
+                        if (key == SDLK_ESCAPE && app.show_sess_ctx) {
+                            app.show_sess_ctx = false;
+                        } else if (key == SDLK_ESCAPE) {
                             app.show_palette = false;
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
@@ -12667,7 +13605,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         } else if (app.selected_block_id != 0) {
                             app.selected_block_id = 0;
                         }
-                    } else if (handle_edit_key(&app, key, mod)) {
+                    } else if (ghost_key(&app, key, mod) || handle_edit_key(&app, key, mod)) {
                         /* handled */
                     } else if ((key == SDLK_UP || (ctrl && !cmd && key == SDLK_P)) && app.focus == FOCUS_COMPOSER) {
                         edit_field_t cf = active_edit_field(&app);
@@ -12697,8 +13635,6 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             } else {
                                 snprintf(app.status_msg, sizeof(app.status_msg), "Commit failed: %s", err);
                             }
-                        } else if (app.focus == FOCUS_SEARCH) {
-                            run_fts_search(&app);
                         } else if (shift) {
                             edit_field_t cf = active_edit_field(&app);
                             (void)delete_active_input_sel(&app, &cf, false);
@@ -12749,6 +13685,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
             app.qworkers[s].mu_init = false;
         }
     }
+    if (app.history_worker_active) { pthread_join(app.history_worker, nullptr); app.history_worker_active = false; }
     if (app.models_worker_active) { pthread_join(app.models_worker, nullptr); app.models_worker_active = false; }
     if (app.changes_worker_active) { pthread_join(app.changes_worker, nullptr); app.changes_worker_active = false; }
     if (app.git_op_active) { pthread_join(app.git_op_worker, nullptr); app.git_op_active = false; }
@@ -12790,6 +13727,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     free(app.sel_lines);
     free(app.sessions);
     free(app.fts_hits);
+    free(app.outline);
     fly_favorite_record_array_free(app.favorites, app.favorite_count);
     history_free(&app.history);
     free(app.shell_cmd);

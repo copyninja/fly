@@ -143,7 +143,7 @@ void fly_macos_menu_install(fly_menu_callback_t cb, void *ctx) {
         NSMenu *viewMenu = add_submenu(mainMenu, @"View");
         add_action(viewMenu, @"Command Palette…", @"k", cmd, FLY_MENU_COMMAND_PALETTE);
         [viewMenu addItem:[NSMenuItem separatorItem]];
-        add_action(viewMenu, @"Toggle Sidebar", @"b", cmd, FLY_MENU_TOGGLE_SIDEBAR);
+        add_action(viewMenu, @"Toggle Outline", @"b", cmd, FLY_MENU_TOGGLE_SIDEBAR);
         add_action(viewMenu, @"Toggle Artifact Drawer", @"b", cmd | opt, FLY_MENU_TOGGLE_DRAWER);
         add_action(viewMenu, @"Maximize / Restore Drawer", @"b", cmd | opt | shift, FLY_MENU_MAXIMIZE_DRAWER);
         add_action(viewMenu, @"Workspace Changes", @"", 0, FLY_MENU_CHANGES);
