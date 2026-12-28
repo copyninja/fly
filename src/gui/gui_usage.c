@@ -5,9 +5,10 @@
 #include <string.h>
 #include <strings.h>
 
-double fly_usage_estimate_cost(const char *model, uint64_t in_tokens, uint64_t out_tokens) {
+bool fly_usage_price(const char *model, double *in_out, double *out_out) {
     if (!model) model = "";
     double in_pm = 0.0, out_pm = 0.0;
+    bool known = true;
     if (strcasestr(model, "opus")) { in_pm = 15.0; out_pm = 75.0; }
     else if (strcasestr(model, "sonnet")) { in_pm = 3.0; out_pm = 15.0; }
     else if (strcasestr(model, "haiku")) { in_pm = 0.80; out_pm = 4.0; }
@@ -17,7 +18,15 @@ double fly_usage_estimate_cost(const char *model, uint64_t in_tokens, uint64_t o
     else if (strcasestr(model, "gemini") && strcasestr(model, "flash")) { in_pm = 0.15; out_pm = 0.60; }
     else if (strcasestr(model, "gemini") && strcasestr(model, "pro")) { in_pm = 1.25; out_pm = 5.0; }
     else if (strcasestr(model, "llama") || strcasestr(model, "qwen") || strcasestr(model, "lfm")) { in_pm = 0.0; out_pm = 0.0; }
-    else if (in_tokens > 0 || out_tokens > 0) { in_pm = 1.0; out_pm = 3.0; }
+    else { in_pm = 1.0; out_pm = 3.0; known = false; }
+    *in_out = in_pm;
+    *out_out = out_pm;
+    return known;
+}
+
+double fly_usage_estimate_cost(const char *model, uint64_t in_tokens, uint64_t out_tokens) {
+    double in_pm, out_pm;
+    (void)fly_usage_price(model, &in_pm, &out_pm);
     return ((double)in_tokens * in_pm + (double)out_tokens * out_pm) / 1000000.0;
 }
 

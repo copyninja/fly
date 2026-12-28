@@ -9,6 +9,8 @@
 #include <stdint.h>
 
 /* Estimate USD cost from model name + token counts when provider omits cost. */
+/* USD per million tokens. False = not in the table, so the numbers are a guess. */
+bool fly_usage_price(const char *model, double *in_out, double *out_out);
 double fly_usage_estimate_cost(const char *model, uint64_t in_tokens, uint64_t out_tokens);
 
 /* Build a native bar chart (FLY_BLK_CHART) of SQLite token usage grouped by model. */

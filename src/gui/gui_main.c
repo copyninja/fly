@@ -10490,13 +10490,20 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                 uint64_t est = app->ctx_tokens;
                 uint32_t win = app->rt->agent.config.model.context_window > 0 ? app->rt->agent.config.model.context_window : 200000u;
                 double pct = ((double)est / (double)win) * 100.0;
-                char clbl[48];
-                if (app->rt->session_usage.cost.total > 0.0) {
-                    snprintf(clbl, sizeof(clbl), "context %.0f%% · $%.2f", pct, app->rt->session_usage.cost.total);
+                char clbl[80];
+                const fly_usage_t *su = &app->rt->session_usage;
+                double pin, pout, cost = su->cost.total;
+                if (cost <= 0.0 && fly_usage_price(app->rt->model_buf, &pin, &pout)) cost = fly_usage_estimate_cost(app->rt->model_buf, su->input, su->output);
+                if (cost > 0.0) {
+                    snprintf(clbl, sizeof(clbl), "context %.0f%% · %s$%.2f", pct, su->cost.total > 0.0 ? "" : "~", cost);
                 } else if (est >= 1000u) {
                     snprintf(clbl, sizeof(clbl), "context %.0f%% · %.1fk", pct, (double)est / 1000.0);
                 } else {
                     snprintf(clbl, sizeof(clbl), "context %.0f%% · %llu", pct, (unsigned long long)est);
+                }
+                if (su->cache_read > 0) {
+                    size_t cn = strlen(clbl);
+                    snprintf(clbl + cn, sizeof(clbl) - cn, " · %.0f%% cached", 100.0 * (double)su->cache_read / (double)(su->input + su->cache_read + su->cache_write));
                 }
                 Clay_Color cc = (pct >= 85.0) ? red : ((pct >= 70.0) ? amber : text_dim);
                 CLAY({
