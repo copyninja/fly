@@ -2,6 +2,8 @@
 
 A minimal, single-binary AI coding agent and graphical workspace written in **pure C23** with **zero runtime dependencies**.
 
+![fly workspace](docs/screenshot.png)
+
 `fly` implements a Pi-style agent core that compiles cleanly with both `clang` and [`ftlc`](https://rysana.com/ftlc), paired with an optional native **Clay + `SDL_GPU` + HarfBuzz/FreeType** GUI built directly into the same executable.
 
 - **Compile-time extensions & pure-C scripting:** C modules listed in [`fly.modules`](fly.modules) compile straight into the binary, with both a **pure-C23 MCP client** (JSON-RPC 2.0 over stdio) and JSONL-over-stdio subprocess tools as runtime escape hatches. `fly script` ships 12 vendored pure-C libraries behind [`include/fly/script.h`](include/fly/script.h).
