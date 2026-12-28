@@ -145,6 +145,16 @@ static bool config_allows(const fly_runtime_t *rt, const char *tool, const fly_j
     return ok;
 }
 
+/* A command nobody was asked about runs confined, unless config.toml says sandbox_allowed = false. */
+static bool wants_sandbox(const fly_runtime_t *rt, const char *tool) {
+#ifdef __APPLE__
+    return strcmp(tool, "bash") == 0 && fly_toml_get_bool(&rt->config, "sandbox_allowed", true);
+#else
+    (void)rt; (void)tool;
+    return false;
+#endif
+}
+
 /* Whether "ask" mode can skip the question. */
 static bool allowed_unasked(const fly_runtime_t *rt, const char *tool, const fly_json_t *args, char *why, size_t why_cap) {
     if (config_allows(rt, tool, args, why, why_cap)) return true;
@@ -232,14 +242,18 @@ static fly_status_t rt_before_tool_call(
             return FLY_OK;
         }
         char why[160] = "";
-        if (rt->tool_mode == 2 && is_mutating_tool(tc->name) && !config_allows(rt, tc->name, args, why, sizeof(why))) {
-            out->block = true;
-            out->reason = fly_heap_strdup("Blocked by readonly mode (switch via /mode auto|ask).");
-            return FLY_OK;
+        if (rt->tool_mode == 2 && is_mutating_tool(tc->name)) {
+            if (!config_allows(rt, tc->name, args, why, sizeof(why))) {
+                out->block = true;
+                out->reason = fly_heap_strdup("Blocked by readonly mode (switch via /mode auto|ask).");
+                return FLY_OK;
+            }
+            out->sandbox = wants_sandbox(rt, tc->name);
         }
         if (rt->tool_mode == 1 && !is_quiet_tool(tc->name)) {
             if (allowed_unasked(rt, tc->name, args, why, sizeof(why))) {
                 FLY_LOGI("guard", "ran %s without asking: %s", tc->name, why);
+                out->sandbox = wants_sandbox(rt, tc->name);
                 if (rt->tool_allowed_fn != nullptr) rt->tool_allowed_fn(tc->id, why, rt->approve_tool_ctx);
             } else {
                 if (rt->approve_tool_fn == nullptr) {

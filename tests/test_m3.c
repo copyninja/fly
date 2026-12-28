@@ -252,6 +252,56 @@ static void test_builtin_tools(void) {
     CHECK(strstr(res.content[0].as.text.text, "partial") != nullptr);
     fly_tool_result_free(&res);
 
+#ifdef __APPLE__
+    /* Confined: may write in the project, but not to git hooks, fly's own folder or outside. macOS cannot nest sandboxes. */
+    if (system("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null") == 0) {
+    char home[160], old_home[1024];
+    snprintf(old_home, sizeof(old_home), "%s", getenv("HOME") != nullptr ? getenv("HOME") : "");
+    snprintf(home, sizeof(home), "%s/home", tmp);
+    char mk[512];
+    snprintf(mk, sizeof(mk), "cd %s && mkdir -p home/.fly home/p/sub home/.ssh && echo k > home/.ssh/id_x && git init -q home/p && cd home/p && "
+             "git -c user.name=a -c user.email=a@b.c commit -q --allow-empty -m x && git worktree add -q ../w 2>/dev/null", tmp);
+    CHECK(system(mk) == 0);
+    char proj[176];
+    snprintf(proj, sizeof(proj), "%s/p/sub", home);
+    env.cwd = proj;
+    CHECK(setenv("HOME", home, 1) == 0);
+    static const struct { const char *cmd; bool ok, worktree; } sb[] = {
+        { "echo x > ../made", true, false },
+        { "echo x > ../.git/hooks/pre-commit", false, false },
+        { "echo x >> ../.git/config", false, false },
+        { "echo x > ../../.fly/fly.db", false, false },
+        { "ls ../../.fly", false, false },
+        { "cat ../../.ssh/id_x", false, false },
+        { "echo x > /usr/local/fly_sandbox_probe", false, false },
+        { "launchctl list", false, false },
+        { "echo x > made", true, true },
+        { "echo x >> ../p/.git/config", false, true }, /* the main repo, found through the worktree */
+    };
+    for (size_t i = 0; i < sizeof(sb) / sizeof(sb[0]); i++) {
+        snprintf(proj, sizeof(proj), "%s/%s", home, sb[i].worktree ? "w" : "p/sub");
+        char err[64];
+        fly_json_t *args = nullptr;
+        char js[256];
+        snprintf(js, sizeof(js), "{\"command\":\"%s\"}", sb[i].cmd);
+        fly_arena_t ar;
+        fly_cancel_t cn;
+        fly_arena_init(&ar, 4096u);
+        CHECK(fly_cancel_init(&cn) == FLY_OK);
+        CHECK(fly_json_parse(&ar, js, strlen(js), &args, err, sizeof(err)) == FLY_OK);
+        fly_tool_exec_ctx_t sc = { .args = args, .arena = &ar, .cancel = &cn, .tool_ctx = &env, .sandbox = true };
+        CHECK(tb.execute(&sc, &res) == FLY_OK);
+        if (res.is_error == sb[i].ok) fprintf(stderr, "sandbox case: %s\n%s\n", sb[i].cmd, res.content[0].as.text.text);
+        CHECK(res.is_error != sb[i].ok);
+        CHECK(sb[i].ok || strstr(res.content[0].as.text.text, "sandbox_allowed") != nullptr);
+        fly_tool_result_free(&res);
+        fly_cancel_destroy(&cn);
+        fly_arena_destroy(&ar);
+    }
+    CHECK(setenv("HOME", old_home, 1) == 0);
+    }
+#endif
+
     fly_mutation_queue_destroy(mq);
     /* Cleanup temp dir. */
     char rm_cmd[256];

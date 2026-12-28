@@ -130,6 +130,7 @@ typedef struct {
     fly_agent_event_fn       listener;
     void                    *listener_ctx;
     pthread_mutex_t         *emit_mu;
+    bool                     sandbox;
 } batch_slot_t;
 
 static void worker_on_update(const fly_tool_result_t *partial, void *update_ctx) {
@@ -160,6 +161,7 @@ static void execute_and_finalize_slot(batch_slot_t *slot) {
             .on_update = worker_on_update,
             .update_ctx = slot,
             .tool_ctx = slot->tool->tool_ctx,
+            .sandbox = slot->sandbox,
         };
         fly_status_t st = slot->tool->execute(&ctx, &slot->result);
         uint64_t t1 = fly_monotonic_ms();
@@ -292,6 +294,7 @@ static void preflight_slot(
                 free(br.reason);
                 return;
             }
+            slot->sandbox = br.sandbox;
         }
         free(br.reason);
     }

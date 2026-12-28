@@ -1,9 +1,77 @@
 #include "fly/module.h"
 #include "tool_common.h"
 
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+
+#ifdef __APPLE__
+/* Reads and network stay open. Writes: the project, temp folders and package caches. Later rules win. */
+static const char k_sandbox[] =
+    "(version 1)(allow default)"
+    "(deny appleevent-send lsopen job-creation)(deny process-exec (literal \"/bin/launchctl\"))" /* ways to start something outside */
+    "(deny file-write*)"
+    "(allow file-write* (subpath (param \"ROOT\")) (subpath (param \"GIT\")) (subpath \"/dev\") (subpath \"/private/tmp\")"
+    " (subpath \"/private/var/tmp\") (subpath \"/private/var/folders\")"
+    " (subpath (string-append (param \"HOME\") \"/Library/Caches\")) (subpath (string-append (param \"HOME\") \"/.cache\"))"
+    " (subpath (string-append (param \"HOME\") \"/.npm\")) (subpath (string-append (param \"HOME\") \"/go/pkg\"))"
+    " (subpath (string-append (param \"HOME\") \"/.cargo/registry\")) (subpath (string-append (param \"HOME\") \"/.cargo/git\")))"
+    /* git runs programs named in these, later and unconfined */
+    "(deny file-write* (subpath (string-append (param \"ROOT\") \"/.git/hooks\")) (literal (string-append (param \"ROOT\") \"/.git/config\"))"
+    " (subpath (string-append (param \"GIT\") \"/hooks\")) (literal (string-append (param \"GIT\") \"/config\")))"
+    /* keys and logins, including fly's own allow rules */
+    "(deny file-read* file-write* (subpath (string-append (param \"HOME\") \"/.fly\")) (subpath (string-append (param \"HOME\") \"/.aws\"))"
+    " (subpath (string-append (param \"HOME\") \"/.gnupg\")) (subpath (string-append (param \"HOME\") \"/.config/gh\"))"
+    " (literal (string-append (param \"HOME\") \"/.netrc\")) (subpath (string-append (param \"HOME\") \"/.ssh\")))"
+    "(allow file-read* (literal (string-append (param \"HOME\") \"/.ssh/config\")) (literal (string-append (param \"HOME\") \"/.ssh/known_hosts\")))";
+
+/* A worktree keeps its commits in the main repo's .git. Followed only if that repo lists this worktree too. */
+static bool worktree_git_dir(const char *dotgit, char out[PATH_MAX]) {
+    char link[PATH_MAX + 16] = "", back[PATH_MAX + 16] = "", path[PATH_MAX + 32], real[PATH_MAX];
+    FILE *f = fopen(dotgit, "r");
+    if (f == nullptr) return false;
+    bool ok = fgets(link, sizeof(link), f) != nullptr && strncmp(link, "gitdir: /", 9) == 0;
+    fclose(f);
+    if (!ok) return false;
+    link[strcspn(link, "\n")] = '\0';
+    snprintf(path, sizeof(path), "%s/gitdir", link + 8);
+    f = fopen(path, "r");
+    if (f == nullptr) return false;
+    ok = fgets(back, sizeof(back), f) != nullptr;
+    fclose(f);
+    back[strcspn(back, "\n")] = '\0';
+    if (!ok || realpath(back, real) == nullptr || strcmp(real, dotgit) != 0 || realpath(link + 8, out) == nullptr) return false;
+    char *cut = strstr(out, "/.git/worktrees/");
+    if (cut == nullptr) return false;
+    cut[5] = '\0';
+    return true;
+}
+
+/* The folders a confined command may write to. "/dev/null" stands for none. */
+static void sandbox_dirs(const char *cwd, char root[PATH_MAX], char git[PATH_MAX], char home[PATH_MAX]) {
+    const char *h = getenv("HOME");
+    if (h == nullptr || realpath(h, home) == nullptr) snprintf(home, PATH_MAX, "/var/empty");
+    snprintf(git, PATH_MAX, "/dev/null");
+    if (cwd == nullptr || realpath(cwd, root) == nullptr) snprintf(root, PATH_MAX, "/dev/null");
+    char top[PATH_MAX];
+    snprintf(top, sizeof(top), "%s", root);
+    for (char *s; (s = strrchr(top, '/')) != nullptr && s != top; *s = '\0') {
+        if (strcmp(top, home) == 0) break;
+        char dotgit[PATH_MAX + 8];
+        struct stat st;
+        snprintf(dotgit, sizeof(dotgit), "%s/.git", top);
+        if (lstat(dotgit, &st) != 0) continue;
+        if (S_ISREG(st.st_mode) && !worktree_git_dir(dotgit, git)) snprintf(git, PATH_MAX, "/dev/null");
+        snprintf(root, PATH_MAX, "%s", top);
+        break;
+    }
+    /* Working in the home folder or above it must not open up all of it. */
+    size_t n = strlen(root);
+    if (strcmp(root, "/") == 0 || (strncmp(home, root, n) == 0 && (home[n] == '/' || home[n] == '\0'))) snprintf(root, PATH_MAX, "/dev/null");
+}
+#endif
 
 static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
     fly_tool_env_t *env = (fly_tool_env_t *)ctx->tool_ctx;
@@ -16,6 +84,15 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
         ? (uint64_t)(to_n->as.number * 1000.0)
         : 120000ull;
 
+#ifdef __APPLE__
+    char root[PATH_MAX], git[PATH_MAX], home[PATH_MAX], d_root[PATH_MAX + 8], d_git[PATH_MAX + 8], d_home[PATH_MAX + 8];
+    if (ctx->sandbox) {
+        sandbox_dirs(env != nullptr ? env->cwd : nullptr, root, git, home);
+        snprintf(d_root, sizeof(d_root), "ROOT=%s", root);
+        snprintf(d_git, sizeof(d_git), "GIT=%s", git);
+        snprintf(d_home, sizeof(d_home), "HOME=%s", home);
+    }
+#endif
     int out_pipe[2];
     if (pipe(out_pipe) != 0) {
         return fly_tool_result_set_text(out, "Failed to create stdout/stderr pipe", true);
@@ -38,6 +115,13 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
         dup2(out_pipe[1], STDERR_FILENO);
         close(out_pipe[0]);
         close(out_pipe[1]);
+#ifdef __APPLE__
+        if (ctx->sandbox) {
+            execl("/usr/bin/sandbox-exec", "sandbox-exec", "-D", d_root, "-D", d_git, "-D", d_home, "-p", k_sandbox,
+                  "/bin/sh", "-c", cmd_n->as.string.ptr, (char *)nullptr);
+            _exit(127); /* never fall back to running it unconfined */
+        }
+#endif
         execl("/bin/sh", "sh", "-c", cmd_n->as.string.ptr, (char *)nullptr);
         _exit(127);
     }
@@ -152,6 +236,11 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
     }
     if (exit_code != 0) {
         (void)fly_buf_append_fmt(&final_text, "%sCommand exited with code %d", final_text.len > 0 ? "\n\n" : "", exit_code);
+        if (ctx->sandbox && tr.content != nullptr && strstr(tr.content, "not permitted") != nullptr) {
+            (void)fly_buf_append_cstr(&final_text, "\n\nThis ran without asking, so fly's sandbox limited it: it can only write to the project, temp folders and "
+                                                   "package caches, and cannot read saved keys. If it needs more, tell the user they can set "
+                                                   "sandbox_allowed = false in ~/.fly/config.toml.");
+        }
     }
 
     fly_status_t st = fly_tool_result_set_text(out, final_text.data != nullptr ? final_text.data : "", exit_code != 0);

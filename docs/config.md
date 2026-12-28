@@ -23,6 +23,7 @@ zoom             = 1.0                  # text size, 0.7 to 2.5 (saved by Cmd+= 
 daily_budget_usd = 0.0                  # optional soft warning threshold in /stats (>0 enables)
 tool_mode        = "auto"               # auto | ask | readonly (saved by /mode and the footer; see below)
 tool_allow       = ""                   # optional CSV: a tool ("mcp__github__*"), "bash:make test" or "write:docs/"
+sandbox_allowed  = true                 # macOS: limit commands that run without asking (see below)
 tool_deny        = ""                   # optional CSV globs always blocked (e.g. "bash:rm -rf")
 # Optional fast/cheap auxiliary model for auto session titling & /compact
 # aux_provider   = "openai-completions"
@@ -105,6 +106,17 @@ commands = []
 Every part of a command joined with `&&`, `||`, `;` or `|` must be allowed. Variables, `$(...)`, backticks, background jobs and redirects to files always ask, unless you allowed that exact command. `sudo`, `rm`, `git push`, `curl`, installers, and shells or interpreters such as `python` can only be allowed as an exact command. Commands containing a secret cannot be saved.
 
 A rule trusts whatever the command does: allowing `make test` allows anything the `Makefile` runs, including after the agent edits it. `tool_deny` and `[guardrails]` are checked first and always win.
+
+### The sandbox for commands that run unasked (macOS)
+
+A `bash` command that runs without asking in `ask` or `readonly` mode is confined with `sandbox-exec`:
+
+- **Can write to:** the project (its git repository, or the workspace folder), temp folders, and the caches in `~/Library/Caches`, `~/.cache`, `~/.npm`, `~/.cargo/registry`, `~/.cargo/git` and `~/go/pkg`. If the workspace is your home folder or above it, only the temp folders and caches.
+- **Cannot write to:** the project's `.git/hooks` and `.git/config`.
+- **Cannot read or write:** `~/.fly`, `~/.ssh` (except `config` and `known_hosts`), `~/.aws`, `~/.gnupg`, `~/.config/gh` and `~/.netrc`.
+- **Cannot:** open apps, send Apple events, or use `launchctl`.
+
+Network access and reading other files stay open, so this limits damage but does not stop a command from sending your code somewhere. Commands you approve one at a time, `!` commands, and everything in `auto` mode are not confined. Tools that start their own sandbox (such as `swift build`) fail inside it. Set `sandbox_allowed = false` to turn it off.
 
 ## Built-in Tools
 

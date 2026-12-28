@@ -32,7 +32,7 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 | Path | Responsibility |
 | --- | --- |
 | `include/fly/` | Public C23 headers (`api.h`, `store.h`, `tools.h`, `docs.h`, `http.h`, `runtime.h`, etc.) |
-| `src/modules/tools/` | Built-in tools: `read.c`, `bash.c`, `edit.c`, `write.c`, `search.c` (`glob`/`grep`/`ls`), `web.c` (`web_search`/`web_fetch`), `docs.c` (`fly_docs`) |
+| `src/modules/tools/` | Built-in tools: `read.c`, `bash.c`, `edit.c`, `write.c`, `search.c` (`glob`/`grep`/`ls`), `web.c` (`web_search`/`web_fetch`), `docs.c` (`fly_docs`). `bash.c` confines calls with `ctx->sandbox` set (commands that ran unasked, macOS only) |
 | `src/modules/ext/` | `stdio_tools.c` (JSONL-over-stdio), `mcp_client.c` (pure-C23 JSON-RPC 2.0 MCP client) |
 | `src/modules/providers/` | `anthropic.c`, `openai_compat.c`, `openai_responses.c` |
 | `src/core/allow.c` | Which shell commands may run unasked in `ask` mode: strict parser, read-only list, rule matching, and which "starts with" rule to offer. Anything it does not understand must end in "ask" |

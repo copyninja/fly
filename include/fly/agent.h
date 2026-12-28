@@ -44,6 +44,7 @@ typedef struct fly_tool_exec_ctx {
     fly_tool_update_fn  on_update;  /* thread-safe callback; may be nullptr */
     void               *update_ctx;
     void               *tool_ctx;
+    bool                sandbox;    /* bash: nobody was asked, so limit what it can touch (macOS) */
 } fly_tool_exec_ctx_t;
 
 typedef struct fly_agent_tool {
@@ -101,6 +102,7 @@ typedef struct fly_before_tool_result {
     bool  block;
     char *reason;
     bool  terminate;
+    bool  sandbox;
 } fly_before_tool_result_t;
 
 typedef struct fly_after_tool_override {

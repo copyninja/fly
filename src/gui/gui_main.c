@@ -11508,7 +11508,7 @@ static bool selftest_theme(void) {
            status_color(&t, "Pane 2 active").r == t.text_dim.r;
 }
 
-typedef struct { int answer, asked; char prefix[64], why[64]; bool can_exact, can_tool; } allow_probe_t;
+typedef struct { int answer, asked; char prefix[64], why[64]; bool can_exact, can_tool; bool sandbox; } allow_probe_t;
 
 static int allow_probe_ask(const fly_approval_req_t *req, void *ctx) {
     allow_probe_t *p = (allow_probe_t *)ctx;
@@ -11537,8 +11537,10 @@ static char allow_probe_run(fly_runtime_t *rt, allow_probe_t *p, const char *too
     fly_before_tool_result_t out = {};
     p->answer = answer;
     p->asked = 0;
+    p->sandbox = false;
     p->why[0] = p->prefix[0] = '\0';
     (void)rt->agent.config.hooks.before_tool_call(&tc, args, &out, rt);
+    p->sandbox = out.sandbox;
     free(out.reason);
     fly_buf_free(&b);
     fly_arena_destroy(&ar);
@@ -11563,6 +11565,9 @@ static bool selftest_allow(void) {
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test", FLY_APPROVE_ONCE) == 'y' && strcmp(p.prefix, "make test") == 0 && p.can_exact && !p.can_tool;
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test", FLY_APPROVE_PREFIX) == 'y';
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test V=1", 0) == 'r' && strcmp(p.why, "make test") == 0;
+#ifdef __APPLE__
+    ok = ok && p.sandbox && allow_probe_run(&rt, &p, "bash", "command", "make install", FLY_APPROVE_ONCE) == 'y' && !p.sandbox;
+#endif
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test; rm -rf x", 0) == 'n';
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", FLY_APPROVE_EXACT | FLY_APPROVE_SESSION) == 'y' && !p.prefix[0];
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", 0) == 'r' && allow_probe_run(&rt, &p, "bash", "command", "rm xy", 0) == 'n';
