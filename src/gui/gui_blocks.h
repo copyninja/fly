@@ -40,11 +40,17 @@ typedef struct fly_ui_block {
     char             file_path[512];   /* disk path for actionable diff hunks / image source */
     char             title[128];   /* tool name, code lang, "Thinking", etc. */
     char             meta[128];    /* duration, exit pill, line counts */
-    char            *text;         /* heap-owned UTF-8 */
+    char             summary[160]; /* tools: the command, path or query, on one line */
+    char             call_id[64];  /* tools: matches a result to its start when several run at once */
+    uint64_t         start_ms;     /* tools: when it started, 0 for reloaded sessions */
+    char            *args;         /* tools: heap-owned readable input */
+    char            *text;         /* heap-owned UTF-8 (tools: output) */
     size_t           len;
     size_t           cap;
     void            *viz_data;     /* optional owned fly_viz_{chart,graph,table}_t */
     void           (*viz_free)(void *);
+    float            lay_h;        /* last laid-out height, or an estimate until it has been on screen; 0 = unknown */
+    bool             lay_drawn;    /* laid out this frame, so lay_h can be refreshed */
 } fly_ui_block_t;
 
 typedef struct fly_block_stream {
@@ -66,5 +72,14 @@ void            fly_block_set_text(fly_ui_block_t *blk, const char *data, size_t
 void            fly_blocks_append_markdown(fly_block_stream_t *bs, const char *text);
 void            fly_blocks_load_entries(fly_block_stream_t *bs, const fly_entry_record_t *entries, size_t count);
 fly_ui_block_t *fly_blocks_find(fly_block_stream_t *bs, uint32_t id);
+fly_ui_block_t *fly_blocks_find_running(fly_block_stream_t *bs, const char *call_id);
+fly_ui_block_t *fly_blocks_tool_start(fly_block_stream_t *bs, const char *tool, const char *call_id, const char *args_json);
+void            fly_block_tool_end(fly_ui_block_t *blk, const char *output, bool is_error);
+void            fly_blocks_stop_running(fly_block_stream_t *bs);
+size_t          fly_utf8_clip(const char *s, size_t len, size_t max);
+
+/* Readable form of a tool's input: the command, the file content, or the edit as a diff (caller frees). */
+char           *fly_tool_describe(const char *tool, const char *args_json);
+bool            fly_blocks_tool_self_test(void);
 
 #endif /* FLY_GUI_BLOCKS_H */

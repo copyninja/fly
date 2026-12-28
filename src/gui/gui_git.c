@@ -97,6 +97,12 @@ void fly_git_changes_free(fly_git_changes_t *gc) {
     memset(gc, 0, sizeof(*gc));
 }
 
+static size_t diff_file_count(const char *d) {
+    size_t n = 0;
+    for (; d && *d; d = strchr(d, '\n'), d = d ? d + 1 : nullptr) n += strncmp(d, "diff --git ", 11) == 0;
+    return n;
+}
+
 void fly_git_load_changes(const char *cwd, fly_git_changes_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -143,8 +149,8 @@ void fly_git_load_changes(const char *cwd, fly_git_changes_t *out) {
     if (out->unstaged_len == 0 && out->staged_len == 0 && out->untracked_count == 0) {
         snprintf(out->summary, sizeof(out->summary), "%s · clean", out->branch);
     } else {
-        snprintf(out->summary, sizeof(out->summary), "%s · %zuB unstaged · %zuB staged · %zu new",
-                 out->branch, out->unstaged_len, out->staged_len, out->untracked_count);
+        snprintf(out->summary, sizeof(out->summary), "%s · %zu changed · %zu staged · %zu new",
+                 out->branch, diff_file_count(out->unstaged_diff), diff_file_count(out->staged_diff), out->untracked_count);
     }
 }
 

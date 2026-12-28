@@ -28,6 +28,7 @@ typedef enum : uint8_t {
     FLY_SCRIPT_GUJARATI,
     FLY_SCRIPT_GURMUKHI,
     FLY_SCRIPT_ODIA,
+    FLY_SCRIPT_EMOJI,
     FLY_SCRIPT_OTHER,
     FLY_SCRIPT_COUNT,
 } fly_script_t;
@@ -50,6 +51,7 @@ typedef struct fly_font_set {
     int32_t         ui_face;
     int32_t         ui_bold_face;
     int32_t         mono_face;
+    int32_t         emoji_face; /* color bitmaps, drawn as images instead of from the R8 atlas; -1 if unavailable */
     int32_t         script_face[FLY_SCRIPT_COUNT]; /* -1 if unavailable */
 } fly_font_set_t;
 
@@ -61,5 +63,6 @@ const char *fly_script_name(fly_script_t script);
 hb_script_t fly_script_to_hb(fly_script_t script);
 const char *fly_script_bcp47(fly_script_t script);
 fly_script_t fly_unicode_script(uint32_t cp);
+bool        fly_is_emoji(uint32_t cp); /* shown in color without a U+FE0F after it */
 
 #endif /* FLY_GUI_FONTS_H */

@@ -3,8 +3,9 @@
 All persistent user data lives under `~/.fly/`:
 
 - `~/.fly/config.toml` — default provider/model, named `[providers.<name>]` profiles, `aux_*`, `theme`, `style`, `syntax_theme`, `daily_budget_usd`, `tool_mode`/`tool_allow`/`tool_deny`, `[guardrails]`, `[lsp]`, `[mcp]`, `[web.search]`, `[web.fetch]`, and optional `[stdio_tools]`
-- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `plan_items`, `memories`, `memories_fts`, and `checkpoints` (shadow-git tree SHAs per user turn)
+- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `plan_items`, `memories`, `memories_fts`, `checkpoints` (shadow-git tree SHAs per user turn), and `history` (what you typed at the input line, with secrets filtered out)
 - `~/.fly/last_export_dir` — remembered folder for `/export` (defaults to launch directory, then `$HOME`)
+- `~/.fly/tour_loop` — finished tour steps
 - `~/.fly/last_cwd` — remembered workspace folder when `fly.app` is launched from Finder (`cwd = "/"`)
 
 ## Example `~/.fly/config.toml`
@@ -18,8 +19,9 @@ theme            = "system"             # system | dark | light
 style            = "crisp"              # crisp (Linear/Raycast) | warm (Claude/Craft editorial)
 syntax_theme     = "auto"               # auto | tokyo-night | github-dark | dracula | gruvbox-dark | catppuccin-mocha | github-light | solarized-light | catppuccin-latte | gruvbox-light
 reduced_motion   = false                # disable pulsing animations
+zoom             = 1.0                  # text size, 0.7 to 2.5 (saved by Cmd+= / Cmd+-)
 daily_budget_usd = 0.0                  # optional soft warning threshold in /stats (>0 enables)
-tool_mode        = "auto"               # auto | ask | readonly
+tool_mode        = "auto"               # auto | ask | readonly (saved by /mode and the footer; see below)
 tool_allow       = ""                   # optional CSV globs (e.g. "bash:git status,web_*")
 tool_deny        = ""                   # optional CSV globs always blocked (e.g. "bash:rm -rf")
 # Optional fast/cheap auxiliary model for auto session titling & /compact
@@ -51,9 +53,13 @@ tool_deny        = ""                   # optional CSV globs always blocked (e.g
 # Configurable guardrails (destructive bash block, protected write/edit paths, secret redaction)
 # [guardrails]
 # enabled         = true
-# redact_secrets  = true
+# redact_secrets  = true                # hide secrets in saved sessions, and ask before sending one
 # deny_bash       = ["rm -rf /", "mkfs.", "dd if=", "chmod -R 777 /"]
 # protected_paths = [".env", ".ssh/", "id_rsa", "id_ed25519", ".aws/credentials", ".netrc"]
+
+# Input history (Ctrl+R). Secrets are filtered out before anything is written, and that part has no off switch.
+# [history]
+# save = true                           # false = keep typed lines in memory only
 
 # Optional post-edit verification stop-hook (runs after any turn calling edit/write)
 # [verify]
@@ -84,6 +90,12 @@ api_key_env = "MY_FETCH_KEY"
 commands = []
 ```
 
+## Tool Approval Mode
+
+- `auto` — tools run without asking.
+- `ask` — the GUI asks before `bash`, `write` and `edit`. `--print`, `--mode json` and `--mode rpc` cannot ask, so they block those tools unless `tool_allow` matches.
+- `readonly` — those tools are blocked unless `tool_allow` matches.
+
 ## Built-in Tools
 
 - `read`, `bash`, `edit`, `write` — core local coding tools
@@ -109,3 +121,21 @@ For `web_search` / `web_fetch`, keys resolve in order:
 1. Inline TOML `api_key`
 2. Configured `api_key_env` or provider default (`BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `JINA_API_KEY`, `FIRECRAWL_API_KEY`)
 3. SQLite `auth` table (`brave`, `tavily`, `exa`, `jina`, `firecrawl`, `web_search`, `web_fetch`)
+
+## Input history and secrets
+
+Each line you send is saved in the `history` table with its time, folder, session and kind (`prompt`, `shell` or `slash`). Shell commands also get `ok` and `duration_ms`. Command output is not saved there.
+
+Before a line is written, these are replaced with `[redacted]`:
+
+- API keys saved in fly, and environment variables whose names end in `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `PASSWD`
+- known key formats (OpenAI, Anthropic, GitHub, GitLab, AWS, Google, Slack, Stripe, Hugging Face, npm, JWT and others)
+- named values such as `password=...`, `"api_key": "..."`, `--token ...` and `the password is ...`
+- `Bearer` / `Basic` headers, `curl -u user:pass`, logins inside URLs, and private key blocks
+- long random-looking strings with mixed case and digits
+
+It cannot recognize a secret that looks like ordinary text and has no name next to it. Start a line with a space to keep it out of saved history, or use `/history clear` to erase everything.
+
+Saved sessions use the same filter for your prompts, `/compact` summaries and generated titles. A resumed session therefore shows the model `[redacted]` instead of the secret. Model replies, tool calls and tool output use a lighter filter that only knows key formats, because hiding too much there would damage code the model needs to see again.
+
+The filter changes only what is stored. If a prompt seems to contain a secret, the GUI asks before sending it, and plain `Enter` does not confirm. `--print`, JSON and RPC modes do not ask. Setting `guardrails.redact_secrets = false` turns off both the session filter and this question; input history is always filtered.

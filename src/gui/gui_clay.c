@@ -27,6 +27,7 @@ bool fly_clay_init(fly_clay_ctx_t *ctx, fly_text_engine_t *te, float width, floa
                    fly_custom_draw_fn custom_draw) {
     ctx->te = te;
     ctx->custom_draw = custom_draw;
+    Clay_SetMaxElementCount(32768); /* past the limit Clay draws nothing at all */
     uint32_t need = Clay_MinMemorySize();
     ctx->arena_mem = malloc(need);
     if (!ctx->arena_mem) return false;

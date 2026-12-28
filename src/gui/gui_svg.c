@@ -252,6 +252,26 @@ bool fly_svg_rasterize_icon(fly_ui_icon_id_t id, uint32_t px, uint8_t **out_rgba
         "<svg viewBox='0 0 24 24' width='24' height='24'>"
         "<path d='M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6' fill='none' stroke='#ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/>"
         "</svg>",
+        /* FLY_ICON_CHEVRON_RIGHT */
+        "<svg viewBox='0 0 24 24' width='24' height='24'>"
+        "<path d='M9 5l7 7-7 7' fill='none' stroke='#ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>",
+        /* FLY_ICON_CHEVRON_DOWN */
+        "<svg viewBox='0 0 24 24' width='24' height='24'>"
+        "<path d='M5 9l7 7 7-7' fill='none' stroke='#ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>",
+        /* FLY_ICON_CHEVRON_UP */
+        "<svg viewBox='0 0 24 24' width='24' height='24'>"
+        "<path d='M5 15l7-7 7 7' fill='none' stroke='#ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>",
+        /* FLY_ICON_MORE */
+        "<svg viewBox='0 0 24 24' width='24' height='24'>"
+        "<circle cx='5' cy='12' r='2' fill='#ffffff'/><circle cx='12' cy='12' r='2' fill='#ffffff'/><circle cx='19' cy='12' r='2' fill='#ffffff'/>"
+        "</svg>",
+        /* FLY_ICON_FOLDER */
+        "<svg viewBox='0 0 24 24' width='24' height='24'>"
+        "<path d='M3 6h6l2 3h10v10H3z' fill='none' stroke='#ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>",
     };
     *out_rgba = nullptr;
     if ((int)id < 0 || id >= FLY_ICON_COUNT) return false;

@@ -110,15 +110,23 @@ static void itemize_runs(fly_text_engine_t *te, const char *utf8, size_t len,
     fly_script_t cur_script = FLY_SCRIPT_COMMON;
     int32_t cur_face = -1;
     size_t run_start = 0;
+    uint32_t prev_cp = 0;
 
     while (pos < len) {
         size_t cp_start = pos;
         uint32_t cp = utf8_decode(utf8, len, &pos);
         fly_script_t sc = fly_unicode_script(cp);
+        size_t peek = pos;
+        uint32_t next_cp = utf8_decode(utf8, len, &peek);
+        /* U+FE0F asks for color, U+FE0E for plain text. Joiners, keycaps and flag tags stay with their emoji. */
+        bool in_emoji = cur_script == FLY_SCRIPT_EMOJI &&
+                        (cp == 0x200D || cp == 0xFE0F || cp == 0x20E3 || prev_cp == 0x200D || (cp >= 0xE0020 && cp <= 0xE007F));
+        if (in_emoji || next_cp == 0xFE0F || (fly_is_emoji(cp) && next_cp != 0xFE0E)) sc = FLY_SCRIPT_EMOJI;
+        prev_cp = cp;
 
         /* Inherit surrounding script for ZWJ/ZWNJ, punctuation, danda, spaces. */
         fly_script_t eff_sc = sc;
-        if (sc == FLY_SCRIPT_COMMON && cur_script != FLY_SCRIPT_COMMON) {
+        if (sc == FLY_SCRIPT_COMMON && cur_script != FLY_SCRIPT_COMMON && cur_script != FLY_SCRIPT_EMOJI) {
             eff_sc = cur_script;
         }
         /* Keep monospace ASCII spaces/punctuation in mono font when inside mono mode. */
@@ -126,7 +134,7 @@ static void itemize_runs(fly_text_engine_t *te, const char *utf8, size_t len,
             eff_sc = FLY_SCRIPT_LATIN;
         }
 
-        int32_t face = fly_fonts_pick_face(&te->fonts, font_id, eff_sc, (sc == FLY_SCRIPT_COMMON) ? 0 : cp);
+        int32_t face = fly_fonts_pick_face(&te->fonts, font_id, eff_sc, (sc == FLY_SCRIPT_COMMON || in_emoji) ? 0 : cp);
         if (cur_face < 0) {
             cur_script = eff_sc;
             cur_face = face;
@@ -136,7 +144,7 @@ static void itemize_runs(fly_text_engine_t *te, const char *utf8, size_t len,
 
         if (face != cur_face || (sc != FLY_SCRIPT_COMMON && cur_script != FLY_SCRIPT_COMMON && eff_sc != cur_script)) {
             /* If we started with leading COMMON chars, attach them to the first strong script if compatible. */
-            if (cur_script == FLY_SCRIPT_COMMON) {
+            if (cur_script == FLY_SCRIPT_COMMON && eff_sc != FLY_SCRIPT_EMOJI) {
                 cur_script = eff_sc;
                 cur_face = face;
                 continue;
@@ -248,8 +256,10 @@ const fly_shaped_line_t *fly_text_shape(fly_text_engine_t *te, const char *utf8,
         FT_Size_Metrics m = face->ft_face->size->metrics;
         float asc = (float)m.ascender / 64.0f * inv_scale;
         float desc = fabsf((float)m.descender / 64.0f * inv_scale);
-        if (asc > max_ascent) max_ascent = asc;
-        if (desc > max_descent) max_descent = desc;
+        if (run->face_idx != te->fonts.emoji_face) { /* emoji fit the line, they don't make it taller */
+            if (asc > max_ascent) max_ascent = asc;
+            if (desc > max_descent) max_descent = desc;
+        }
 
         if (run->script >= FLY_SCRIPT_KANNADA && run->script <= FLY_SCRIPT_ODIA) {
             has_indic = true;
@@ -461,6 +471,7 @@ static bool is_indic_virama(uint32_t cp) {
 static bool is_extending_mark(uint32_t cp) {
     if (cp == 0x200C || cp == 0x200D) return true; /* ZWNJ / ZWJ */
     if (cp >= 0x0300 && cp <= 0x036F) return true; /* Combining Diacritical Marks */
+    if (cp == 0xFE0E || cp == 0xFE0F || cp == 0x20E3 || (cp >= 0x1F3FB && cp <= 0x1F3FF)) return true; /* emoji style, keycap, skin tone */
     /* Devanagari / Bengali / Gurmukhi / Gujarati / Odia / Tamil / Telugu / Kannada / Malayalam marks */
     if ((cp >= 0x0900 && cp <= 0x0903) || (cp >= 0x093A && cp <= 0x094F) || (cp >= 0x0951 && cp <= 0x0957) || (cp >= 0x0962 && cp <= 0x0963)) return true;
     if ((cp >= 0x0981 && cp <= 0x0983) || (cp >= 0x09BC && cp <= 0x09CD) || cp == 0x09D7 || (cp >= 0x09E2 && cp <= 0x09E3)) return true;
@@ -480,6 +491,11 @@ static bool is_indic_consonant_or_base(uint32_t cp) {
            (cp >= 0x0A95 && cp <= 0x0AB9) || (cp >= 0x0B15 && cp <= 0x0B39) ||
            (cp >= 0x0B95 && cp <= 0x0BB9) || (cp >= 0x0C15 && cp <= 0x0C39) ||
            (cp >= 0x0C95 && cp <= 0x0CB9) || (cp >= 0x0D15 && cp <= 0x0D3A);
+}
+
+/* What a ZWJ glues to the character before it. */
+static bool joins_after_zwj(uint32_t cp) {
+    return is_indic_consonant_or_base(cp) || fly_is_emoji(cp) || (cp >= 0x2600 && cp <= 0x27BF);
 }
 
 static size_t utf8_step_back_cp(const char *s, size_t pos) {
@@ -504,7 +520,7 @@ size_t fly_utf8_next_cluster(const char *utf8, size_t len, size_t byte_pos) {
             prev = next;
             continue;
         }
-        if (prev == 0x200D && is_indic_consonant_or_base(next)) {
+        if (prev == 0x200D && joins_after_zwj(next)) {
             prev = next;
             continue;
         }
@@ -524,7 +540,7 @@ size_t fly_utf8_prev_cluster(const char *utf8, size_t len, size_t byte_pos) {
         size_t ptmp = prev;
         uint32_t prev_cp = utf8_decode(utf8, len, &ptmp);
         if (is_extending_mark(cur_cp) ||
-            ((is_indic_virama(prev_cp) || prev_cp == 0x200D) && is_indic_consonant_or_base(cur_cp))) {
+            (is_indic_virama(prev_cp) && is_indic_consonant_or_base(cur_cp)) || (prev_cp == 0x200D && joins_after_zwj(cur_cp))) {
             cur = prev;
             continue;
         }

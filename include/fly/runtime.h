@@ -101,7 +101,7 @@ typedef struct fly_runtime {
     uint32_t                compact_count;
     bool                    turn_modified_files;
     uint8_t                 tool_mode; /* 0=auto, 1=ask, 2=readonly */
-    bool                  (*approve_tool_fn)(const char *tool_name, const char *args_json, void *ctx);
+    bool                  (*approve_tool_fn)(const char *tool_name, const char *args_json, const char *cwd, void *ctx);
     void                   *approve_tool_ctx;
 } fly_runtime_t;
 

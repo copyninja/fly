@@ -1,6 +1,8 @@
 #include "gui_gpu.h"
+#include "gui_img.h"
 #include "gui_shaders.h"
 
+#include <hb-ot.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +87,7 @@ bool fly_gpu_init(fly_gpu_t *g, SDL_Window *window) {
     SDL_SetGPUSwapchainParameters(g->device, window,
                                   SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
                                   SDL_GPU_PRESENTMODE_VSYNC);
+    (void)SDL_SetGPUAllowedFramesInFlight(g->device, 1); /* the default 2 shows key presses a frame later */
 
     SDL_GPUTextureFormat swap_fmt = SDL_GetGPUSwapchainTextureFormat(g->device, window);
     SDL_GPUColorTargetDescription ctd = { .format = swap_fmt, .blend_state = alpha_blend_state() };
@@ -242,9 +245,12 @@ bool fly_gpu_init(fly_gpu_t *g, SDL_Window *window) {
     return g->atlas_tex && g->atlas_sampler && g->atlas_xfer;
 }
 
+static void emoji_clear(fly_gpu_t *g);
+
 void fly_gpu_destroy(fly_gpu_t *g) {
     if (g->device) {
         SDL_WaitForGPUIdle(g->device);
+        emoji_clear(g);
         if (g->atlas_xfer) SDL_ReleaseGPUTransferBuffer(g->device, g->atlas_xfer);
         if (g->xfer_buf) SDL_ReleaseGPUTransferBuffer(g->device, g->xfer_buf);
         if (g->sdf_buf) SDL_ReleaseGPUBuffer(g->device, g->sdf_buf);
@@ -267,6 +273,7 @@ void fly_gpu_destroy(fly_gpu_t *g) {
 }
 
 void fly_gpu_begin_frame(fly_gpu_t *g, float logical_w, float logical_h, float dpi_scale) {
+    if (g->emoji_count >= FLY_EMOJI_CACHE_CAP * 3 / 4) emoji_clear(g);
     g->logical_w = logical_w;
     g->logical_h = logical_h;
     g->dpi_scale = (dpi_scale >= 0.5f) ? dpi_scale : 1.0f;
@@ -393,6 +400,35 @@ void fly_gpu_push_bezier_aa(fly_gpu_t *g, float x0, float y0, float x1, float y1
     }
 }
 
+static void emoji_clear(fly_gpu_t *g) {
+    for (uint32_t i = 0; i < FLY_EMOJI_CACHE_CAP; i++) fly_gpu_destroy_image(g, g->emoji[i].tex);
+    memset(g->emoji, 0, sizeof(g->emoji));
+    g->emoji_count = 0;
+}
+
+/* One small texture per emoji and size, decoded from the PNG inside the font. */
+static SDL_GPUTexture *emoji_texture(fly_gpu_t *g, hb_font_t *font, uint32_t glyph, uint32_t px) {
+    uint64_t key = ((uint64_t)px << 32) | glyph;
+    uint32_t i = (uint32_t)((key * 11400714819323198485ULL) >> 40) % FLY_EMOJI_CACHE_CAP;
+    for (; g->emoji[i].key; i = (i + 1) % FLY_EMOJI_CACHE_CAP) if (g->emoji[i].key == key) return g->emoji[i].tex;
+    if (g->emoji_count >= FLY_EMOJI_CACHE_CAP * 3 / 4) return nullptr; /* emptied at the start of the next frame */
+
+    hb_blob_t *png = hb_ot_color_glyph_reference_png(font, glyph);
+    unsigned int n = 0;
+    const char *data = hb_blob_get_data(png, &n);
+    uint8_t *rgba = nullptr;
+    uint32_t w = 0, h = 0;
+    float lw, lh;
+    if (n > 0 && fly_img_load_mem((const uint8_t *)data, n, 1024, 1024, &rgba, &w, &h, &lw, &lh)) {
+        g->emoji[i].tex = fly_gpu_create_image_rgba(g, rgba, w, h);
+    }
+    free(rgba);
+    hb_blob_destroy(png);
+    g->emoji[i].key = key;
+    g->emoji_count++;
+    return g->emoji[i].tex;
+}
+
 void fly_gpu_push_text(fly_gpu_t *g, fly_text_engine_t *te, const fly_shaped_line_t *line,
                        float x, float y, fly_rgba_t color) {
     if (!line || line->glyph_count == 0) return;
@@ -401,6 +437,17 @@ void fly_gpu_push_text(fly_gpu_t *g, fly_text_engine_t *te, const fly_shaped_lin
 
     for (size_t i = 0; i < line->glyph_count; i++) {
         const fly_shaped_glyph_t *sg = &line->glyphs[i];
+        if (sg->face_idx == te->fonts.emoji_face) {
+            fly_fonts_set_face_size(&te->fonts, sg->face_idx, sg->px_size);
+            hb_font_t *font = te->fonts.faces[sg->face_idx].hb_font;
+            hb_glyph_extents_t ex;
+            SDL_GPUTexture *tex = emoji_texture(g, font, sg->glyph_id, sg->px_size);
+            if (!tex || !hb_font_get_glyph_extents(font, sg->glyph_id, &ex)) continue;
+            float k = inv_scale / 64.0f;
+            fly_gpu_push_image(g, tex, x + sg->pen_x + (float)ex.x_bearing * k, baseline_y + sg->pen_y - (float)ex.y_bearing * k,
+                               (float)ex.width * k, (float)-ex.height * k, (fly_rgba_t){ 1, 1, 1, color.a });
+            continue;
+        }
         const fly_glyph_entry_t *ge = fly_text_get_glyph(te, sg->face_idx, sg->glyph_id, sg->px_size);
         if (!ge || ge->w == 0 || ge->h == 0) continue;
 

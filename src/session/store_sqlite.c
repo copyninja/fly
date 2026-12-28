@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "fly/docs.h"
+#include "fly/guardrails.h"
 #include "fly/json.h"
 #include "fly/store.h"
 #include "sqlite3.h"
@@ -255,7 +256,17 @@ static const char *SCHEMA_SQL =
     "  tree_sha TEXT NOT NULL,"
     "  created_at_ms INTEGER NOT NULL"
     ");"
-    "CREATE INDEX IF NOT EXISTS idx_ckpt_session ON checkpoints(session_id, created_at_ms DESC);";
+    "CREATE INDEX IF NOT EXISTS idx_ckpt_session ON checkpoints(session_id, created_at_ms DESC);"
+    "CREATE TABLE IF NOT EXISTS history ("
+    "  id INTEGER PRIMARY KEY,"
+    "  ts_ms INTEGER NOT NULL,"
+    "  session_id TEXT,"
+    "  cwd TEXT NOT NULL,"
+    "  kind TEXT NOT NULL,"
+    "  text TEXT NOT NULL,"
+    "  ok INTEGER," /* NULL = not a shell command, still running, or stopped */
+    "  duration_ms INTEGER"
+    ");";
 
 fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store) {
     if (db_path == nullptr || out_store == nullptr) return FLY_ERR_INVALID_ARG;
@@ -948,6 +959,123 @@ fly_status_t fly_store_auth_del(fly_store_t *store, const char *provider) {
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+void fly_history_record_array_free(fly_history_record_t *items, size_t count) {
+    if (items == nullptr) return;
+    for (size_t i = 0; i < count; ++i) {
+        free(items[i].text);
+        free(items[i].cwd);
+    }
+    free(items);
+}
+
+char *fly_store_redact(fly_store_t *store, const char *text) {
+    if (store == nullptr || text == nullptr) return nullptr;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT secret FROM auth;", -1, &st, nullptr) != SQLITE_OK) return nullptr;
+    char **known = nullptr;
+    size_t n = 0;
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        char **grown = realloc(known, (n + 1) * sizeof(*known));
+        if (grown == nullptr) break;
+        known = grown;
+        const char *secret = (const char *)sqlite3_column_text(st, 0);
+        if ((known[n] = fly_heap_strdup(secret != nullptr ? secret : "")) == nullptr) break;
+        n++;
+    }
+    sqlite3_finalize(st);
+    char *clean = rc == SQLITE_DONE ? fly_guardrails_redact_line(text, known, n) : nullptr;
+    for (size_t i = 0; i < n; ++i) free(known[i]);
+    free(known);
+    return clean;
+}
+
+fly_status_t fly_store_history_add(
+    fly_store_t *store,
+    uint64_t     ts_ms,
+    const char  *session_id,
+    const char  *cwd,
+    const char  *kind,
+    const char  *text,
+    int64_t     *out_id
+) {
+    if (store == nullptr || cwd == nullptr || kind == nullptr || text == nullptr) return FLY_ERR_INVALID_ARG;
+    char *clean = fly_store_redact(store, text);
+    if (clean == nullptr) return FLY_ERR_IO;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "INSERT INTO history(ts_ms, session_id, cwd, kind, text) VALUES (?1, ?2, ?3, ?4, ?5);", -1, &st, nullptr) != SQLITE_OK) {
+        free(clean);
+        return FLY_ERR_IO;
+    }
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)ts_ms);
+    sqlite3_bind_text(st, 2, session_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, cwd, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 4, kind, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 5, clean, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    free(clean);
+    if (rc != SQLITE_DONE) return FLY_ERR_IO;
+    if (out_id != nullptr) *out_id = (int64_t)sqlite3_last_insert_rowid(store->db);
+    return FLY_OK;
+}
+
+fly_status_t fly_store_history_finish(fly_store_t *store, int64_t id, bool ok, uint64_t duration_ms) {
+    if (store == nullptr) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "UPDATE history SET ok = ?2, duration_ms = ?3 WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_int64(st, 1, id);
+    sqlite3_bind_int(st, 2, ok ? 1 : 0);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)duration_ms);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_history_list(fly_store_t *store, size_t rows, fly_history_record_t **out_items, size_t *out_count) {
+    if (store == nullptr || out_items == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_items = nullptr;
+    *out_count = 0;
+    /* With max(), SQLite takes the other columns from that same newest row. */
+    const char *sql =
+        "SELECT text, cwd, count(*), max(id) AS newest FROM (SELECT id, text, cwd FROM history ORDER BY id DESC LIMIT ?1) "
+        "GROUP BY text ORDER BY newest;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)rows);
+    fly_history_record_t *items = nullptr;
+    size_t n = 0, cap = 0;
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (n == cap) {
+            size_t ncap = cap == 0 ? 64 : cap * 2;
+            fly_history_record_t *grown = realloc(items, ncap * sizeof(*items));
+            if (grown == nullptr) break;
+            items = grown;
+            cap = ncap;
+        }
+        items[n].text = fly_heap_strdup((const char *)sqlite3_column_text(st, 0));
+        items[n].cwd = fly_heap_strdup((const char *)sqlite3_column_text(st, 1));
+        items[n].uses = sqlite3_column_int64(st, 2);
+        n++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) {
+        fly_history_record_array_free(items, n);
+        return FLY_ERR_IO;
+    }
+    *out_items = items;
+    *out_count = n;
+    return FLY_OK;
+}
+
+/* Overwrites the deleted rows and empties the write-ahead log, so the text does not linger on disk. */
+fly_status_t fly_store_history_clear(fly_store_t *store) {
+    if (store == nullptr) return FLY_ERR_INVALID_ARG;
+    const char *sql = "PRAGMA secure_delete=ON; DELETE FROM history; PRAGMA wal_checkpoint(TRUNCATE);";
+    return sqlite3_exec(store->db, sql, nullptr, nullptr, nullptr) == SQLITE_OK ? FLY_OK : FLY_ERR_IO;
 }
 
 void fly_favorite_record_array_free(fly_favorite_record_t *items, size_t count) {
@@ -1747,11 +1875,14 @@ fly_status_t fly_store_checkpoint_find_by_text(
     const char *sql =
         "SELECT c.entry_id, c.cwd, c.tree_sha "
         "FROM checkpoints c JOIN entries e ON e.id = c.entry_id "
-        "WHERE c.session_id = ?1 AND e.role = 'user' AND e.text_body = ?2 "
+        "WHERE c.session_id = ?1 AND e.role = ?4 AND e.text_body IN (?2, ?3) "
         "ORDER BY c.created_at_ms DESC, c.rowid DESC LIMIT 1;";
     if (sqlite3_prepare_v2(store->db, sql, -1, &q, nullptr) != SQLITE_OK) return FLY_ERR_IO;
     sqlite3_bind_text(q, 1, session_id, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, user_text, -1, SQLITE_STATIC);
+    char *clean = fly_store_redact(store, user_text); /* the saved copy has its secrets removed */
+    sqlite3_bind_text(q, 3, clean, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 4, FLY_ROLE_USER);
     fly_status_t st = FLY_ERR_NOT_FOUND;
     if (sqlite3_step(q) == SQLITE_ROW) {
         const char *e = (const char *)sqlite3_column_text(q, 0);
@@ -1763,6 +1894,7 @@ fly_status_t fly_store_checkpoint_find_by_text(
         st = FLY_OK;
     }
     sqlite3_finalize(q);
+    free(clean);
     return st;
 }
 

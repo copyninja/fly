@@ -307,6 +307,39 @@ void fly_memory_record_array_free(fly_memory_record_t *items, size_t count);
     char         out_tree[64]
 );
 
+/* A copy without secrets, including API keys saved in fly (see fly_guardrails_redact_line). Filtering twice changes
+ * nothing more. nullptr = could not filter, so do not store the text. Caller frees. */
+char *fly_store_redact(fly_store_t *store, const char *text);
+
+/* What was typed at the input line. Kept separate from sessions so it survives deleting them. */
+typedef struct fly_history_record {
+    char   *text;
+    char   *cwd;  /* where it was last used; empty = unknown */
+    int64_t uses;
+} fly_history_record_t;
+
+void fly_history_record_array_free(fly_history_record_t *items, size_t count);
+
+/* Secrets are filtered out here, so no caller can store a raw line. Nothing is stored if filtering fails. */
+[[nodiscard]] fly_status_t fly_store_history_add(
+    fly_store_t *store,
+    uint64_t     ts_ms, /* 0 = unknown */
+    const char  *session_id,
+    const char  *cwd,
+    const char  *kind, /* prompt | shell | slash */
+    const char  *text,
+    int64_t     *out_id
+);
+[[nodiscard]] fly_status_t fly_store_history_finish(fly_store_t *store, int64_t id, bool ok, uint64_t duration_ms);
+/* Distinct texts among the newest `rows` rows, oldest first. */
+[[nodiscard]] fly_status_t fly_store_history_list(
+    fly_store_t           *store,
+    size_t                 rows,
+    fly_history_record_t **out_items,
+    size_t                *out_count
+);
+[[nodiscard]] fly_status_t fly_store_history_clear(fly_store_t *store);
+
 /* Explicit JSONL export for human inspection / interoperability. */
 [[nodiscard]] fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out);
 

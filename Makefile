@@ -172,7 +172,7 @@ test-m2: | $(BUILD_DIR)
 
 test-m3: | $(BUILD_DIR)
 	$(FLY_CC) $(FLY_CFLAGS) -I"$(SOURCE_ROOT)/include" $(SQLITE_INCS) $(LIB_SRCS) $(SESSION_SRCS) $(TOOL_HELPERS) \
-		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c \
+		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c src/modules/tools/guardrails.c \
 		$(STORE_SRC) $(SQLITE_SRC) tests/test_m3.c $(FLY_LDFLAGS) -o "$(BUILD_DIR)/test_m3"
 	"$(BUILD_DIR)/test_m3"
 
@@ -181,7 +181,7 @@ bench-bin: | $(BUILD_DIR)
 		src/base/status.c src/base/arena.c src/base/str.c src/base/json.c src/base/schema.c src/base/id.c src/ai/sse.c \
 		bench/bench_core.c -lm -o "$(BUILD_DIR)/bench_core"
 	$(FLY_CC) $(FLY_CFLAGS) -I"$(SOURCE_ROOT)/include" $(SQLITE_INCS) $(LIB_SRCS) $(SESSION_SRCS) $(TOOL_HELPERS) \
-		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c \
+		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c src/modules/tools/guardrails.c \
 		$(STORE_SRC) $(SQLITE_SRC) bench/bench_m3.c $(FLY_LDFLAGS) -o "$(BUILD_DIR)/bench_m3"
 else
 build-only: manifest mbedtls sqlite $(MINIZ_OBJ) $(SCRIPT_LIB)
@@ -201,7 +201,7 @@ test-m2: mbedtls | $(BUILD_DIR)
 
 test-m3: sqlite | $(BUILD_DIR)
 	$(FLY_CC) $(FLY_CFLAGS) -I"$(SOURCE_ROOT)/include" $(LIB_SRCS) $(SESSION_SRCS) $(TOOL_HELPERS) \
-		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c \
+		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c src/modules/tools/guardrails.c \
 		"$(STORE_OBJ)" "$(SQLITE_OBJ)" tests/test_m3.c $(FLY_LDFLAGS) -o "$(BUILD_DIR)/test_m3"
 	"$(BUILD_DIR)/test_m3"
 
@@ -210,7 +210,7 @@ bench-bin: sqlite | $(BUILD_DIR)
 		src/base/status.c src/base/arena.c src/base/str.c src/base/json.c src/base/schema.c src/base/id.c src/ai/sse.c \
 		bench/bench_core.c -lm -o "$(BUILD_DIR)/bench_core"
 	$(FLY_CC) $(FLY_CFLAGS) -I"$(SOURCE_ROOT)/include" $(LIB_SRCS) $(SESSION_SRCS) $(TOOL_HELPERS) \
-		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c \
+		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c src/modules/tools/guardrails.c \
 		"$(STORE_OBJ)" "$(SQLITE_OBJ)" bench/bench_m3.c $(FLY_LDFLAGS) -o "$(BUILD_DIR)/bench_m3"
 endif
 

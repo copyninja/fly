@@ -16,14 +16,14 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                 float sidebar_w = app->show_sidebar ? app->sidebar_w : 0.0f;
                 float eff_w = app->drawer_max ? ((float)app->win_w - sidebar_w) : app->drawer_w;
                 if (eff_w < 260.0f) eff_w = 260.0f;
-                float d_inner_w = (eff_w > 60.0f) ? (eff_w - 36.0f) : 220.0f;
+                float d_inner_w = (eff_w > 60.0f) ? (eff_w - 24.0f) : 220.0f;
                 CLAY({
                     .id = CLAY_ID("ArtifactDrawer"),
                     .layout = {
                         .layoutDirection = CLAY_TOP_TO_BOTTOM,
                         .sizing = { CLAY_SIZING_FIXED(eff_w), CLAY_SIZING_FIXED(body_h) },
-                        .padding = { 14, 14, 12, 12 },
-                        .childGap = 10,
+                        .padding = { 8, 8, 6, 6 },
+                        .childGap = 6,
                     },
                     .backgroundColor = sidebar_bg,
                     .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
@@ -72,8 +72,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
                                 .cornerRadius = CLAY_CORNER_RADIUS(6),
                             }) {
-                                CLAY_TEXT(CLAY_STRING("x"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                                emit_ui_icon(app, FLY_ICON_CLOSE, 12.0f, text_dim);
                             }
                         }
                         CLAY({
@@ -100,7 +99,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                             shown++;
                             Clay_Color lc = (le->level == FLY_LOG_ERROR) ? red
                                           : (le->level == FLY_LOG_WARN)  ? amber
-                                          : (le->level == FLY_LOG_INFO)  ? green : text_dim;
+                                          : text_dim;
                             time_t sec = (time_t)(le->ts_ms / 1000u);
                             struct tm ltm;
                             localtime_r(&sec, &ltm);
@@ -119,7 +118,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .cornerRadius = CLAY_CORNER_RADIUS(7),
                             }) {
                                 CLAY_TEXT(str_arena_cstr(&app->sarena, hdr),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = lc }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = lc }));
                                 emit_wrapped_text(app, le->msg, strlen(le->msg), FLY_FONT_MONO, 12, d_inner_w - 20.0f, text_hi);
                             }
                         }
@@ -153,7 +152,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                     .cornerRadius = CLAY_CORNER_RADIUS(6),
                                 }) {
                                     CLAY_TEXT(CLAY_STRING("Inline"),
-                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                                 }
                                 CLAY({
                                     .id = CLAY_ID("MiniAppRefreshBtn"),
@@ -162,7 +161,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                     .cornerRadius = CLAY_CORNER_RADIUS(6),
                                 }) {
                                     CLAY_TEXT(CLAY_STRING("Refresh"),
-                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = accent }));
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
                                 }
                             }
                             CLAY({
@@ -171,8 +170,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
                                 .cornerRadius = CLAY_CORNER_RADIUS(6),
                             }) {
-                                CLAY_TEXT(CLAY_STRING("x"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                                emit_ui_icon(app, FLY_ICON_CLOSE, 12.0f, text_dim);
                             }
                         }
                         if (app_cnt > 0) {
@@ -215,7 +213,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                             if (app->active_app_tree->last_action_json[0]) {
                                 emit_wrapped_text(app, app->active_app_tree->last_action_json,
                                                   strlen(app->active_app_tree->last_action_json),
-                                                  FLY_FONT_MONO, 10, d_inner_w, text_dim);
+                                                  FLY_FONT_MONO, 12, d_inner_w, text_dim);
                             }
                         } else {
                             emit_wrapped_text(app, "No mini-app loaded. Run /app repo-pulse, or ask fly to build a new FLY_MOD_UI mini-app in ext/mini_<name>.c and hot-load it with /hot.",
@@ -223,9 +221,8 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                         }
                     } else if (app->drawer_mode == 5) {
                         /* --- Context Breakdown Inspector slide-out panel --- */
-                        fly_context_stats_t cs = {};
+                        const fly_context_stats_t cs = app->ctx_stats;
                         bool have_cs = (app->rt != nullptr);
-                        if (have_cs) fly_runtime_context_stats(app->rt, &cs);
                         uint64_t win = (have_cs && cs.context_window > 0) ? (uint64_t)cs.context_window : 200000u;
                         uint64_t tot = have_cs ? cs.total_tokens : 0u;
                         double pct = win > 0 ? ((double)tot * 100.0 / (double)win) : 0.0;
@@ -260,8 +257,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
                                 .cornerRadius = CLAY_CORNER_RADIUS(6),
                             }) {
-                                CLAY_TEXT(CLAY_STRING("x"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                                emit_ui_icon(app, FLY_ICON_CLOSE, 12.0f, text_dim);
                             }
                         }
 
@@ -271,7 +267,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                  (unsigned long long)win,
                                  (unsigned long long)(win > tot ? (win - tot) : 0u));
                         CLAY_TEXT(str_arena_cstr(&app->sarena, sum_b),
-                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
 
                         struct ctx_bucket {
                             const char *label;
@@ -344,7 +340,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                               CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_hi }));
                                     CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                                     CLAY_TEXT(str_arena_cstr(&app->sarena, row_r),
-                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                                 }
                                 CLAY({
                                     .layout = {
@@ -389,10 +385,10 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .childGap = 6,
                             },
                         }) {
-                            CLAY_TEXT(CLAY_STRING("Interactive Tour"),
+                            CLAY_TEXT(CLAY_STRING("Tour"),
                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 14, .textColor = accent }));
                             CLAY_TEXT(str_arena_cstr(&app->sarena, prog_txt),
-                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = green }));
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                             CLAY({
                                 .id = CLAY_ID("TourResetBtn"),
@@ -401,7 +397,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .cornerRadius = CLAY_CORNER_RADIUS(5),
                             }) {
                                 CLAY_TEXT(CLAY_STRING("Reset"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                             }
                             CLAY({
                                 .id = CLAY_ID("TourPinnedBtn"),
@@ -410,7 +406,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .cornerRadius = CLAY_CORNER_RADIUS(5),
                             }) {
                                 CLAY_TEXT(CLAY_STRING("Pinned"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                             }
                             CLAY({
                                 .id = CLAY_ID("TourCloseBtn"),
@@ -440,15 +436,9 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                             }
                         }
 
-                        const char *prev_cat = nullptr;
                         for (size_t ti = 0; ti < ttot; ti++) {
                             const fly_tour_step_t *st = fly_tour_step_at(ti);
                             if (!st) continue;
-                            if (!prev_cat || strcmp(prev_cat, st->category) != 0) {
-                                prev_cat = st->category;
-                                CLAY_TEXT(str_arena_cstr(&app->sarena, st->category),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
-                            }
                             bool active = (ti == app->tour_active_idx);
                             bool done = fly_tour_is_done(app->tour_done_mask, ti);
                             CLAY({
@@ -477,7 +467,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 if (active) {
                                     emit_wrapped_text(app, st->summary, strlen(st->summary), FLY_FONT_UI, 12, d_inner_w - 20.0f, text_hi);
                                     if (st->hint && st->hint[0]) {
-                                        emit_wrapped_text(app, st->hint, strlen(st->hint), FLY_FONT_UI, 11, d_inner_w - 20.0f, text_dim);
+                                        emit_wrapped_text(app, st->hint, strlen(st->hint), FLY_FONT_UI, 12, d_inner_w - 20.0f, text_dim);
                                     }
                                     CLAY({
                                         .layout = {
@@ -495,7 +485,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                             .border = { .color = accent, .width = { 1, 1, 1, 1, 0 } },
                                         }) {
                                             CLAY_TEXT(str_arena_cstr(&app->sarena, st->btn_label),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11, .textColor = accent }));
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 12, .textColor = accent }));
                                         }
                                         if (ti + 1 < ttot) {
                                             CLAY({
@@ -506,7 +496,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                                 .border = { .color = border, .width = { 1, 1, 1, 1, 0 } },
                                             }) {
                                                 CLAY_TEXT(CLAY_STRING("Next"),
-                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                                             }
                                         }
                                     }
@@ -532,7 +522,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .cornerRadius = CLAY_CORNER_RADIUS(5),
                             }) {
                                 CLAY_TEXT(CLAY_STRING("Refresh"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                             }
                             CLAY({
                                 .id = CLAY_ID("TourCloseBtn"),
@@ -544,7 +534,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                             }
                         }
                         CLAY_TEXT(str_arena_cstr(&app->sarena, app->changes_msg[0] ? app->changes_msg : "git diff"),
-                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                         /* Active 2x2 parallel git worktrees (one-click Diff / Merge / Drop) */
                         bool any_wt = false;
                         for (int wi = 0; wi < 4; wi++) {
@@ -562,7 +552,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .cornerRadius = CLAY_CORNER_RADIUS(7),
                             }) {
                                 CLAY_TEXT(CLAY_STRING("2x2 Worktrees"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11, .textColor = accent }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 12, .textColor = accent }));
                                 for (int wi = 0; wi < 4; wi++) {
                                     if (!app->grid_wt_paths[wi][0]) continue;
                                     char wlbl[96];
@@ -576,25 +566,25 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                         },
                                     }) {
                                         CLAY_TEXT(str_arena_cstr(&app->sarena, wlbl),
-                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_hi }));
+                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_hi }));
                                         CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                                         CLAY({
                                             .id = CLAY_IDI("WtMergeBtn", (uint32_t)wi),
-                                            .layout = { .padding = { 6, 6, 2, 2 } },
+                                            .layout = { .padding = { 8, 8, 4, 4 } },
                                             .backgroundColor = Clay_Hovered() ? accent_bg : bg,
                                             .cornerRadius = CLAY_CORNER_RADIUS(4),
                                         }) {
                                             CLAY_TEXT(CLAY_STRING("Merge"),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = green }));
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
                                         }
                                         CLAY({
                                             .id = CLAY_IDI("WtDropBtn", (uint32_t)wi),
-                                            .layout = { .padding = { 6, 6, 2, 2 } },
+                                            .layout = { .padding = { 8, 8, 4, 4 } },
                                             .backgroundColor = Clay_Hovered() ? err_bg : bg,
                                             .cornerRadius = CLAY_CORNER_RADIUS(4),
                                         }) {
                                             CLAY_TEXT(CLAY_STRING("Drop"),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = red }));
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = red }));
                                         }
                                     }
                                 }
@@ -608,7 +598,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .cornerRadius = CLAY_CORNER_RADIUS(5),
                             }) {
                                 CLAY_TEXT(CLAY_STRING("Unstaged"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = !app->git_show_staged ? accent : text_dim }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = !app->git_show_staged ? accent : text_dim }));
                             }
                             CLAY({
                                 .id = CLAY_ID("WsTabStaged"),
@@ -617,7 +607,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .cornerRadius = CLAY_CORNER_RADIUS(5),
                             }) {
                                 CLAY_TEXT(CLAY_STRING("Staged"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = app->git_show_staged ? accent : text_dim }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = app->git_show_staged ? accent : text_dim }));
                             }
                             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                             if (app->git_changes.is_repo && (app->git_changes.unstaged_len > 0 || app->git_changes.untracked_count > 0)) {
@@ -628,7 +618,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                     .cornerRadius = CLAY_CORNER_RADIUS(5),
                                 }) {
                                     CLAY_TEXT(CLAY_STRING("Stage All"),
-                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green }));
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
                                 }
                             }
                         }
@@ -641,7 +631,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                     .border = { .color = (app->focus == FOCUS_GIT_COMMIT) ? accent : border, .width = { 1, 1, 1, 1, 0 } },
                                 }) {
                                     CLAY_TEXT(str_arena_cstr(&app->sarena, app->git_commit_len ? app->git_commit_buf : "Commit message..."),
-                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 11, .textColor = app->git_commit_len ? text_hi : text_dim }));
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = app->git_commit_len ? text_hi : text_dim }));
                                 }
                                 CLAY({
                                     .id = CLAY_ID("GitCommitBtn"),
@@ -650,24 +640,24 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                     .cornerRadius = CLAY_CORNER_RADIUS(5),
                                 }) {
                                     CLAY_TEXT(CLAY_STRING("Commit"),
-                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = (app->git_commit_len > 0 && app->git_changes.staged_len > 0) ? accent : text_dim }));
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = (app->git_commit_len > 0 && app->git_changes.staged_len > 0) ? accent : text_dim }));
                                 }
                             }
                         }
                         if (!app->git_show_staged && app->git_changes.untracked_count > 0) {
-                            CLAY_TEXT(CLAY_STRING("Untracked"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = amber }));
+                            CLAY_TEXT(CLAY_STRING("New files"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                             for (size_t ui = 0; ui < app->git_changes.untracked_count && ui < 12; ui++) {
                                 CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
                                     char ul[64];
                                     snprintf(ul, sizeof(ul), "%.44s", app->git_changes.untracked[ui]);
-                                    CLAY_TEXT(str_arena_cstr(&app->sarena, ul), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                    CLAY_TEXT(str_arena_cstr(&app->sarena, ul), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                                     CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                                     CLAY({
                                         .id = CLAY_IDI("WsUntrackedStage", (uint32_t)ui),
-                                        .layout = { .padding = { 6, 6, 2, 2 } },
+                                        .layout = { .padding = { 8, 8, 4, 4 } },
                                         .backgroundColor = Clay_Hovered() ? card_hi : card,
                                         .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                    }) { CLAY_TEXT(CLAY_STRING("Stage"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = green })); }
+                                    }) { CLAY_TEXT(CLAY_STRING("Stage"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent })); }
                                 }
                             }
                         }
@@ -690,16 +680,16 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                     if (fpath[0]) {
                                         CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
                                             CLAY_TEXT(str_arena_cstr(&app->sarena, fpath),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = accent }));
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
                                             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                                             CLAY({
                                                 .id = CLAY_IDI("WsFileStage", fidx),
-                                                .layout = { .padding = { 6, 6, 2, 2 } },
+                                                .layout = { .padding = { 8, 8, 4, 4 } },
                                                 .backgroundColor = Clay_Hovered() ? card_hi : card,
                                                 .cornerRadius = CLAY_CORNER_RADIUS(4),
                                             }) {
                                                 CLAY_TEXT(str_arena_cstr(&app->sarena, app->git_show_staged ? "Unstage" : "Stage"),
-                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = app->git_show_staged ? amber : green }));
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = app->git_show_staged ? text_dim : accent }));
                                             }
                                         }
                                     }
@@ -721,36 +711,38 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                                 char hl[24];
                                                 snprintf(hl, sizeof(hl), "Hunk #%d", cur_h + 1);
                                                 CLAY_TEXT(str_arena_cstr(&app->sarena, hl),
-                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = rev ? green : text_hi }));
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = rev ? green : text_hi }));
                                                 CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
                                                 if (!app->git_show_staged && !rev && fpath[0]) {
                                                     CLAY({
                                                         .id = CLAY_IDI("WsRevertBtn", idx),
-                                                        .layout = { .padding = { 7, 7, 2, 2 } },
+                                                        .layout = { .padding = { 8, 8, 4, 4 } },
                                                         .backgroundColor = Clay_Hovered() ? err_bg : bg,
                                                         .cornerRadius = CLAY_CORNER_RADIUS(4),
                                                     }) {
                                                         CLAY_TEXT(CLAY_STRING("Revert"),
-                                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = red }));
+                                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = red }));
                                                     }
                                                 } else if (rev) {
                                                     CLAY_TEXT(CLAY_STRING("Reverted"),
-                                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green }));
+                                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = green }));
                                                 }
                                             }
                                         } else if (!pairs[pi].is_hunk && pi < 220) {
+                                            /* A replaced line fills both sides. The text already starts with - or +. */
                                             if (pairs[pi].left_kind == FLY_DIFF_DEL && pairs[pi].left_len > 0) {
-                                                char ln[128];
-                                                snprintf(ln, sizeof(ln), "- %.*s", (int)(pairs[pi].left_len < 120 ? pairs[pi].left_len : 120), pairs[pi].left_ptr);
-                                                CLAY_TEXT(str_arena_cstr(&app->sarena, ln),
-                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = red }));
-                                            } else if (pairs[pi].right_kind == FLY_DIFF_ADD && pairs[pi].right_len > 0) {
-                                                char ln[128];
-                                                snprintf(ln, sizeof(ln), "+ %.*s", (int)(pairs[pi].right_len < 120 ? pairs[pi].right_len : 120), pairs[pi].right_ptr);
-                                                CLAY_TEXT(str_arena_cstr(&app->sarena, ln),
-                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = green }));
+                                                CLAY_TEXT(str_arena_put(&app->sarena, pairs[pi].left_ptr, pairs[pi].left_len),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = red }));
+                                            }
+                                            if (pairs[pi].right_kind == FLY_DIFF_ADD && pairs[pi].right_len > 0) {
+                                                CLAY_TEXT(str_arena_put(&app->sarena, pairs[pi].right_ptr, pairs[pi].right_len),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = green }));
                                             }
                                         }
+                                    }
+                                    if (pcount > 220) {
+                                        CLAY_TEXT(CLAY_STRING("Long diff: some lines are not shown here."),
+                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
                                     }
                                     free(pairs);
                                     cur = sec_end;
@@ -778,7 +770,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 .border = { .color = border, .width = { 1, 1, 1, 1, 0 } },
                             }) {
                                 CLAY_TEXT(CLAY_STRING("Tour"),
-                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                             }
                             if (pblk) {
                                 CLAY({
@@ -789,7 +781,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                     .border = { .color = border, .width = { 1, 1, 1, 1, 0 } },
                                 }) {
                                     CLAY_TEXT(CLAY_STRING("Unpin"),
-                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                                 }
                             }
                         }

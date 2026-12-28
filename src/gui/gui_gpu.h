@@ -49,6 +49,13 @@ typedef struct fly_draw_cmd {
     SDL_GPUTexture *texture;
 } fly_draw_cmd_t;
 
+typedef struct fly_emoji_tex {
+    uint64_t        key; /* 0 = empty */
+    SDL_GPUTexture *tex; /* nullptr = the font has no picture for it */
+} fly_emoji_tex_t;
+
+constexpr uint32_t FLY_EMOJI_CACHE_CAP = 512;
+
 typedef struct fly_gpu {
     SDL_Window              *window;
     SDL_GPUDevice           *device;
@@ -84,6 +91,8 @@ typedef struct fly_gpu {
     int                      scissor_depth;
     float                    logical_w, logical_h;
     float                    dpi_scale;
+    fly_emoji_tex_t          emoji[FLY_EMOJI_CACHE_CAP];
+    uint32_t                 emoji_count;
 } fly_gpu_t;
 
 bool fly_gpu_init(fly_gpu_t *g, SDL_Window *window);

@@ -69,12 +69,12 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
 
-        # 1. Build custom binary with guard_rm + example_hello compiled in.
+        # 1. Build custom binary with guard_rm added (fly.modules already has example_hello).
         print("[M5] 1. fly rebuild with ext/guard_rm.c and ext/example_hello.c")
         manifest = tmp / "ext.modules"
         manifest.write_text(
             (repo / "fly.modules").read_text(encoding="utf-8")
-            + "\nguard_rm ext/guard_rm.c\nexample_hello ext/example_hello.c\n",
+            + "\nguard_rm ext/guard_rm.c\n",
             encoding="utf-8",
         )
         ext_bin = tmp / "fly_ext"

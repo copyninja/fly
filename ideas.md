@@ -60,3 +60,51 @@ Strategic backlog for pairing `fly`'s native foundation with high-leverage capab
 1. **Coupled turn checkpoints (file + DAG rewind)** — highest trust boost per line of code.
 2. **Worktree-isolated parallel agents** — turns 2×2 split into a standout differentiator.
 3. **`tree-sitter` repo map + auto-LSP diagnostics + context inspector** — biggest quality/token-efficiency win across both cloud and local models.
+
+---
+
+## Workspaces (Optional First-Class Project Abstraction)
+
+Today `fly` stores `cwd` as a plain string column on `sessions` (`idx_sessions_cwd_updated`) and `project_trust` (`cwd PRIMARY KEY`), with no first-class entity tying a long-lived directory together.
+
+### Core Model: Workspace vs. Independent Session
+```sql
+CREATE TABLE IF NOT EXISTS workspaces (
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  root_path      TEXT NOT NULL UNIQUE,   -- canonicalized path
+  model_provider TEXT,                   -- default inherited by new sessions
+  model_id       TEXT,
+  thinking_level TEXT,
+  verify_cmd     TEXT,                   -- overrides [verify] cmd
+  tool_mode      TEXT,                   -- auto | ask | readonly
+  notes          TEXT,                   -- optional pinned context / description
+  last_opened_ms INTEGER NOT NULL,
+  created_at_ms  INTEGER NOT NULL
+);
+
+-- on sessions (nullable!):
+-- workspace_id TEXT NULL REFERENCES workspaces(id) ON DELETE SET NULL
+```
+- **`workspace_id = NULL` (Independent session):** quick questions, scratchpads, temp dirs, Finder launches — zero setup required.
+- **`workspace_id = <id>` (Workspace session):** long-lived repo/folder that inherits workspace defaults while allowing per-session pins (`model`, `thinking_level`, worktree `cwd`).
+
+### What Belongs on a Workspace
+- **Inherited defaults:** preferred `model_provider` / `model_id`, `thinking_level`, `tool_mode`, and `[verify] cmd`.
+- **Scoped memory & trust:** shared `memories` across all sessions in the workspace (including its 2×2 git worktrees), workspace-level trust, and shared `AGENTS.md` / repo map context.
+- **Grouped navigation:** sidebar (`Cmd+B`) groups active workspace sessions, collapsible other workspaces, and **Independent**; FTS5 search stays global with optional workspace filter.
+- **Worktree & mini-app ownership:** 2×2 git worktrees (`fly/pane-N`) and `FLY_MOD_UI` mini-apps (e.g. `repo-pulse`) tie naturally to the parent `workspace_id`.
+
+### Open Design Decisions (Revisit Before Building)
+1. **Creation policy:** hybrid (explicit `/workspace add` / `File → Open Workspace...`, plus optional prompt after 2+ sessions in a directory) vs. manual-only — avoids polluting the list with `/tmp`.
+2. **Deletion behavior:** `ON DELETE SET NULL` so removing/archiving a workspace detaches sessions back to **Independent** (never cascade-deletes chat history).
+3. **Single-root vs. multi-root:** start with single `root_path UNIQUE` for simplicity with `git`, `worktree`, `checkpoint`, `repo_map`, and `project_trust`; defer `workspace_roots` until needed.
+4. **Promote / detach:** support moving an independent session into a workspace (`attach`) and back (`detach`) via a single `UPDATE sessions SET workspace_id = ?`.
+5. **Minimal UI surface:** clickable `cwd` pill in `FooterBar` + `Cmd+K` `ws:` switcher + collapsible sidebar grouping, with no mandatory project-picker popup on launch.
+
+### Minimal v1 Implementation Slice
+1. Add `workspaces` table + nullable `sessions.workspace_id` with non-destructive SQLite `ALTER TABLE` migration.
+2. Inherit workspace defaults in `fly_runtime_new_session()`.
+3. Scope `memories` and `project_trust` by `workspace_id` when present (fallback to `cwd` for independent sessions).
+4. Add `/workspace [add|list|open|edit|attach|detach|delete]`, `Cmd+K` `ws:` switcher, clickable `FooterBar` pill, and sidebar grouping.
+5. Add self-tests in `fly_gui_self_test()` covering create, attach/detach, default inheritance, and `ON DELETE SET NULL`.

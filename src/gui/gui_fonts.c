@@ -1,6 +1,7 @@
 #include "gui_fonts.h"
 
 #include FT_TRUETYPE_TABLES_H
+#include <hb-ot.h>
 
 #include <ctype.h>
 #include <stdio.h>
@@ -98,6 +99,7 @@ bool fly_fonts_init(fly_font_set_t *fs) {
     fs->ui_face = -1;
     fs->ui_bold_face = -1;
     fs->mono_face = -1;
+    fs->emoji_face = -1;
 
     if (FT_Init_FreeType(&fs->ft_lib) != 0) {
         fprintf(stderr, "[fly-gui] FT_Init_FreeType failed\n");
@@ -120,8 +122,8 @@ bool fly_fonts_init(fly_font_set_t *fs) {
     };
     const char *const k_ui_bold[] = {
         home_bold[0] ? home_bold : nullptr,
-        "/System/Library/Fonts/SFNS.ttf",
         "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/System/Library/Fonts/SFNS.ttf", /* variable font: only its Regular weight loads, so it comes last */
     };
     const char *const k_mono[] = {
         home_mono[0] ? home_mono : nullptr,
@@ -172,6 +174,9 @@ bool fly_fonts_init(fly_font_set_t *fs) {
         "/System/Library/Fonts/Supplemental/Oriya Sangam MN.ttc",
         "/System/Library/Fonts/Supplemental/Oriya MN.ttc",
     };
+    static const char *const k_symbols[] = { "/System/Library/Fonts/Apple Symbols.ttf" };
+    static const char *const k_wide[] = { "/System/Library/Fonts/Supplemental/Arial Unicode.ttf" }; /* CJK and more */
+    static const char *const k_emoji[] = { "/System/Library/Fonts/Apple Color Emoji.ttc" };
 #else
     static const char *const k_ui[] = {
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
@@ -225,6 +230,19 @@ bool fly_fonts_init(fly_font_set_t *fs) {
         "/usr/share/fonts/truetype/noto/NotoSansOriya-Regular.ttf",
         "/usr/share/fonts/noto/NotoSansOriya-Regular.ttf",
     };
+    static const char *const k_symbols[] = {
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    };
+    static const char *const k_wide[] = {
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    };
+    static const char *const k_emoji[] = {
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    };
 #endif
 
     fs->ui_face = load_first_existing_weight(fs, k_ui, sizeof(k_ui) / sizeof(k_ui[0]), 500);
@@ -248,6 +266,16 @@ bool fly_fonts_init(fly_font_set_t *fs) {
     fs->script_face[FLY_SCRIPT_GUJARATI]   = load_first_existing(fs, k_gujarati, sizeof(k_gujarati) / sizeof(k_gujarati[0]));
     fs->script_face[FLY_SCRIPT_GURMUKHI]   = load_first_existing(fs, k_gurmukhi, sizeof(k_gurmukhi) / sizeof(k_gurmukhi[0]));
     fs->script_face[FLY_SCRIPT_ODIA]       = load_first_existing(fs, k_odia, sizeof(k_odia) / sizeof(k_odia[0]));
+    /* Only for characters no face above has; tried in this order. */
+    (void)load_first_existing(fs, k_symbols, sizeof(k_symbols) / sizeof(k_symbols[0]));
+    (void)load_first_existing(fs, k_wide, sizeof(k_wide) / sizeof(k_wide[0]));
+    fs->emoji_face = load_first_existing(fs, k_emoji, sizeof(k_emoji) / sizeof(k_emoji[0]));
+    fs->script_face[FLY_SCRIPT_EMOJI]      = fs->emoji_face;
+    if (fs->emoji_face >= 0) {
+        fly_font_face_t *slot = &fs->faces[fs->emoji_face];
+        hb_ot_font_set_funcs(slot->hb_font); /* FreeType is built without PNG, HarfBuzz reads the bitmaps itself */
+        slot->last_px_size = 0;
+    }
     return true;
 }
 
@@ -267,6 +295,11 @@ void fly_fonts_set_face_size(fly_font_set_t *fs, int32_t face_idx, uint32_t px_s
     if (slot->last_px_size == px_size) return;
     FT_Set_Pixel_Sizes(slot->ft_face, 0, px_size);
     slot->last_px_size = px_size;
+    if (face_idx == fs->emoji_face) { /* bitmap-only fonts have no FreeType size to copy */
+        hb_font_set_scale(slot->hb_font, (int)px_size * 64, (int)px_size * 64);
+        hb_font_set_ppem(slot->hb_font, px_size, px_size);
+        return;
+    }
     hb_font_set_scale(slot->hb_font,
                       (int)slot->ft_face->size->metrics.x_ppem * 64,
                       (int)slot->ft_face->size->metrics.y_ppem * 64);
@@ -297,9 +330,25 @@ int32_t fly_fonts_pick_face(fly_font_set_t *fs, uint16_t logical_font_id, fly_sc
     return (logical_font_id == FLY_FONT_MONO) ? fs->mono_face : fs->ui_face;
 }
 
+bool fly_is_emoji(uint32_t cp) {
+    if (cp >= 0x1F000) return cp <= 0x1FAFF;
+    /* Emoji_Presentation=Yes below U+1F000, as first/last pairs. */
+    static const uint16_t k[][2] = {
+        { 0x231A, 0x231B }, { 0x23E9, 0x23EC }, { 0x23F0, 0x23F0 }, { 0x23F3, 0x23F3 }, { 0x25FD, 0x25FE },
+        { 0x2614, 0x2615 }, { 0x2648, 0x2653 }, { 0x267F, 0x267F }, { 0x2693, 0x2693 }, { 0x26A1, 0x26A1 },
+        { 0x26AA, 0x26AB }, { 0x26BD, 0x26BE }, { 0x26C4, 0x26C5 }, { 0x26CE, 0x26CE }, { 0x26D4, 0x26D4 },
+        { 0x26EA, 0x26EA }, { 0x26F2, 0x26F3 }, { 0x26F5, 0x26F5 }, { 0x26FA, 0x26FA }, { 0x26FD, 0x26FD },
+        { 0x2705, 0x2705 }, { 0x270A, 0x270B }, { 0x2728, 0x2728 }, { 0x274C, 0x274C }, { 0x274E, 0x274E },
+        { 0x2753, 0x2755 }, { 0x2757, 0x2757 }, { 0x2795, 0x2797 }, { 0x27B0, 0x27B0 }, { 0x27BF, 0x27BF },
+        { 0x2B1B, 0x2B1C }, { 0x2B50, 0x2B50 }, { 0x2B55, 0x2B55 },
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (cp >= k[i][0] && cp <= k[i][1]) return true;
+    return false;
+}
+
 fly_script_t fly_unicode_script(uint32_t cp) {
     /* ZWJ / ZWNJ / combining diacritics inherit surrounding script */
-    if (cp == 0x200C || cp == 0x200D) return FLY_SCRIPT_COMMON;
+    if (cp == 0x200C || cp == 0x200D || cp == 0xFE0E || cp == 0xFE0F) return FLY_SCRIPT_COMMON;
     /* Devanagari danda / double danda inherit surrounding Indic script */
     if (cp == 0x0964 || cp == 0x0965) return FLY_SCRIPT_COMMON;
     if (cp <= 0x007F) {
@@ -333,6 +382,7 @@ const char *fly_script_name(fly_script_t script) {
         case FLY_SCRIPT_GUJARATI:   return "gujarati";
         case FLY_SCRIPT_GURMUKHI:   return "gurmukhi";
         case FLY_SCRIPT_ODIA:       return "odia";
+        case FLY_SCRIPT_EMOJI:      return "emoji";
         default:                    return "other";
     }
 }

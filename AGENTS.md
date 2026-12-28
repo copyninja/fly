@@ -34,7 +34,7 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 | `src/modules/tools/` | Built-in tools: `read.c`, `bash.c`, `edit.c`, `write.c`, `search.c` (`glob`/`grep`/`ls`), `web.c` (`web_search`/`web_fetch`), `docs.c` (`fly_docs`) |
 | `src/modules/ext/` | `stdio_tools.c` (JSONL-over-stdio), `mcp_client.c` (pure-C23 JSON-RPC 2.0 MCP client) |
 | `src/modules/providers/` | `anthropic.c`, `openai_compat.c`, `openai_responses.c` |
-| `src/session/store_sqlite.c` | Only TU including `sqlite3.h`; owns `sessions` (with pinned `cwd`/`model_provider`/`model_id`/`thinking_level` + pagination), `entries` (+ usage aggregation by model & day), `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, and lazy `:memory:` `docs_fts` |
+| `src/session/store_sqlite.c` | Only TU including `sqlite3.h`; owns `sessions` (with pinned `cwd`/`model_provider`/`model_id`/`thinking_level` + pagination), `entries` (+ usage aggregation by model & day), `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `history` (input lines, always filtered by `fly_guardrails_redact_line()` inside `fly_store_history_add()`), and lazy `:memory:` `docs_fts` |
 | `src/gui/gui_fonts.{h,c}` | Logical fonts (`FLY_FONT_UI`, `FLY_FONT_MONO`, `FLY_FONT_UI_BOLD`) + weight-matched Indic fallbacks (all 9 scripts) |
 | `src/gui/gui_text.{h,c}` | Script-run itemizer, HarfBuzz shaping, R8 glyph atlas, Indic-safe cluster stepping, hit-testing, wrapping |
 | `src/gui/gui_gpu.{h,c}` | `SDL_GPU` single-pass batcher (`sdf_box`, `vector_aa`, `text_atlas`, `image_quad`) |
@@ -42,12 +42,12 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 | `src/gui/gui_blocks.{h,c}` | Block stream (`USER`, `PROSE`, `THINKING`, `CODE`, `DIFF`, `TOOL`, `ERROR`, `CHART`, `GRAPH`, `TABLE`, `WIDGET`, `IMAGE`, `SVG`), `file_path`, `fav_id` |
 | `src/gui/gui_viz.{h,c}` | Line/Bar/Scatter/Sparkline/Flamegraph, interactive cycle-safe DAG, sortable table |
 | `src/gui/gui_widgets.{h,c}` | Safe declarative `fly-ui` JSON → Clay AST widget engine |
-| `src/gui/gui_internal.h` | Shared GUI state (`gui_app_t`, `ui_ev_queue_t`, `str_arena_t`, `gui_theme_t`, `focus_target_t`) and cross-TU prototypes |
+| `src/gui/gui_internal.h` | Shared GUI state (`gui_app_t`, `ui_ev_queue_t`, `str_arena_t`, `gui_theme_t`, `focus_target_t`) and cross-TU prototypes. Colors come from `app->th` (set by `gui_theme_for()`); never hardcode them |
 | `src/gui/gui_syntax.{h,c}` | Line syntax tokenizer, 9 high-contrast syntax themes + `auto`, side-by-side diff pairing, diff path extraction, atomic hunk apply/revert (`fly_diff_apply_hunk`) |
 | `src/gui/gui_git.{h,c}` | Workspace Git snapshot, staging/unstaging, stage-all, commit (invoked via async workers) |
 | `src/gui/gui_usage.{h,c}` | Local fallback pricing, `/stats` model usage bar chart, 14-day sparkline, `/tree` session DAG (`fly_graph_node_t.id[64]`) |
 | `src/gui/gui_find.{h,c}` | Pure-C23 Find-in-Session (`Cmd+Shift+F` / `/find`) scanner and navigation state |
-| `src/gui/gui_tour.{h,c}` | 13-step interactive Tour state & progress persistence (`~/.fly/tour_progress`) |
+| `src/gui/gui_tour.{h,c}` | 5-step Tour (`FLY_TOUR_ASK/APPROVE/REVIEW/REWIND/COMMIT`) & progress (`~/.fly/tour_loop`); `tour_mark()` ticks a step only when the real action happens |
 | `src/gui/gui_drawer.c` | Right drawer panels (`Pinned`, `Tour`, full `Changes` Git panel) |
 | `src/gui/gui_overlays.c` | Floating overlays (`FindBar`, `Export`, `Config` with inline model pickers, `Models`, `Palette`, `Approval`, `Rename`, context menus) |
 | `src/gui/gui_bench.c` | `fly_gui_write_icon_ppm()`, `fly_gui_export_session()`, `fly_gui_bench()` |
@@ -93,6 +93,8 @@ make tsan                 # TSan
 
 ## Critical Gotchas
 
+- **Stream layout is windowed:** `build_ui()` lays out only blocks near the viewport; the rest are spacers sized from `blk->lay_h`. A block off screen has no Clay element, so never expect `Clay_GetElementData()` to find it. Use `scroll_to_block_id` to reach one, and `layout_frame()` (not bare `build_ui()`) for a settled frame. `make gui-bench` prints `ui_frame` for 10/100/1000 turns; the three must stay close.
+- **Mouse coordinates and `win_w`/`win_h`/`dpi` already include `app->zoom`** (scaled once at the top of the event loop).
 - **`ftlc` limitations:** Cannot compile Objective-C `.m`, C++, or link prebuilt `.o`/`.a`/Apple frameworks. Keep headless core pure C23; `Makefile` compiles all core + module + mbedtls + sqlite sources together in one `ftlc` invocation.
 - **Clay `v0.14`:**
   - Use `CLAY({ .id = CLAY_ID("..."), ... })` syntax (not v0.13 2-arg form).
@@ -104,11 +106,12 @@ make tsan                 # TSan
 - **HarfBuzz + FreeType + Indic:**
   - Call `hb_font_set_scale(hb_font, x_ppem*64, y_ppem*64)` alongside `hb_ft_font_changed()` on resize (`hb_ft_font_create_referenced()` freezes scale otherwise).
   - macOS `.ttc` index `0` is not always Regular (`NotoSansKannada.ttc#0` is Thin 100; `KohinoorGujarati.ttc#0` is Bold 700). `gui_fonts.c` selects Regular by probing `OS/2` `usWeightClass`.
-  - `ComposerBox` uses `FLY_FONT_MONO` (`14px`) with proportional Indic HarfBuzz fallbacks; keep `draw_caret_overlay()`, `move_caret_vertical()`, `build_ui()`, and IME anchor using the same font ID/size.
+  - Color emoji: FreeType has no PNG support here, so `gui_gpu.c` gets each PNG from HarfBuzz (`hb_ot_color_glyph_reference_png`) and draws it as an image. Never send `emoji_face` glyphs to the R8 atlas for drawing. New fallback faces go after the script faces and before emoji.
+ - `ComposerBox` uses `FLY_FONT_MONO` (`14px`) with proportional Indic HarfBuzz fallbacks; keep `draw_caret_overlay()`, `move_caret_vertical()`, `build_ui()`, and IME anchor using the same font ID/size.
 - **macOS Finder launch cwd:** Double-clicking `fly.app` launches with `cwd = "/"`. Guard against `"/"` when defaulting user directories (see `fly_export_resolve_dir()`).
 - **SDL3 callbacks:** `SDL_ShowOpenFolderDialog` and `SDL_ShowSaveFileDialog` may invoke callbacks off the main thread — always push results through `ui_ev_queue_t` (`UI_EV_EXPORT_DIR`, `UI_EV_WORKSPACE_DIR`, `UI_EV_SAVE_DONE`) instead of mutating `gui_app_t` directly.
 - **Config persistence:** `persist_config_toml()` rewrites `~/.fly/config.toml` atomically — always call both `fly_runtime_profiles_write_toml()` and `fly_runtime_mcp_write_toml()` so saved profiles and `[mcp]` servers are preserved.
-- **Counts:** `fly.modules` registers **12** default modules (`13` with `example_hello`); `collect_slash_items()` returns **53** built-in slash items.
+- **Counts:** `fly.modules` registers **15** default modules (12 core + 3 from `ext/`); `collect_slash_items()` returns **63** built-in slash items.
 - **NanoSVG:** Does not render `<text>` inside SVGs; malformed SVGs fall back to syntax-highlighted source.
 - **macOS `clang`/`python3` sandbox:** On this environment, `clang`, `python3`, network calls, and paths outside the workspace need elevated access outside the sandbox. Keep `make` invocations clean and single-purpose.
 - **Test hygiene:** `fly_gui_self_test()` asserts zero missing glyphs across all 9 Indic scripts, Kannada conjunct clustering (`ಕ್ಷ`), layout pinning under 3200px overflow, `viz`, `widget`, `syntax` (temp-file diff apply/revert), `svg`, `image` (`stb_image` BMP+PNG), `markdown`, `links`, `export`, `editing`, `slash`, `favorites` (`:memory:` SQLite), and `docs` (embedded + FTS5). Keep adding a focused check here whenever adding a GUI module.

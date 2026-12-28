@@ -28,7 +28,7 @@ Common flags:
 Typing `/` at the start of the prompt box opens the live slash-command autocomplete popup (`Up`/`Down`, `Tab` autocomplete, `Enter` run, `Esc` dismiss).
 
 - `/help` — show the categorized Markdown quick-reference guide (commands, models, git, visuals & shortcuts)
-- `/tour [reset]` — open the interactive feature tour inside the side drawer (or reset saved progress)
+- `/tour [reset]` — open the five-step tour in the side drawer: ask, approve, review the diff, rewind, commit. A step is ticked when you really do it. `reset` clears progress and brings the setup cards back
 - `/extend-demo` — show the step-by-step walkthrough for adding a pure-C23 module to `fly.modules` and recompiling with `fly rebuild`
 - `/config` (or `/settings`) — open Settings modal (saved provider profiles, live searchable `/v1/models` pickers for Model ID & Aux Model with `Up`/`Down`/`Enter`, MCP servers, theme, vibe, high-contrast syntax theme, and SQLite API keys)
 - `/docs [search <query> | <name>]` — browse or search embedded documentation offline
@@ -37,15 +37,17 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/new` — start a new SQLite session
 - `/cwd [folder]` — switch active workspace folder (opens folder picker if omitted), update session `cwd`, and load `AGENTS.md`/`CLAUDE.md`
 - `/fork` — fork the current session into a new branch (also available via right-click → **Fork from here**)
-- `/compact [focus notes]` — summarize older conversation turns into a compaction entry (also runs automatically at 80% of context window)
+- `/compact [focus notes]` — summarize older conversation turns into a compaction entry (also runs automatically at 80% of context window). It runs in the background: prompts you send meanwhile are queued, and `Esc` or `Stop` cancels it
 - `/stats` — display session token/cost stats (with local fallback pricing when omitted), a native model usage bar chart, a 14-day daily token sparkline, and optional `daily_budget_usd` warning
 - `/ctx` (or `/context`) — open the visual Context Inspector slide-out drawer with proportional per-bucket token bars (`System`, `AGENTS.md`, `Plan & Memory`, `User`, `Assistant`, `Tool outputs`, `Images`) and one-click `Compact` (also click `ctx %` in the bottom status bar)
 - `/app [inline] [name [args]]` — open a live native `FLY_MOD_UI` mini-app in the persistent side drawer (or inline in chat with `inline`); buttons with `on_action` execute instantaneously in-process in C without an LLM round-trip, and hot-reload automatically on `/hot`
 - `/apps` — list all installed `FLY_MOD_UI` live mini-apps (includes built-in **`repo-pulse`** dashboard showcase from `ext/mini_repo_dash.c`)
 - `/map [subdir]` — generate a compact `tree-sitter` symbol outline of the workspace (C/Python/JS)
 - `/rewind [apply]` — preview (`git diff --stat`) or restore workspace files to the latest shadow-git turn checkpoint (saves a safety snapshot first; hover any user prompt for per-turn **Rewind** combining file + DAG fork)
-- `/worktree [on|off|status|diff|clean]` — isolate 2×2 parallel panes in lightweight `git worktree` checkouts under `.fly-worktrees/<slot>` on branch `fly/<slot>` (toggleable via the `WT` pill in 2×2 headers; merge or drop directly from `/changes`)
-- `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit`, or block mutations)
+- `/worktree [on|off|status|diff|clean]` — isolate 2×2 parallel panes in lightweight `git worktree` checkouts under `.fly-worktrees/<slot>` on branch `fly/<slot>` (shown as `Isolated` in 2×2 headers; merge or drop directly from `/changes`). `Drop` and `clean` ask first and say how many changes would be lost
+- `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit`, or block mutations). It applies to every pane and is saved to `config.toml`; also click the mode in the bottom status bar
+- `!command` — run a shell command in the current folder, without the model. Output appears live, and `Ctrl+C` stops it. The model does not see the command or its output, tool approval and guardrails do not apply, and programs that need a real terminal (`vim`, `top`, password prompts) will not work
+- `/stop` — stop every running agent, including all 2×2 panes. Queued prompts wait until you continue
 - `@file` — type `@` in the prompt box to fuzzy-insert a workspace file path
 - `/title [custom name]` — summarize the session into a short title using the active LLM, or set a custom name (unnamed sessions also auto-title after 2 interactions)
 - `/theme [system|dark|light]` — follow OS appearance or lock dark/light mode (persisted in `~/.fly/config.toml`)
@@ -60,6 +62,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/tree` — render a visual pan/zoom DAG of recent sessions and forks from SQLite (click any node to switch to that session)
 - `/sessions [bar]` — open the unified `Cmd+K` session & command switcher (or toggle the hidden sidebar with `/sessions bar`)
 - `/find` — open Find-in-Session bar (`Cmd+Shift+F`) to highlight and jump between matching blocks in the active conversation
+- `/history [clear]` — search what you typed before (same as `Ctrl+R`), or erase it all; sessions are kept
 - `/queue <prompt>` — queue a follow-up prompt to run automatically after the current streaming turn finishes (also click `Queue` next to `Stop`)
 - `/skills` — discover `SKILL.md` skills across `~/.{fly,claude,codex,opencode,agents}/skills/` and `<project>/.{fly,claude,codex,opencode,agents}/skills/`
 - `/plan [clear]` — view or clear the persistent per-session SQLite task checklist (`plan_items`)
@@ -69,7 +72,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/logs` (or `/debug`) — open the live right slide-out Debug Logs drawer (level filters, copy, clear; also under **View → Debug Logs**)
 - `/mcp [resources|read <server> <uri>|prompts|reload]` — list connected MCP (JSON-RPC 2.0 over stdio) servers & tools, inspect resources/prompts, or reload configured `[mcp]` servers (also editable in `/config`)
 - `/trust [allow|deny]` — view or set SQLite project trust decision for the active workspace
-- `/delete-session` — delete the current session from SQLite and switch to the latest remaining one
+- `/delete-session` — delete the current session and switch to the latest remaining one (`Undo` is offered for 10 seconds)
 - `/split` (or `/2x2`) — toggle the 2x2 split-session workspace (right-click sidebar sessions to Rename, Fork, or Delete)
 - `/thinking <level>` — change thinking level
 - `/widget`, `/chart`, `/viz`, `/charts`, `/graph`, `/table` — insert interactive visual blocks (`As Chart` converts tables to native charts; `Bar`/`Line` toggles chart mode)
@@ -77,7 +80,14 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 
 ## Keyboard Shortcuts (GUI)
 
-- `Cmd+K` — open Command Palette
+- `Cmd+K` — open the palette: fuzzy search over commands and sessions, with shortcuts shown (`Up`/`Down`, `Enter`, `Esc`)
+- `Cmd+B` — show or hide the sidebar
+- `Ctrl+C` — stop what is running; when nothing is, clear the line (it stays in history)
+- `Ctrl+R` — search input history, this folder first (kept across launches; start a line with a space to leave it out)
+- `Page Up` / `Page Down` — scroll the conversation
+- `Cmd+=` / `Cmd+-` / `Cmd+0` — larger, smaller or normal text (saved)
+- `Cmd+Enter` / `Ctrl+Enter` — allow the tool request on screen (`Esc` denies it; plain `Enter` does nothing)
+- When a prompt looks like it contains a password or key, fly asks before sending it: `Cmd+Enter` / `Ctrl+Enter` sends it anyway, `Esc` goes back to editing, plain `Enter` does nothing
 - `Cmd+1`–`Cmd+4` — switch to 2x2 session pane 1–4 (opens 2x2 grid if single view)
 - `Cmd+Shift+Enter` — maximize / restore the active 2x2 session pane (preserves all 4 panes)
 - `Cmd+F` — open sidebar and focus SQLite FTS5 search
@@ -91,7 +101,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `Cmd+Up` / `Cmd+Down` — start / end of buffer
 - `Option+Left` / `Option+Right` — previous / next word boundary
 - `Ctrl+B` / `Ctrl+F` — previous / next grapheme cluster (Indic-safe)
-- `Up` / `Down` / `Ctrl+P` / `Ctrl+N` — vertical wrapped-line movement or prompt history
+- `Up` / `Down` / `Ctrl+P` / `Ctrl+N` — vertical wrapped-line movement or prompt history (your unsent draft is kept at the end)
 - `Ctrl+K` — kill to end of line
 - `Ctrl+U` / `Cmd+Backspace` — kill to start of line
 - `Ctrl+W` / `Option+Backspace` — delete previous word
@@ -105,14 +115,19 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 
 ## Interactions
 
+- **First-run setup:** An empty session shows three setup cards (choose a folder, connect and test a model, choose how much fly can do alone) until the first reply works, plus **Explain this repo** and **Review my changes**.
+- **Approvals:** In `ask` mode the request shows the full command, file or diff and the folder it runs in. Scroll to read all of it.
+- **Undo:** Deleting a session, rewinding files and reverting a hunk offer `Undo` for 10 seconds.
+- **Following the reply:** The stream follows new output only while you are at the bottom. Scroll up to read, then click **Jump to latest**.
+- **Top bar:** `Changes`, `Split`, and a `...` menu with the palette, pinned item, favorites, tour and settings.
 - **Clickable URLs & file paths:** `http://`, `https://`, `file://`, Markdown `[label](url)` links, inline code pills, and existing local paths (`~/`, `/abs/`, relative) open via `SDL_OpenURL()` on click (drag-select still works without opening).
 - **Drag-and-drop:** Drop `.png`/`.jpg`/`.jpeg`/`.bmp`/`.gif`/`.tga` images (decoded via `stb_image`, persisted in SQLite `blobs`), `.svg` files (rendered via NanoSVG), `.docx`/`.xlsx`/`.pptx`/`.zip` archives (text/listing extracted via `miniz`), or any other file (inserts its path into the prompt).
 - **Clipboard image paste:** Pressing `Cmd+V` inside the prompt box decodes PNG/JPEG/BMP/GIF clipboard images into SQLite `blobs` and renders them inline.
 - **Right-click block menu:** Right-click any stream block for **Copy text**, **Save As...**, **Favorite / Unfavorite**, **Pin to drawer**, **Render as chart** (for tables), **Fork from here**, or **Delete block**.
-- **Bottom status bar:** Shows clickable workspace `cwd` and live `git:<branch>*` on the left; clickable model picker, thinking level, `ctx` / cost stats, and live status/streaming `tok/s` on the right.
-- **Resizable panes & native cursors:** Drag the right edge of the Sidebar or left edge of the Artifact Drawer to resize; cursors switch automatically between arrow, I-beam, hand, and resize arrows.
+- **Bottom status bar:** Shows clickable workspace `cwd` and git branch on the left; clickable model picker, tool mode, thinking level, context / cost stats, and live status/streaming `tok/s` on the right.
+- **Resizable panes & native cursors:** Drag the handle between two panes to resize them: the sidebar, the drawer, and the columns and rows of the split view. Double-click a divider for its default size. Sizes are kept in `~/.fly/pane_sizes.toml`; cursors switch automatically between arrow, I-beam, hand, and resize arrows.
 - **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit`, `Regen`, and `Rewind` on user prompt blocks branch non-destructively strictly before that turn in SQLite (`Rewind` also restores workspace files from the turn's shadow-git snapshot and saves a safety checkpoint first); `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
-- **Paginated sidebar & cwd filter:** Initially loads 50 SQLite sessions with `Load N more` pagination and an `All` / `This cwd` filter toggle; FTS5 search queries the full database.
+- **Paginated sidebar & cwd filter:** Initially loads 50 SQLite sessions with `Load N more` pagination and an `All` / `This folder` filter toggle; FTS5 search queries the full database.
 - **Per-session pins:** Each session stores its own pinned `cwd`, `model_provider`, `model_id`, and `thinking_level` in SQLite (restored on switch and honored independently per pane in `2x2` mode).
 - **Favorites:** Click `Fav` on any text-bearing block header to star/unstar it into SQLite `favorites`.
 - **Save As:** Click `Save As` on any block header (or right-click → **Save As...**) to export via the native macOS save dialog (`.svg` for SVG/charts, `.csv` for tables, `.json` for widgets/JSON, `.patch` for diffs, auto-detected source extensions, or `.md`).

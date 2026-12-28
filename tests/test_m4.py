@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 def make_sse_server(responses: list[bytes]):
-    state = {"idx": 0}
+    state = {"idx": 0, "bodies": []}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A002
@@ -22,7 +22,7 @@ def make_sse_server(responses: list[bytes]):
 
         def do_POST(self) -> None:  # noqa: N802
             cl = int(self.headers.get("Content-Length", "0"))
-            _ = self.rfile.read(cl)
+            state["bodies"].append(self.rfile.read(cl).decode("utf-8"))
             idx = state["idx"]
             state["idx"] += 1
             body = responses[idx] if idx < len(responses) else responses[-1]
@@ -35,7 +35,7 @@ def make_sse_server(responses: list[bytes]):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
-    return srv, th
+    return srv, state
 
 
 def ant_text_sse(text: str) -> bytes:
@@ -70,7 +70,7 @@ def main() -> int:
         db_path = tmp / "fly.db"
         target_file = tmp / "written.txt"
 
-        srv, _ = make_sse_server([
+        srv, state = make_sse_server([
             # Test 1: --print
             ant_text_sse("hello from fly print"),
             # Test 2: --mode json (tool call write + final text with U+2028)
@@ -96,7 +96,7 @@ def main() -> int:
 
             print("[M4] 2. --mode json (delta-only updates, tool exec, U+2028, agent_settled)")
             p2 = subprocess.run(
-                [str(fly_bin), "--mode", "json", "--provider", "anthropic", "--db", str(db_path), "--name", "M4 Session", "--base-url", base_url, "--api-key", "k", "write file"],
+                [str(fly_bin), "--mode", "json", "--provider", "anthropic", "--db", str(db_path), "--name", "M4 Session", "--base-url", base_url, "--api-key", "k", "write file, the password is hunter2"],
                 capture_output=True, check=True, env=env,
             )
             assert target_file.read_text(encoding="utf-8") == "created-by-json-mode"
@@ -134,6 +134,11 @@ def main() -> int:
             assert any(r.get("type") == "response" and r.get("command") == "parse" and not r.get("success") for r in rpc_recs)
             assert by_id["4"]["success"] and by_id["4"]["data"]["disposition"] == "started"
             assert any(r.get("type") == "agent_settled" for r in rpc_recs)
+
+            # The provider gets what was typed; the saved session, and so a resumed one, does not hold the secret.
+            assert "hunter2" in state["bodies"][1]
+            assert "hunter2" not in state["bodies"][-1] and "the password is [redacted]" in state["bodies"][-1]
+            assert not any(b"hunter2" in f.read_bytes() for f in tmp.glob("fly.db*"))
 
             print("[M4] 4. SQLite FTS5 search & JSONL export CLI")
             ps = subprocess.run(

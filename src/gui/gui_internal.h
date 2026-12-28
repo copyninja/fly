@@ -93,6 +93,10 @@ typedef enum : uint8_t {
     UI_EV_SESSION_TITLE,
     UI_EV_APPROVAL_REQ,
     UI_EV_QUAD_TEXT,
+    UI_EV_QUAD_TOOL_START,
+    UI_EV_QUAD_TOOL_END,
+    UI_EV_COMPACT_DONE,
+    UI_EV_SHELL_DONE,
     UI_EV_QUAD_DONE,
     UI_EV_MODELS_DONE,
     UI_EV_CHANGES_DONE,
@@ -108,6 +112,7 @@ typedef struct ui_ev {
     ui_ev_kind_t kind;
     bool         is_error;
     char         name[128];
+    char         id[64];   /* tool call id */
     char        *text;
 } ui_ev_t;
 
@@ -122,6 +127,10 @@ typedef struct ui_ev_queue {
 /* ------------------------------------------------------------------------- */
 /* Workspace state.                                                          */
 /* ------------------------------------------------------------------------- */
+
+#define FLY_COMPOSER_MAX (64u * 1024u)
+#define FLY_PALETTE_MAX  128
+#define FLY_PALETTE_ROWS 10
 
 typedef enum : uint8_t {
     FOCUS_COMPOSER = 0,
@@ -141,8 +150,14 @@ typedef enum : uint8_t {
     FOCUS_FIND,
 } focus_target_t;
 
+typedef struct history_item {
+    char *text;
+    char *dir;  /* folder it was last used in */
+    int   uses;
+} history_item_t;
+
 typedef struct history_vec {
-    char  **items;
+    history_item_t *items; /* oldest first, each text once */
     size_t  count;
     size_t  cap;
     int     cursor;
@@ -170,6 +185,42 @@ typedef struct link_hit {
     char target[1024];
 } link_hit_t;
 
+struct gui_app;
+
+typedef struct approval_ctx {
+    struct gui_app *app;
+    int             slot;
+} approval_ctx_t;
+
+typedef enum : uint8_t {
+    CONFIRM_DROP_WORKTREE = 0,
+    CONFIRM_CLEAN_WORKTREES,
+    CONFIRM_DELETE_PROFILE,
+    CONFIRM_SEND_SECRET, /* plain Enter does not confirm this one */
+} confirm_kind_t;
+
+typedef enum : uint8_t {
+    UNDO_NONE = 0,
+    UNDO_DELETE_SESSION, /* hidden now, deleted from SQLite when the toast expires */
+    UNDO_REWIND,
+    UNDO_HUNK_REVERT,
+} undo_kind_t;
+
+#define FLY_APPROVAL_W      640.0f
+#define FLY_APPROVAL_LINE_H 17.0f
+
+#ifdef __APPLE__
+#define FLY_MOD_LABEL "Cmd"
+#else
+#define FLY_MOD_LABEL "Ctrl"
+#endif
+
+typedef struct gui_theme {
+    Clay_Color bg, sidebar_bg, card, card_hi, user_bg, err_bg;
+    Clay_Color border, accent, accent_bg, green, amber, red, text_hi, text_dim;
+    Clay_Color add_bg, del_bg, hunk_bg; /* diff rows; text on them is green / red / accent */
+} gui_theme_t;
+
 typedef struct gui_app {
     fly_runtime_t        *rt;
     fly_text_engine_t     te;
@@ -186,7 +237,6 @@ typedef struct gui_app {
     char                 *pending_prompt;
     uint32_t              active_prose_id;
     uint32_t              active_think_id;
-    uint32_t              active_tool_id;
     char                  status_msg[160];
 
     /* Background LLM session title summarization */
@@ -196,10 +246,6 @@ typedef struct gui_app {
     bool                  title_cancel_init;
     char                  title_requested_sid[64];
 
-    /* Pending edit tool capture (for actionable unified diffs) */
-    char                  pending_edit_path[512];
-    char                 *pending_edit_old;
-    char                 *pending_edit_new;
 
     /* Sidebar: SQLite sessions & FTS5 search (lazy paginated loading) */
     bool                  show_sidebar;
@@ -215,7 +261,8 @@ typedef struct gui_app {
     size_t                search_caret;
 
     /* Composer (Indic-safe grapheme cluster caret + IME) */
-    char                  input_buf[4096];
+    char                  input_buf[FLY_COMPOSER_MAX];
+    char                 *draft_stash;     /* unsent text put aside while browsing history */
     size_t                input_len;
     size_t                input_caret;
     float                 composer_scroll_y;
@@ -227,12 +274,15 @@ typedef struct gui_app {
     bool                  input_sel_active;
     size_t                input_sel_anchor;
     focus_target_t        input_sel_focus;
-    char                  kill_buf[4096];
+    char                  kill_buf[FLY_COMPOSER_MAX];
     size_t                kill_len;
 
     /* Scroll / layout / UI */
     float                 stream_scroll_y;
-    bool                  auto_scroll;
+    bool                  auto_scroll;     /* one-shot: jump to the bottom on the next frame */
+    bool                  stream_follow;   /* the reader is at the bottom, so new output keeps scrolling */
+    float                 stream_view_w, stream_view_h;
+    bool                  pane_follow[4];
     scrollbar_info_t      scrollbars[3]; /* 0=Stream, 1=Sidebar, 2=ArtifactDrawer */
     int                   drag_scroll_idx;
     float                 drag_scroll_grab_y;
@@ -337,7 +387,7 @@ typedef struct gui_app {
     size_t                pending_models_count;
     char                  pending_models_msg[128];
     /* True tree-branch Edit target (forks strictly before this user text on submit) */
-    char                  edit_fork_text[4096];
+    char                  edit_fork_text[FLY_COMPOSER_MAX];
 
     /* G4: Cmd+K Command Palette */
     bool                  show_palette;
@@ -345,13 +395,27 @@ typedef struct gui_app {
     size_t                palette_len;
     size_t                palette_caret;
     int                   palette_sel;
+    int                   palette_top;       /* first visible row */
+    char                  palette_recent[4][128];
+
+    /* /compact runs on the main worker; the context numbers are cached because it rewrites the messages. */
+    bool                  compacting;
+    bool                  shell_running;   /* a `!cmd` is using the main worker */
+    char                 *shell_cmd;
+    int64_t               shell_hist_id;   /* 0 = this command is not in saved history */
+    char                  shell_cwd[1024];
+    float                 zoom;            /* text size; win_w/win_h/dpi already include it */
+    size_t                ctx_msgs_len;    /* what ctx_tokens was computed from */
+    const void           *ctx_msgs;
+    char                 *compact_focus;
+    fly_context_stats_t   ctx_stats;
+    uint64_t              ctx_tokens;
 
     /* Slash command autocomplete popup (triggered by leading '/' in ComposerBox) */
     int                   slash_sel;
     bool                  slash_dismissed;
 
     /* #1 UX: Settings / Auth modal (/config) + selected block for Cmd+C */
-    bool                  show_config;
     int                   cfg_provider_idx;
     char                  cfg_name[64];
     size_t                cfg_name_len;
@@ -396,11 +460,13 @@ typedef struct gui_app {
     SDL_Cursor            *cur_ibeam;
     SDL_Cursor            *cur_hand;
     SDL_Cursor            *cur_ew;
+    SDL_Cursor            *cur_ns;
     SDL_Cursor            *cur_active;
     float                  sidebar_w;
     float                  drawer_w;
+    float                  split_x, split_y; /* share of the first column / row in the split view */
     bool                   drawer_max;
-    int                    drag_split_idx; /* -1=none, 0=sidebar, 1=drawer */
+    int                    drag_split_idx; /* -1=none, 0=sidebar, 1=drawer, 2=split columns, 3=split rows */
     int                    hover_split_idx;
     bool                   show_ctx_menu;
     uint32_t               ctx_block_id;
@@ -431,6 +497,7 @@ typedef struct gui_app {
         bool               active;
         bool               running;
         bool               abort_req;
+        uint8_t            tool_mode;
         char               session_id[64];
         char               db_path[1024];
         char               cwd[1024];
@@ -467,22 +534,59 @@ typedef struct gui_app {
     pthread_mutex_t        approval_mu;
     pthread_cond_t         approval_cv;
     bool                   approval_sync_init;
-    bool                   show_approval;
+    /* One request at a time across the main agent (slot -1) and panes 0-3; guarded by approval_mu. */
+    bool                   approval_busy;
+    bool                   approval_closing;
+    bool                   approval_abort[5]; /* [slot + 1]: that agent was stopped */
     bool                   approval_decided;
     bool                   approval_allow;
+    int                    approval_slot;
     char                   approval_tool[64];
-    char                   approval_args[512];
+    char                   approval_cwd[1024];
+    char                  *approval_text;     /* full command / file content / diff */
+    approval_ctx_t         approval_ctx[5];
+    /* UI thread only */
+    bool                   show_approval;
+    fly_wrapped_line_t    *approval_lines;
+    size_t                 approval_line_count;
+    bool                   main_stopped;
+    bool                   submit_rejected;   /* last submit_prompt() did not take the text: keep it in the composer */
+
+    /* Confirmation for actions that cannot be undone */
+    bool                   show_confirm;
+    confirm_kind_t         confirm_kind;
+    int                    confirm_slot;
+    char                   confirm_arg[64];
+    char                   confirm_title[96];
+    char                   confirm_body[400];
+    char                   confirm_ok[32];
+    bool                   confirm_queue; /* CONFIRM_SEND_SECRET came from the Queue button */
+
+    /* Undo toast */
+    struct {
+        undo_kind_t        kind;
+        uint64_t           until_ms;
+        char               msg[128];
+        char               sid[64];
+        char               path[1600];        /* rewind: folder, hunk: file */
+        char               tree[64];
+        char              *diff;
+        size_t             diff_len;
+        int                hunk;
+    } undo;
     int                    file_pop_sel;
     bool                   file_pop_dismissed;
     gui_find_state_t       find;
+    gui_theme_t            th;                /* set at the start of every build_ui */
+    bool                   mode_chosen;       /* a tool mode was picked now or in an earlier run */
+    char                   model_tested[800]; /* "model|url" of the last model test */
+    bool                   show_more;         /* top bar overflow menu */
 } gui_app_t;
 
 
 
-typedef struct gui_theme {
-    Clay_Color bg, sidebar_bg, card, card_hi, user_bg, err_bg;
-    Clay_Color border, accent, accent_bg, green, amber, red, text_hi, text_dim;
-} gui_theme_t;
+
+#define FLY_SLASH_MAX 128
 
 typedef struct slash_item {
     char cmd[64];
@@ -511,6 +615,27 @@ extern const char   *k_kannada_sample;
 extern const char   *k_devanagari_sample;
 extern const char   *k_sample_diff;
 
+/* Settings is the right drawer in mode 3; there is no separate "open" flag to get out of sync. */
+static inline bool settings_open(const gui_app_t *app) {
+    return app->show_drawer && app->drawer_mode == 3;
+}
+
+static inline bool focus_is_settings(const gui_app_t *app) {
+    return settings_open(app) && app->focus >= FOCUS_CFG_MODEL && app->focus <= FOCUS_CFG_MCP;
+}
+
+/* The pane whose agent Stop / Esc / Enter should act on, or -1. */
+static inline int active_live_pane(const gui_app_t *app) {
+    int s = app->grid_active;
+    if (s < 0 || s >= 4 || !app->qworkers[s].running) return -1;
+    if (!app->grid_2x2 && (!app->rt || strcmp(app->qworkers[s].session_id, app->rt->session.id) != 0)) return -1;
+    return s;
+}
+
+static inline bool active_agent_running(const gui_app_t *app) {
+    return app->is_streaming || active_live_pane(app) >= 0;
+}
+
 void draw_custom_viz(fly_gpu_t *gpu, fly_text_engine_t *te,
                      Clay_BoundingBox bb, void *custom_data);
 
@@ -522,6 +647,8 @@ void emit_widget_node(gui_app_t *app, uint32_t blk_id, fly_widget_node_t *wn, fl
 
 int  collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t *out, int max_items);
 int  collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items);
+int  palette_score(const char *text, const char *query);
+void fly_gui_frame_bench(fly_text_engine_t *te);
 int  collect_model_pick_items(const gui_app_t *app, model_pick_item_t *out, int max_items);
 int  collect_cfg_model_matches(const gui_app_t *app, const char *q, char out[][256], int max_items);
 int  collect_at_files(const gui_app_t *app, const char *query, char out[][128], int max_items);

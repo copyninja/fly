@@ -185,6 +185,9 @@ int fly_gui_bench(void) {
         fly_clay_destroy(&clay);
     }
 
+    /* 9. The real interface, one key press per frame */
+    fly_gui_frame_bench(&te);
+
     fly_text_destroy(&te);
     return 0;
 }

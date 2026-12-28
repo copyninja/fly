@@ -245,9 +245,10 @@ static void test_builtin_tools(void) {
     CHECK(res.is_error && strstr(res.content[0].as.text.text, "code 7") != nullptr);
     fly_tool_result_free(&res);
 
-    /* bash timeout kills process group */
-    CHECK(run_tool_helper(&tb, "{\"command\":\"sleep 10\",\"timeout\":0.15}", &res) == FLY_OK);
+    /* bash timeout kills process group, and keeps what was printed */
+    CHECK(run_tool_helper(&tb, "{\"command\":\"echo partial; sleep 10\",\"timeout\":0.15}", &res) == FLY_OK);
     CHECK(res.is_error && strstr(res.content[0].as.text.text, "timed out") != nullptr);
+    CHECK(strstr(res.content[0].as.text.text, "partial") != nullptr);
     fly_tool_result_free(&res);
 
     fly_mutation_queue_destroy(mq);
@@ -257,9 +258,89 @@ static void test_builtin_tools(void) {
     (void)system(rm_cmd);
 }
 
+static void test_input_history(void) {
+    static const char *const hide[][2] = { /* line, the part that must not be stored */
+        { "!curl -H 'Authorization: Bearer abc123def456' https://x.io", "abc123def456" },
+        { "!curl -u bob:hunter2 https://x.io", "hunter2" },
+        { "!export DB_PASSWORD=correcthorse && make", "correcthorse" },
+        { "!mysql --password hunter --host db", "hunter" },
+        { "!psql postgres://bob:s3cr3tpw@db/app", "s3cr3tpw" },
+        { "!git clone https://0123456789abcdef0123@git.io/r", "0123456789abcdef0123" },
+        { "post {\"api_key\": \"plain words here\"} to it", "plain words here" },
+        { "!curl -d \"{\\\"password\\\":\\\"two words\\\"}\" x", "two words" },
+        { "Password: opensesame", "opensesame" },
+        { "the password is hunter2, try it", "hunter2" },
+        { "use ghp_abcdefghij0123456789ABCD for it", "abcdefghij0123456789" },
+        { "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", "c2lnbmF0dXJl" },
+        { "try qX7vB2nLp9RtY4wKz8MdF3hJc6SgA5eU now", "qX7vB2nLp9" },
+        { "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY----- ok", "MIIabc" },
+        { "-----BEGIN PRIVATE KEY-----\nMIIcut off", "MIIcut" },
+        { "saved in fly: zebra-lamp-orbit", "zebra-lamp-orbit" },
+        { "from the environment: violet-anchor", "violet-anchor" },
+    };
+    static const char *const keep[] = { /* stored unchanged */
+        "!make test", "!git show 27092cd1f0e4b5a69788796a5b4c3d2e1f00112a", "!export TOKEN=$GITHUB_TOKEN",
+        "fix the token: it expires too early", "why is the password field empty?", "max_tokens=4096",
+        "if (token == null) return;", "ಕನ್ನಡ ಕ್ಷ", "the primary_key=id column", "see https://user@host.io/a?b=c",
+        "explain src/modules/tools/guardrails.c and fly_store_history_add", "!echo \\", "npm_config_registry_override",
+    };
+    fly_store_t *store = nullptr;
+    CHECK(fly_store_open(":memory:", &store) == FLY_OK);
+    CHECK(fly_store_auth_set(store, "p", "api_key", "zebra-lamp-orbit") == FLY_OK);
+    (void)setenv("FLY_TEST_TOKEN", "violet-anchor", 1);
+
+    fly_history_record_t *rows = nullptr;
+    size_t n = 0;
+    size_t nh = sizeof(hide) / sizeof(hide[0]), nk = sizeof(keep) / sizeof(keep[0]);
+    for (size_t i = 0; i < nh; i++) CHECK(fly_store_history_add(store, 1, "s", "/r", "prompt", hide[i][0], nullptr) == FLY_OK);
+    for (size_t i = 0; i < nk; i++) CHECK(fly_store_history_add(store, 1, "s", "/r", "prompt", keep[i], nullptr) == FLY_OK);
+    CHECK(fly_store_history_list(store, 100, &rows, &n) == FLY_OK && n == nh + nk);
+    for (size_t i = 0; i < nh && n == nh + nk; i++) {
+        bool ok = strstr(rows[i].text, hide[i][1]) == nullptr && strstr(rows[i].text, "[redacted]") != nullptr;
+        if (!ok) fprintf(stderr, "leaked: %s\n", rows[i].text);
+        CHECK(ok);
+        char *again = fly_store_redact(store, rows[i].text);
+        if (again == nullptr || strcmp(again, rows[i].text) != 0) fprintf(stderr, "changed twice: %s\n", again ? again : "");
+        CHECK(again != nullptr && strcmp(again, rows[i].text) == 0);
+        free(again);
+    }
+    for (size_t i = 0; i < nk && n == nh + nk; i++) {
+        if (strcmp(rows[nh + i].text, keep[i]) != 0) fprintf(stderr, "over-redacted: %s\n", rows[nh + i].text);
+        CHECK(strcmp(rows[nh + i].text, keep[i]) == 0);
+    }
+    if (n > 2) CHECK(strcmp(rows[2].text, "!export DB_PASSWORD=[redacted] && make") == 0);
+    fly_history_record_array_free(rows, n);
+
+    /* Rewinding finds the prompt on screen even though the saved copy is filtered. */
+    fly_session_record_t sess = {};
+    CHECK(fly_store_session_create(store, "/r", "rw", nullptr, &sess) == FLY_OK);
+    fly_entry_record_t e = { .kind = FLY_ENTRY_MESSAGE, .role = FLY_ROLE_USER, .ts_ms = 1 };
+    snprintf(e.session_id, sizeof(e.session_id), "rw");
+    e.text_body = fly_store_redact(store, "the password is hunter2");
+    CHECK(fly_store_entry_append(store, &e) == FLY_OK);
+    CHECK(fly_store_checkpoint_set(store, "rw", e.id, "/r", "tree1") == FLY_OK);
+    char eid[64], ecwd[64], tree[64];
+    CHECK(fly_store_checkpoint_find_by_text(store, "rw", "the password is hunter2", eid, ecwd, sizeof(ecwd), tree) == FLY_OK && strcmp(tree, "tree1") == 0);
+    CHECK(fly_store_checkpoint_find_by_text(store, "rw", e.text_body, eid, ecwd, sizeof(ecwd), tree) == FLY_OK);
+    CHECK(fly_store_checkpoint_find_by_text(store, "rw", "something else", eid, ecwd, sizeof(ecwd), tree) == FLY_ERR_NOT_FOUND);
+    fly_entry_record_free(&e);
+
+    CHECK(fly_store_history_clear(store) == FLY_OK);
+    int64_t id = 0;
+    CHECK(fly_store_history_add(store, 1, "s", "/a", "shell", "!ls", nullptr) == FLY_OK);
+    CHECK(fly_store_history_add(store, 2, nullptr, "/a", "shell", "!pwd", nullptr) == FLY_OK);
+    CHECK(fly_store_history_add(store, 3, "s", "/b", "shell", "!ls", &id) == FLY_OK && id > 0);
+    CHECK(fly_store_history_finish(store, id, true, 12) == FLY_OK);
+    CHECK(fly_store_history_list(store, 100, &rows, &n) == FLY_OK && n == 2);
+    if (n == 2) CHECK(strcmp(rows[0].text, "!pwd") == 0 && rows[1].uses == 2 && strcmp(rows[1].cwd, "/b") == 0);
+    fly_history_record_array_free(rows, n);
+    fly_store_close(store);
+}
+
 int main(void) {
     test_toml();
     test_sqlite_store_tree_compaction_fts_blobs();
+    test_input_history();
     test_truncation_prompt_and_compaction();
     test_builtin_tools();
 

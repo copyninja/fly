@@ -52,6 +52,8 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
     bool aborted = false;
     bool timed_out = false;
     bool eof = false;
+    uint64_t shown_at = 0;
+    size_t shown_len = 0;
 
     while (!eof) {
         struct pollfd pfds[2];
@@ -86,6 +88,20 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
             }
             if (n == 0) eof = true;
         }
+        /* Live output: the last 8 KB, at most ten times a second. */
+        now = fly_monotonic_ms();
+        if (ctx->on_update != nullptr && !eof && output.len > shown_len && now - shown_at >= 100u) {
+            size_t from = output.len > 8192u ? output.len - 8192u : 0;
+            if (from > 0) {
+                const char *nl = memchr(output.data + from, '\n', output.len - from);
+                if (nl != nullptr) from = (size_t)(nl + 1 - output.data);
+            }
+            fly_tool_result_t part = {};
+            if (fly_tool_result_set_text(&part, output.data + from, false) == FLY_OK) ctx->on_update(&part, ctx->update_ctx);
+            fly_tool_result_free(&part);
+            shown_at = now;
+            shown_len = output.len;
+        }
     }
 
     if (aborted || timed_out) {
@@ -99,9 +115,24 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
             (void)kill(-pid, SIGKILL);
             (void)waitpid(pid, &st, 0);
         }
+        /* Keep what it printed, including anything written while shutting down. */
+        char rest[4096];
+        ssize_t rn;
+        while (output.len < 4u * 1024u * 1024u && (rn = read(out_pipe[0], rest, sizeof(rest))) > 0) {
+            (void)fly_buf_append(&output, rest, (size_t)rn);
+        }
         close(out_pipe[0]);
+        fly_trunc_result_t kept;
+        (void)fly_truncate_tail(output.data != nullptr ? output.data : "", output.len, FLY_DEFAULT_MAX_LINES, FLY_DEFAULT_MAX_BYTES, &kept);
         fly_buf_free(&output);
-        return fly_tool_result_set_text(out, aborted ? "Command aborted" : "Command timed out", true);
+        fly_buf_t msg;
+        fly_buf_init(&msg);
+        (void)fly_buf_append_fmt(&msg, "%s%s%s", kept.content != nullptr ? kept.content : "",
+                                 kept.content != nullptr && kept.content[0] != '\0' ? "\n\n" : "", aborted ? "Command aborted" : "Command timed out");
+        fly_status_t kst = fly_tool_result_set_text(out, msg.data != nullptr ? msg.data : "Command stopped", true);
+        fly_buf_free(&msg);
+        fly_trunc_result_free(&kept);
+        return kst;
     }
 
     close(out_pipe[0]);

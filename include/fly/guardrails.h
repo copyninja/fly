@@ -28,6 +28,12 @@ bool fly_guardrails_check_tool(
 /* Redact common API-key/token shapes in-place (returns number of redactions). */
 size_t fly_guardrails_redact_secrets(char *buf, size_t len);
 
+/*
+ * Stricter copy for text the user typed: also hides named values (password=...), auth headers, URL logins, private keys,
+ * long random strings, secrets in the environment, and `known` values. Prefers hiding too much. Returns a heap string, or nullptr when out of memory (then do not store the line).
+ */
+char *fly_guardrails_redact_line(const char *text, char *const *known, size_t known_len);
+
 /* Human-readable summary of active guardrail rules. */
 void fly_guardrails_describe(const fly_toml_doc_t *cfg, fly_buf_t *out);
 

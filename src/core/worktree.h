@@ -21,7 +21,16 @@
 
 [[nodiscard]] fly_status_t fly_worktree_diff(const char *wt_path, fly_buf_t *out);
 
-/* Apply uncommitted tracked diff (or merge branch commits) from a worktree into repo_cwd. */
+/* What removing the worktree would lose: uncommitted files (tracked + new) and commits not in repo_cwd's HEAD. */
+[[nodiscard]] fly_status_t fly_worktree_pending(
+    const char *repo_cwd,
+    const char *wt_path,
+    const char *branch,
+    size_t     *out_files,
+    size_t     *out_commits
+);
+
+/* Merge branch commits, then apply uncommitted changes (including new files), from a worktree into repo_cwd. */
 [[nodiscard]] fly_status_t fly_worktree_apply(
     const char *repo_cwd,
     const char *wt_path,

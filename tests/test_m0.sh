@@ -4,6 +4,7 @@ set -eu
 FLY_BIN="${1:-build/fly}"
 GEN_BIN="${2:-build/gen_manifest}"
 BUILD_DIR="${3:-build}"
+MOD_COUNT="$(grep -c '^[a-z]' fly.modules)"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -29,10 +30,10 @@ printf '%s\n' "$MODS_JSON" | grep -q '"manifest_sha256":"[0-9a-f]\{64\}"'
 echo "[M0] 3. --build-info (text & json)"
 INFO_TXT="$("$FLY_BIN" --build-info)"
 printf '%s\n' "$INFO_TXT" | grep -q "compiler:"
-printf '%s\n' "$INFO_TXT" | grep -q "module_count:    12"
+printf '%s\n' "$INFO_TXT" | grep -q "module_count:    $MOD_COUNT\$"
 
 INFO_JSON="$("$FLY_BIN" --build-info --json)"
-printf '%s\n' "$INFO_JSON" | grep -q '"module_count":12'
+printf '%s\n' "$INFO_JSON" | grep -q "\"module_count\":$MOD_COUNT,"
 
 echo "[M0] 4. gen_manifest rejects duplicate symbols & missing files"
 cat > "$TMP_DIR/dup.modules" <<'EOF'
@@ -59,13 +60,13 @@ if "$FLY_BIN" rebuild --source-dir "$TMP_DIR/nope" >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "[M0] 6. real atomic rebuild adding ext/example_hello.c"
+echo "[M0] 6. real atomic rebuild adding ext/guard_rm.c"
 cp fly.modules "$TMP_DIR/custom.modules"
-printf '\nexample_hello ext/example_hello.c\n' >> "$TMP_DIR/custom.modules"
+printf '\nguard_rm ext/guard_rm.c\n' >> "$TMP_DIR/custom.modules"
 OUT_BIN="$TMP_DIR/fly_custom"
 "$FLY_BIN" rebuild --manifest "$TMP_DIR/custom.modules" --out "$OUT_BIN"
-"$OUT_BIN" --list-modules | grep -q "example-hello"
-"$OUT_BIN" --build-info | grep -q "module_count:    13"
+"$OUT_BIN" --list-modules | grep -q "guard-rm"
+"$OUT_BIN" --build-info | grep -q "module_count:    $((MOD_COUNT + 1))\$"
 
 # Restore default generated manifest files in BUILD_DIR after custom rebuild test.
 "$GEN_BIN" \

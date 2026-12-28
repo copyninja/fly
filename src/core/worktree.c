@@ -197,6 +197,74 @@ fly_status_t fly_worktree_diff(const char *wt_path, fly_buf_t *out) {
     return FLY_OK;
 }
 
+/* Repo root for `cwd`: `git apply` silently skips files outside the directory it runs in. */
+static bool repo_root_of(const char *cwd, fly_buf_t *out, char *err_buf, size_t err_cap) {
+    char *const argv[] = { "git", "-C", (char *)cwd, "rev-parse", "--show-toplevel", nullptr };
+    if (wt_run_git(argv, out, err_buf, err_cap) != 0 || out->len == 0) return false;
+    trim_nl(out);
+    return true;
+}
+
+fly_status_t fly_worktree_pending(
+    const char *repo_cwd,
+    const char *wt_path,
+    const char *branch,
+    size_t     *out_files,
+    size_t     *out_commits
+) {
+    if (!repo_cwd || !wt_path || !wt_path[0] || !out_files || !out_commits) return FLY_ERR_INVALID_ARG;
+    *out_files = 0;
+    *out_commits = 0;
+    fly_buf_t b;
+    fly_buf_init(&b);
+    char *const st_argv[] = { "git", "-C", (char *)wt_path, "status", "--porcelain", "-uall", nullptr };
+    bool ok = (wt_run_git(st_argv, &b, nullptr, 0) == 0);
+    for (size_t i = 0; ok && i < b.len; i++) {
+        if (b.data[i] == '\n') (*out_files)++;
+    }
+    fly_buf_free(&b);
+    if (ok && branch && branch[0]) {
+        char range[128];
+        snprintf(range, sizeof(range), "HEAD..%s", branch);
+        fly_buf_init(&b);
+        char *const rl_argv[] = { "git", "-C", (char *)repo_cwd, "rev-list", "--count", range, nullptr };
+        ok = (wt_run_git(rl_argv, &b, nullptr, 0) == 0 && b.len > 0);
+        if (ok) *out_commits = (size_t)strtoull(b.data, nullptr, 10);
+        fly_buf_free(&b);
+    }
+    return ok ? FLY_OK : FLY_ERR_IO;
+}
+
+static fly_status_t merge_branch(const char *root, const char *branch, char *err_buf, size_t err_cap) {
+    /* Refuse during the user's own merge: the --abort below would throw it away. */
+    char *const mh_argv[] = { "git", "-C", (char *)root, "rev-parse", "-q", "--verify", "MERGE_HEAD", nullptr };
+    if (wt_run_git(mh_argv, nullptr, nullptr, 0) == 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "a merge is already in progress in this repo");
+        return FLY_ERR_IO;
+    }
+    char *const m_argv[] = { "git", "-C", (char *)root, "merge", "--no-edit", (char *)branch, nullptr };
+    if (wt_run_git(m_argv, nullptr, err_buf, err_cap) == 0) return FLY_OK;
+    if (err_buf && err_cap > 0 && err_buf[0] == '\0') snprintf(err_buf, err_cap, "merge conflicts with this repo");
+    char *const ab_argv[] = { "git", "-C", (char *)root, "merge", "--abort", nullptr };
+    (void)wt_run_git(ab_argv, nullptr, nullptr, 0);
+    return FLY_ERR_IO;
+}
+
+static fly_status_t apply_patch(const char *root, const fly_buf_t *patch, char *err_buf, size_t err_cap) {
+    char ppath[] = "/tmp/fly_wt_patch_XXXXXX";
+    int fd = mkstemp(ppath);
+    if (fd < 0) return FLY_ERR_IO;
+    FILE *pf = fdopen(fd, "wb");
+    if (!pf) { close(fd); (void)remove(ppath); return FLY_ERR_IO; }
+    bool wrote = (fwrite(patch->data, 1, patch->len, pf) == patch->len);
+    if (fclose(pf) != 0) wrote = false;
+    /* `git apply` is all-or-nothing, so a failure leaves the repo untouched. */
+    char *const ap_argv[] = { "git", "-C", (char *)root, "apply", ppath, nullptr };
+    bool ok = wrote && wt_run_git(ap_argv, nullptr, err_buf, err_cap) == 0;
+    (void)remove(ppath);
+    return ok ? FLY_OK : FLY_ERR_IO;
+}
+
 fly_status_t fly_worktree_apply(
     const char *repo_cwd,
     const char *wt_path,
@@ -207,46 +275,26 @@ fly_status_t fly_worktree_apply(
     if (!repo_cwd || !repo_cwd[0] || !wt_path || !wt_path[0]) return FLY_ERR_INVALID_ARG;
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
 
-    /* 1. Export any uncommitted diff from the worktree and apply it cleanly onto repo_cwd. */
-    fly_buf_t patch;
+    fly_buf_t root, patch;
+    fly_buf_init(&root);
     fly_buf_init(&patch);
-    char *const d_argv[] = { "git", "-C", (char *)wt_path, "diff", "--binary", "HEAD", nullptr };
-    int drc = wt_run_git(d_argv, &patch, err_buf, err_cap);
-    if (drc == 0 && patch.len > 0) {
-        char ppath[128];
-        snprintf(ppath, sizeof(ppath), "/tmp/fly_wt_patch_%ld.patch", (long)getpid());
-        FILE *pf = fopen(ppath, "wb");
-        if (!pf) {
-            fly_buf_free(&patch);
-            return FLY_ERR_IO;
+    fly_status_t st = repo_root_of(repo_cwd, &root, err_buf, err_cap) ? FLY_OK : FLY_ERR_IO;
+    /* Commits first: the uncommitted patch is relative to the branch tip. */
+    if (st == FLY_OK && branch && branch[0]) st = merge_branch(root.data, branch, err_buf, err_cap);
+    if (st == FLY_OK) {
+        /* Intent-to-add makes new files show up in the diff. */
+        char *const n_argv[] = { "git", "-C", (char *)wt_path, "add", "-N", ".", nullptr };
+        char *const d_argv[] = { "git", "-C", (char *)wt_path, "diff", "--binary", "HEAD", nullptr };
+        if (wt_run_git(n_argv, nullptr, err_buf, err_cap) != 0 ||
+            wt_run_git(d_argv, &patch, err_buf, err_cap) != 0) {
+            st = FLY_ERR_IO;
+        } else if (patch.len > 0) {
+            st = apply_patch(root.data, &patch, err_buf, err_cap);
         }
-        size_t wr = fwrite(patch.data, 1, patch.len, pf);
-        fclose(pf);
-        fly_buf_free(&patch);
-        if (wr != 0) {
-            char *const chk_argv[] = { "git", "-C", (char *)repo_cwd, "apply", "--check", ppath, nullptr };
-            int crc = wt_run_git(chk_argv, nullptr, err_buf, err_cap);
-            if (crc != 0) {
-                (void)remove(ppath);
-                return FLY_ERR_IO;
-            }
-            char *const ap_argv[] = { "git", "-C", (char *)repo_cwd, "apply", ppath, nullptr };
-            int arc = wt_run_git(ap_argv, nullptr, err_buf, err_cap);
-            (void)remove(ppath);
-            return (arc == 0) ? FLY_OK : FLY_ERR_IO;
-        }
-        (void)remove(ppath);
-    } else {
-        fly_buf_free(&patch);
     }
-
-    /* 2. If there are commits on the worktree branch, merge them cleanly with --no-edit. */
-    if (branch && branch[0]) {
-        char *const m_argv[] = { "git", "-C", (char *)repo_cwd, "merge", "--no-edit", (char *)branch, nullptr };
-        int mrc = wt_run_git(m_argv, nullptr, err_buf, err_cap);
-        return (mrc == 0) ? FLY_OK : FLY_ERR_IO;
-    }
-    return FLY_OK;
+    fly_buf_free(&patch);
+    fly_buf_free(&root);
+    return st;
 }
 
 fly_status_t fly_worktree_remove(
@@ -257,11 +305,19 @@ fly_status_t fly_worktree_remove(
     size_t      err_cap
 ) {
     if (!repo_cwd || !wt_path) return FLY_ERR_INVALID_ARG;
-    char *const rm_argv[] = { "git", "-C", (char *)repo_cwd, "worktree", "remove", "--force", (char *)wt_path, nullptr };
-    int rc = wt_run_git(rm_argv, nullptr, err_buf, err_cap);
+    struct stat st;
+    int rc;
+    if (stat(wt_path, &st) != 0 && errno == ENOENT) {
+        char *const pr_argv[] = { "git", "-C", (char *)repo_cwd, "worktree", "prune", nullptr };
+        rc = wt_run_git(pr_argv, nullptr, err_buf, err_cap);
+    } else {
+        char *const rm_argv[] = { "git", "-C", (char *)repo_cwd, "worktree", "remove", "--force", (char *)wt_path, nullptr };
+        rc = wt_run_git(rm_argv, nullptr, err_buf, err_cap);
+    }
+    if (rc != 0) return FLY_ERR_IO;
     if (branch && branch[0]) {
         char *const br_argv[] = { "git", "-C", (char *)repo_cwd, "branch", "-D", (char *)branch, nullptr };
         (void)wt_run_git(br_argv, nullptr, nullptr, 0);
     }
-    return (rc == 0) ? FLY_OK : FLY_ERR_IO;
+    return FLY_OK;
 }

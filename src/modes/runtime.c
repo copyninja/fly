@@ -144,8 +144,14 @@ static fly_status_t rt_before_tool_call(
                 out->reason = fly_heap_strdup("Blocked by readonly mode (switch via /mode auto|ask).");
                 return FLY_OK;
             }
-            if (rt->tool_mode == 1 && !explicitly_allowed && rt->approve_tool_fn != nullptr) {
-                if (!rt->approve_tool_fn(tc->name, aj, rt->approve_tool_ctx)) {
+            if (rt->tool_mode == 1 && !explicitly_allowed) {
+                if (rt->approve_tool_fn == nullptr) {
+                    out->block = true;
+                    out->reason = fly_heap_strdup("Blocked: tool_mode is \"ask\" but nothing here can show an approval prompt "
+                                                  "(use tool_allow, or tool_mode = \"auto\").");
+                    return FLY_OK;
+                }
+                if (!rt->approve_tool_fn(tc->name, aj, rt->cwd, rt->approve_tool_ctx)) {
                     out->block = true;
                     out->reason = fly_heap_strdup("Denied by user.");
                     return FLY_OK;
@@ -217,6 +223,13 @@ static fly_status_t rt_after_tool_call(
     return st;
 }
 
+/* Text the user typed, or a summary of it, as it may be stored. */
+static char *rt_storable(fly_runtime_t *rt, const char *text) {
+    if (!fly_toml_get_bool(&rt->config, "guardrails.redact_secrets", true)) return fly_heap_strdup(text);
+    char *clean = fly_store_redact(rt->store, text);
+    return clean != nullptr ? clean : fly_heap_strdup("[not saved: could not check for secrets]");
+}
+
 static void rt_persist_message(fly_runtime_t *rt, const fly_message_t *msg) {
     if (rt->store == nullptr || msg == nullptr) return;
     if (msg->role != FLY_ROLE_USER && msg->role != FLY_ROLE_ASSISTANT && msg->role != FLY_ROLE_TOOL_RESULT) {
@@ -248,7 +261,10 @@ static void rt_persist_message(fly_runtime_t *rt, const fly_message_t *msg) {
             has_tool_call = true;
         }
     }
-    if (txt.len > 0) {
+    if (txt.len > 0 && msg->role == FLY_ROLE_USER) {
+        e.text_body = rt_storable(rt, txt.data);
+        fly_buf_free(&txt);
+    } else if (txt.len > 0) {
         if (fly_toml_get_bool(&rt->config, "guardrails.redact_secrets", true)) {
             (void)fly_guardrails_redact_secrets(txt.data, txt.len);
         }
@@ -284,6 +300,9 @@ static void rt_persist_message(fly_runtime_t *rt, const fly_message_t *msg) {
             }
         }
         (void)fly_buf_append_ch(&pl, ']');
+        if (pl.data && fly_toml_get_bool(&rt->config, "guardrails.redact_secrets", true)) {
+            (void)fly_guardrails_redact_secrets(pl.data, pl.len);
+        }
         if (wrote > 0) e.payload = fly_buf_detach(&pl);
         else fly_buf_free(&pl);
     }
@@ -608,6 +627,21 @@ static fly_status_t tool_memory_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_re
     return st;
 }
 
+typedef struct {
+    fly_runtime_t       *sub;
+    const fly_runtime_t *parent;
+    const fly_cancel_t  *parent_cancel;
+    bool                 readonly;
+} subagent_link_t;
+
+/* Stop and /mode changes in the parent must reach the subagent, which has its own runtime. */
+static void subagent_link_hook(const fly_agent_event_t *ev, void *ctx) {
+    (void)ev;
+    subagent_link_t *sl = (subagent_link_t *)ctx;
+    sl->sub->tool_mode = sl->readonly ? 2 : sl->parent->tool_mode;
+    if (sl->parent_cancel != nullptr && fly_cancel_is_cancelled(sl->parent_cancel)) fly_agent_abort(&sl->sub->agent);
+}
+
 static fly_status_t tool_subagent_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
     fly_runtime_t *rt = (fly_runtime_t *)ctx->tool_ctx;
     if (!rt) return fly_tool_result_set_text(out, "Runtime unavailable.", true);
@@ -648,8 +682,14 @@ static fly_status_t tool_subagent_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_
     FLY_LOGI("subagent", "start depth=%d readonly=%d model=%s", sopts.subagent_depth, readonly ? 1 : 0, sopts.model_id);
     fly_status_t st = fly_runtime_init(&sub, &sopts);
     if (st == FLY_OK) {
-        if (readonly) (void)fly_runtime_set_tool_mode(&sub, "readonly");
+        /* A subagent never gets more permission than the agent that started it. */
+        sub.tool_mode = readonly ? 2 : rt->tool_mode;
+        sub.approve_tool_fn = rt->approve_tool_fn;
+        sub.approve_tool_ctx = rt->approve_tool_ctx;
+        subagent_link_t sl = { .sub = &sub, .parent = rt, .parent_cancel = ctx->cancel, .readonly = readonly };
+        fly_runtime_set_event_hook(&sub, subagent_link_hook, &sl);
         st = fly_runtime_run_prompt(&sub, task);
+        fly_runtime_set_event_hook(&sub, nullptr, nullptr);
     }
     FLY_LOGI("subagent", "done status=%s", fly_status_str(st));
     char *res = nullptr;
@@ -1919,6 +1959,7 @@ fly_status_t fly_runtime_fork_session(
 
     char prev_id[64] = { 0 };
     size_t copied = 0;
+    char *clean = fly_store_redact(rt->store, up_to_text); /* saved prompts have their secrets removed */
     for (size_t i = 0; i < count; i++) {
         if (max_entries > 0 && copied >= max_entries) break;
         fly_entry_record_t ne = {};
@@ -1946,10 +1987,12 @@ fly_status_t fly_runtime_fork_session(
             copied++;
         }
         bool matched = (up_to_text != nullptr && up_to_text[0] != '\0' &&
-                        entries[i].text_body != nullptr && strcmp(entries[i].text_body, up_to_text) == 0);
+                        entries[i].text_body != nullptr &&
+                        (strcmp(entries[i].text_body, up_to_text) == 0 || (clean != nullptr && strcmp(entries[i].text_body, clean) == 0)));
         fly_entry_record_free(&ne);
         if (matched) break;
     }
+    free(clean);
     fly_entry_record_array_free(entries, count);
 
     rt->session = child;
@@ -1974,14 +2017,17 @@ fly_status_t fly_runtime_fork_before_text(
         return FLY_ERR_IO;
     }
     size_t match_idx = SIZE_MAX;
+    char *clean = fly_store_redact(rt->store, user_text);
     for (size_t i = count; i > 0; i--) {
         size_t idx = i - 1u;
         if (entries[idx].kind == FLY_ENTRY_MESSAGE && entries[idx].role == FLY_ROLE_USER &&
-            entries[idx].text_body != nullptr && strcmp(entries[idx].text_body, user_text) == 0) {
+            entries[idx].text_body != nullptr &&
+            (strcmp(entries[idx].text_body, user_text) == 0 || (clean != nullptr && strcmp(entries[idx].text_body, clean) == 0))) {
             match_idx = idx;
             break;
         }
     }
+    free(clean);
     fly_entry_record_array_free(entries, count);
     if (match_idx == SIZE_MAX) return FLY_ERR_NOT_FOUND;
     if (match_idx == 0) {
@@ -2185,11 +2231,18 @@ fly_status_t fly_runtime_compact(
             };
             fly_provider_runtime_t prt = rt->prov_rt;
             prt.max_retries = 1u;
-            if (sfn(&model, &tr, &sopts, nullptr, compact_sink_cb, &summary, &prt) == FLY_OK && summary.len > 0) {
+            if (sfn(&model, &tr, &sopts, &rt->agent.cancel, compact_sink_cb, &summary, &prt) == FLY_OK && summary.len > 0) {
                 used_llm = true;
             }
             fly_buf_free(&sys);
         }
+    }
+
+    if (fly_cancel_is_cancelled(&rt->agent.cancel)) {
+        fly_buf_free(&summary);
+        fly_buf_free(&excerpt);
+        fly_file_ops_free(&fops);
+        return FLY_ERR_ABORTED;
     }
 
     if (!used_llm) {
@@ -2230,7 +2283,7 @@ fly_status_t fly_runtime_compact(
         ce.kind = FLY_ENTRY_COMPACTION;
         ce.ts_ms = fly_now_ms();
         ce.tokens_before = tokens_before;
-        ce.text_body = fly_heap_strdup(summary.data != nullptr ? summary.data : "");
+        ce.text_body = rt_storable(rt, summary.data != nullptr ? summary.data : "");
         if (fly_store_entry_append(rt->store, &ce) == FLY_OK) {
             snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", ce.id);
             snprintf(rt->session.leaf_id, sizeof(rt->session.leaf_id), "%s", ce.id);
@@ -2296,7 +2349,8 @@ fly_status_t fly_runtime_run_prompt_with_images(
     /* Auto-compact when transcript exceeds 80% of the model context window. */
     uint32_t ctx_win = rt->agent.config.model.context_window > 0 ? rt->agent.config.model.context_window : 200000u;
     if (fly_runtime_estimate_context_tokens(rt) >= (uint64_t)((double)ctx_win * 0.80)) {
-        (void)fly_runtime_compact(rt, nullptr, 16000u, nullptr);
+        fly_cancel_reset(&rt->agent.cancel);
+        if (fly_runtime_compact(rt, nullptr, 16000u, nullptr) == FLY_ERR_ABORTED) return FLY_ERR_ABORTED;
     }
 
     /* Run optional [verify] cmd stop-hook once after a turn that edited/wrote files. */

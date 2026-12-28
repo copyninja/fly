@@ -10,7 +10,7 @@
 constexpr uint32_t FLY_ATLAS_W = 1024;
 constexpr uint32_t FLY_ATLAS_H = 1024;
 constexpr uint32_t FLY_GLYPH_CACHE_CAP = 4096;
-constexpr uint32_t FLY_SHAPE_CACHE_CAP = 512;
+constexpr uint32_t FLY_SHAPE_CACHE_CAP = 4096;
 
 typedef struct fly_glyph_entry {
     bool     used;
