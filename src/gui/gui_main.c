@@ -8998,7 +8998,7 @@ static void emit_outline(gui_app_t *app, float body_h) {
             emit_control(app, w);
         } else {
         if (app->outline_len == 0) {
-            CLAY({ .layout = { .padding = { 8, 8, 4, 4 } } }) {
+            CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = { 8, 8, 4, 4 } } }) {
                 const char *hint = "Your prompts appear here, with the files each one changed and any errors. Click one to jump to it.";
                 emit_wrapped_text(app, hint, strlen(hint), FLY_FONT_UI, 12, w - 16.0f, th->text_dim);
             }
