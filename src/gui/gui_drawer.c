@@ -451,6 +451,61 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                         }
                         CLAY_TEXT(str_arena_cstr(&app->sarena, app->changes_msg[0] ? app->changes_msg : "git diff"),
                                   CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                        /* Active 2x2 parallel git worktrees (one-click Diff / Merge / Drop) */
+                        bool any_wt = false;
+                        for (int wi = 0; wi < 4; wi++) {
+                            if (app->grid_wt_paths[wi][0]) { any_wt = true; break; }
+                        }
+                        if (any_wt) {
+                            CLAY({
+                                .layout = {
+                                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                    .padding = { 8, 8, 7, 7 },
+                                    .childGap = 5,
+                                },
+                                .backgroundColor = card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(7),
+                            }) {
+                                CLAY_TEXT(CLAY_STRING("2x2 Worktrees"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11, .textColor = accent }));
+                                for (int wi = 0; wi < 4; wi++) {
+                                    if (!app->grid_wt_paths[wi][0]) continue;
+                                    char wlbl[96];
+                                    snprintf(wlbl, sizeof(wlbl), "Pane %d · %s", wi + 1, app->grid_wt_branches[wi]);
+                                    CLAY({
+                                        .layout = {
+                                            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                            .childGap = 5,
+                                        },
+                                    }) {
+                                        CLAY_TEXT(str_arena_cstr(&app->sarena, wlbl),
+                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_hi }));
+                                        CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                                        CLAY({
+                                            .id = CLAY_IDI("WtMergeBtn", (uint32_t)wi),
+                                            .layout = { .padding = { 6, 6, 2, 2 } },
+                                            .backgroundColor = Clay_Hovered() ? accent_bg : bg,
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        }) {
+                                            CLAY_TEXT(CLAY_STRING("Merge"),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = green }));
+                                        }
+                                        CLAY({
+                                            .id = CLAY_IDI("WtDropBtn", (uint32_t)wi),
+                                            .layout = { .padding = { 6, 6, 2, 2 } },
+                                            .backgroundColor = Clay_Hovered() ? err_bg : bg,
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        }) {
+                                            CLAY_TEXT(CLAY_STRING("Drop"),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 9, .textColor = red }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
                             CLAY({
                                 .id = CLAY_ID("WsTabUnstaged"),

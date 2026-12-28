@@ -53,7 +53,16 @@ static fly_status_t build_anthropic_body(
     fly_buf_init(&sys_text);
     (void)fly_prov_collect_system_text(tr, &sys_text);
     if (sys_text.len > 0) {
-        (void)fly_json_obj_set(arena, root, "system", fly_json_new_string(arena, sys_text.data, sys_text.len));
+        /* Structured system block with ephemeral prompt-cache breakpoint. */
+        fly_json_t *sarr = fly_json_new_array(arena);
+        fly_json_t *sb = fly_json_new_object(arena);
+        fly_json_t *cc = fly_json_new_object(arena);
+        (void)fly_json_obj_set(arena, sb, "type", fly_json_new_string(arena, "text", 4));
+        (void)fly_json_obj_set(arena, sb, "text", fly_json_new_string(arena, sys_text.data, sys_text.len));
+        (void)fly_json_obj_set(arena, cc, "type", fly_json_new_string(arena, "ephemeral", 9));
+        (void)fly_json_obj_set(arena, sb, "cache_control", cc);
+        (void)fly_json_arr_push(arena, sarr, sb);
+        (void)fly_json_obj_set(arena, root, "system", sarr);
     }
     fly_buf_free(&sys_text);
 
@@ -73,6 +82,11 @@ static fly_status_t build_anthropic_body(
                 (void)fly_json_obj_set(arena, to, "input_schema", schema);
             } else {
                 (void)fly_json_obj_set(arena, to, "input_schema", fly_json_new_object(arena));
+            }
+            if (i + 1 == tools_len) {
+                fly_json_t *tcc = fly_json_new_object(arena);
+                (void)fly_json_obj_set(arena, tcc, "type", fly_json_new_string(arena, "ephemeral", 9));
+                (void)fly_json_obj_set(arena, to, "cache_control", tcc);
             }
             (void)fly_json_arr_push(arena, tarr, to);
         }

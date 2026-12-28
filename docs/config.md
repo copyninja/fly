@@ -3,7 +3,7 @@
 All persistent user data lives under `~/.fly/`:
 
 - `~/.fly/config.toml` — default provider/model, named `[providers.<name>]` profiles, `aux_*`, `theme`, `style`, `syntax_theme`, `daily_budget_usd`, `tool_mode`/`tool_allow`/`tool_deny`, `[guardrails]`, `[lsp]`, `[mcp]`, `[web.search]`, `[web.fetch]`, and optional `[stdio_tools]`
-- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `plan_items`, `memories`, and `memories_fts`
+- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `plan_items`, `memories`, `memories_fts`, and `checkpoints` (shadow-git tree SHAs per user turn)
 - `~/.fly/last_export_dir` — remembered folder for `/export` (defaults to launch directory, then `$HOME`)
 - `~/.fly/last_cwd` — remembered workspace folder when `fly.app` is launched from Finder (`cwd = "/"`)
 
@@ -55,6 +55,12 @@ tool_deny        = ""                   # optional CSV globs always blocked (e.g
 # deny_bash       = ["rm -rf /", "mkfs.", "dd if=", "chmod -R 777 /"]
 # protected_paths = [".env", ".ssh/", "id_rsa", "id_ed25519", ".aws/credentials", ".netrc"]
 
+# Optional post-edit verification stop-hook (runs after any turn calling edit/write)
+# [verify]
+# enabled  = true
+# cmd      = "make test-m3"
+# auto_fix = false                      # when true, runs one bounded fix turn on failure
+
 # Optional web search backend (used by built-in web_search tool)
 [web.search]
 provider      = "brave"                 # brave | tavily | exa | searxng | duckduckgo | custom
@@ -87,7 +93,8 @@ commands = []
 - `plan` — persists a structured per-session task checklist in SQLite (`set` | `list` | `clear`) and injects active items into the system prompt
 - `memory` — persists cross-session project/global memories in SQLite with FTS5 search (`remember` | `recall` | `list` | `forget`) and injects top entries into the system prompt
 - `subagent` — spawns an isolated child `fly` runtime (`readonly`, `provider`, `model`, `cwd`, linked via `parent_session_id`, depth capped `< 2`) returning a compact summary
-- `lsp_diagnostics`, `lsp_definition`, `lsp_references` — exposed automatically when `[lsp] commands` servers are connected
+- `repo_map` — generates a compact `tree-sitter` symbol outline (C/Python/JS) of a directory/workspace
+- `lsp_diagnostics`, `lsp_definition`, `lsp_references` — exposed automatically when `[lsp] commands` servers are connected (and post-`edit`/`write` diagnostics are appended automatically to tool results)
 - `render_widget` (GUI only) — renders safe declarative `fly-ui` interactive widgets inline
 - `render_chart` (GUI only) — renders native GPU charts (`bar`, `line`, `scatter`, `sparkline`, `flamegraph`) inline with HarfBuzz/Indic labels and hover tooltips (also parsed from ```` ```fly-chart ```` fences and exported as vector SVG in `/export html`)
 

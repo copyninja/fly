@@ -176,6 +176,11 @@ static fly_status_t rt_after_tool_call(
         out->replace_terminate = ev.replace_terminate;
         out->terminate = ev.terminate;
     }
+    /* Track file mutations for the optional [verify] stop-hook. */
+    if (st == FLY_OK && tc && tc->name && result && !result->is_error &&
+        (strcmp(tc->name, "edit") == 0 || strcmp(tc->name, "write") == 0)) {
+        rt->turn_modified_files = true;
+    }
     /* Auto-LSP diagnostics feedback immediately after edit/write so errors are fixed on the same turn. */
     if (st == FLY_OK && !out->replace_content && tc && tc->name && result && !result->is_error &&
         rt->lsp_servers_len > 0 &&
@@ -2294,6 +2299,8 @@ fly_status_t fly_runtime_run_prompt_with_images(
         (void)fly_runtime_compact(rt, nullptr, 16000u, nullptr);
     }
 
+    /* Run optional [verify] cmd stop-hook once after a turn that edited/wrote files. */
+    rt->turn_modified_files = false;
     fly_status_t st;
     if (image_count > 0 && images != nullptr) {
         fly_message_t msg = {};
@@ -2314,6 +2321,69 @@ fly_status_t fly_runtime_run_prompt_with_images(
         fly_message_free(&msg);
     } else {
         st = fly_agent_prompt_text(&rt->agent, text);
+    }
+    if (st == FLY_OK && rt->turn_modified_files && !fly_cancel_is_cancelled(&rt->agent.cancel) &&
+        fly_toml_get_bool(&rt->config, "verify.enabled", true)) {
+        const char *vcmd = fly_toml_get_str(&rt->config, "verify.cmd", "");
+        if (vcmd && vcmd[0] != '\0') {
+            char full_cmd[2048];
+            char sq_cwd[1280];
+            size_t si = 0;
+            for (const char *p = rt->cwd; *p && si + 5 < sizeof(sq_cwd); p++) {
+                if (*p == '\'') {
+                    memcpy(sq_cwd + si, "'\\''", 4);
+                    si += 4;
+                } else {
+                    sq_cwd[si++] = *p;
+                }
+            }
+            sq_cwd[si] = '\0';
+            snprintf(full_cmd, sizeof(full_cmd), "cd '%s' && (%s) 2>&1", sq_cwd, vcmd);
+            FILE *pf = popen(full_cmd, "r");
+            fly_buf_t vout;
+            fly_buf_init(&vout);
+            int vrc = -1;
+            if (pf) {
+                char chunk[512];
+                while (vout.len < 4000u) {
+                    size_t got = fread(chunk, 1, sizeof(chunk), pf);
+                    if (got == 0) break;
+                    (void)fly_buf_append(&vout, chunk, got);
+                }
+                vrc = pclose(pf);
+            }
+            bool vok = (vrc == 0);
+            if (vok) {
+                FLY_LOGI("verify", "passed: %s", vcmd);
+            } else {
+                FLY_LOGW("verify", "failed (rc=%d): %s", vrc, vcmd);
+            }
+            if (!vok && fly_toml_get_bool(&rt->config, "verify.auto_fix", false)) {
+                fly_buf_t fix_prompt;
+                fly_buf_init(&fix_prompt);
+                (void)fly_buf_append_fmt(&fix_prompt,
+                    "The configured verification command `%s` failed (exit %d). "
+                    "Fix the issue based on this output:\n```\n%s\n```",
+                    vcmd, vrc, vout.data ? vout.data : "");
+                rt->turn_modified_files = false;
+                st = fly_agent_prompt_text(&rt->agent, fix_prompt.data ? fix_prompt.data : "");
+                fly_buf_free(&fix_prompt);
+            } else {
+                fly_buf_t note;
+                fly_buf_init(&note);
+                if (rt->last_assistant_text && rt->last_assistant_text[0]) {
+                    (void)fly_buf_append_fmt(&note, "%s\n\n", rt->last_assistant_text);
+                }
+                (void)fly_buf_append_fmt(&note, "---\n**Verify (`%s`):** %s", vcmd, vok ? "passed" : "failed");
+                if (!vok && vout.len > 0 && vout.data) {
+                    (void)fly_buf_append_fmt(&note, "\n```\n%.*s\n```",
+                                             (int)(vout.len > 1200u ? 1200u : vout.len), vout.data);
+                }
+                free(rt->last_assistant_text);
+                rt->last_assistant_text = fly_buf_detach(&note);
+            }
+            fly_buf_free(&vout);
+        }
     }
     if (rt->opts.mode == FLY_MODE_JSON || rt->opts.mode == FLY_MODE_RPC) {
         fly_json_write_agent_settled(stdout, fly_cancel_is_cancelled(&rt->agent.cancel));

@@ -297,6 +297,15 @@ void fly_memory_record_array_free(fly_memory_record_t *items, size_t count);
     size_t       cwd_cap,
     char         out_tree[64]
 );
+[[nodiscard]] fly_status_t fly_store_checkpoint_find_by_text(
+    fly_store_t *store,
+    const char  *session_id,
+    const char  *user_text,
+    char         out_entry_id[64],
+    char        *out_cwd,
+    size_t       cwd_cap,
+    char         out_tree[64]
+);
 
 /* Explicit JSONL export for human inspection / interoperability. */
 [[nodiscard]] fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out);

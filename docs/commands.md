@@ -38,7 +38,11 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/cwd [folder]` — switch active workspace folder (opens folder picker if omitted), update session `cwd`, and load `AGENTS.md`/`CLAUDE.md`
 - `/fork` — fork the current session into a new branch (also available via right-click → **Fork from here**)
 - `/compact [focus notes]` — summarize older conversation turns into a compaction entry (also runs automatically at 80% of context window)
-- `/stats` — display session token/cost stats (with local fallback pricing when omitted), a native model usage bar chart, a 14-day daily token sparkline, and optional `daily_budget_usd` warning (also click `ctx` in the bottom status bar)
+- `/stats` — display session token/cost stats (with local fallback pricing when omitted), a native model usage bar chart, a 14-day daily token sparkline, and optional `daily_budget_usd` warning
+- `/ctx` (or `/context`) — open the visual Context Inspector slide-out drawer with proportional per-bucket token bars (`System`, `AGENTS.md`, `Plan & Memory`, `User`, `Assistant`, `Tool outputs`, `Images`) and one-click `Compact` (also click `ctx %` in the bottom status bar)
+- `/map [subdir]` — generate a compact `tree-sitter` symbol outline of the workspace (C/Python/JS)
+- `/rewind [apply]` — preview (`git diff --stat`) or restore workspace files to the latest shadow-git turn checkpoint (saves a safety snapshot first; hover any user prompt for per-turn **Rewind** combining file + DAG fork)
+- `/worktree [on|off|status|diff|clean]` — isolate 2×2 parallel panes in lightweight `git worktree` checkouts under `.fly-worktrees/<slot>` on branch `fly/<slot>` (toggleable via the `WT` pill in 2×2 headers; merge or drop directly from `/changes`)
 - `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit`, or block mutations)
 - `@file` — type `@` in the prompt box to fuzzy-insert a workspace file path
 - `/title [custom name]` — summarize the session into a short title using the active LLM, or set a custom name (unnamed sessions also auto-title after 2 interactions)
@@ -105,7 +109,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - **Right-click block menu:** Right-click any stream block for **Copy text**, **Save As...**, **Favorite / Unfavorite**, **Pin to drawer**, **Render as chart** (for tables), **Fork from here**, or **Delete block**.
 - **Bottom status bar:** Shows clickable workspace `cwd` and live `git:<branch>*` on the left; clickable model picker, thinking level, `ctx` / cost stats, and live status/streaming `tok/s` on the right.
 - **Resizable panes & native cursors:** Drag the right edge of the Sidebar or left edge of the Artifact Drawer to resize; cursors switch automatically between arrow, I-beam, hand, and resize arrows.
-- **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit` and `Regen` on user prompt blocks branch non-destructively strictly before that turn in SQLite (with a dismissible `Branching before turn` chip above the composer); `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
+- **Streaming controls:** Status pill shows live elapsed time and approx `tok/s`; `Edit`, `Regen`, and `Rewind` on user prompt blocks branch non-destructively strictly before that turn in SQLite (`Rewind` also restores workspace files from the turn's shadow-git snapshot and saves a safety checkpoint first); `Queue` appends follow-up prompts to run automatically when a turn completes (in `2x2` mode, busy slots queue automatically).
 - **Paginated sidebar & cwd filter:** Initially loads 50 SQLite sessions with `Load N more` pagination and an `All` / `This cwd` filter toggle; FTS5 search queries the full database.
 - **Per-session pins:** Each session stores its own pinned `cwd`, `model_provider`, `model_id`, and `thinking_level` in SQLite (restored on switch and honored independently per pane in `2x2` mode).
 - **Favorites:** Click `Fav` on any text-bearing block header to star/unstar it into SQLite `favorites`.

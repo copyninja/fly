@@ -682,9 +682,50 @@ int fly_gui_self_test(void) {
         fly_buf_init(&rmb);
         bool rm_ok = (fly_repomap_build("src/core", 16, 4096, &rmb) == FLY_OK && rmb.len > 0);
         fly_buf_free(&rmb);
-        top3_ok = ck_ok && cs_ok && rm_ok;
+        /* End-to-end temp-git-repo test for shadow-git checkpoints and worktree lifecycle. */
+        bool git_e2e_ok = false;
+        {
+            char gdir[128];
+            snprintf(gdir, sizeof(gdir), "/tmp/fly_selftest_git_%ld", (long)getpid());
+            char cmd[640];
+            snprintf(cmd, sizeof(cmd),
+                     "rm -rf '%s' && mkdir -p '%s' && git -C '%s' init -q && "
+                     "git -C '%s' config user.email t@t && git -C '%s' config user.name t && "
+                     "printf 'hello\\n' > '%s/a.txt' && git -C '%s' add a.txt && "
+                     "git -C '%s' commit -q -m init",
+                     gdir, gdir, gdir, gdir, gdir, gdir, gdir, gdir);
+            if (system(cmd) == 0) {
+                char tree_sha[64] = { 0 }, errb[192] = { 0 };
+                bool c_ok = (fly_checkpoint_capture(gdir, tree_sha) == FLY_OK && strlen(tree_sha) >= 7);
+                char af[160];
+                snprintf(af, sizeof(af), "%s/a.txt", gdir);
+                FILE *f = fopen(af, "wb");
+                if (f) { fputs("modified\n", f); fclose(f); }
+                fly_buf_t ds;
+                fly_buf_init(&ds);
+                bool d_ok = (fly_checkpoint_diff_stat(gdir, tree_sha, &ds) == FLY_OK && ds.len > 0);
+                fly_buf_free(&ds);
+                bool r_ok = (fly_checkpoint_restore(gdir, tree_sha, errb, sizeof(errb)) == FLY_OK);
+                char rbuf[32] = { 0 };
+                FILE *rf = fopen(af, "rb");
+                if (rf) { (void)fread(rbuf, 1, sizeof(rbuf) - 1, rf); fclose(rf); }
+                bool v_ok = (strncmp(rbuf, "hello", 5) == 0);
+
+                char wtp[512] = { 0 }, wtb[64] = { 0 };
+                bool wc_ok = (fly_worktree_create(gdir, "t1", wtp, sizeof(wtp), wtb, sizeof(wtb), errb, sizeof(errb)) == FLY_OK);
+                fly_buf_t wd;
+                fly_buf_init(&wd);
+                bool wd_ok = wc_ok && (fly_worktree_diff(wtp, &wd) == FLY_OK);
+                fly_buf_free(&wd);
+                bool wr_ok = wc_ok && (fly_worktree_remove(gdir, wtp, wtb, errb, sizeof(errb)) == FLY_OK);
+                git_e2e_ok = c_ok && d_ok && r_ok && v_ok && wc_ok && wd_ok && wr_ok;
+            }
+            snprintf(cmd, sizeof(cmd), "rm -rf '%s'", gdir);
+            (void)system(cmd);
+        }
+        top3_ok = ck_ok && cs_ok && rm_ok && git_e2e_ok;
     }
-    printf("  top3        checkpoint SQLite + context stats + repomap %s\n", top3_ok ? "ok" : "FAILED");
+    printf("  top3        checkpoint/worktree git e2e + stats + repomap %s\n", top3_ok ? "ok" : "FAILED");
     if (!top3_ok) failed++;
 
     char tbuf[128] = { 0 };
@@ -7594,6 +7635,15 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                             CLAY_TEXT(CLAY_STRING("Regen"),
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = accent }));
                                         }
+                                        CLAY({
+                                            .id = CLAY_IDI("RewindUserBtn", blk->id),
+                                            .layout = { .padding = { 6, 7, 2, 2 } },
+                                            .backgroundColor = Clay_Hovered() ? err_bg : (Clay_Color){ 0, 0, 0, 0 },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        }) {
+                                            CLAY_TEXT(CLAY_STRING("Rewind"),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = amber }));
+                                        }
                                     }
                                     if (blk->text && blk->len > 0) {
                                         bool is_fav = (blk->fav_id > 0);
@@ -9720,8 +9770,29 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 }
                             }
                         }
-                        /* Workspace Changes git panel actions (tabs, stage/unstage, revert, commit) */
+                        /* Workspace Changes git panel actions (tabs, worktrees, stage/unstage, revert, commit) */
                         if (app.show_drawer && app.drawer_mode == 2) {
+                            for (int wi = 0; wi < 4; wi++) {
+                                if (!app.grid_wt_paths[wi][0]) continue;
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WtMergeBtn"), (uint32_t)wi))) {
+                                    char werr[256] = "";
+                                    if (fly_worktree_apply(app.rt->cwd, app.grid_wt_paths[wi], app.grid_wt_branches[wi], werr, sizeof(werr)) == FLY_OK) {
+                                        snprintf(app.changes_msg, sizeof(app.changes_msg), "Merged pane %d (%s)", wi + 1, app.grid_wt_branches[wi]);
+                                        refresh_workspace_changes(&app);
+                                    } else {
+                                        snprintf(app.changes_msg, sizeof(app.changes_msg), "Merge failed: %.96s", werr[0] ? werr : "conflict");
+                                    }
+                                    break;
+                                }
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("WtDropBtn"), (uint32_t)wi))) {
+                                    char werr[192] = "";
+                                    (void)fly_worktree_remove(app.rt->cwd, app.grid_wt_paths[wi], app.grid_wt_branches[wi], werr, sizeof(werr));
+                                    app.grid_wt_paths[wi][0] = '\0';
+                                    app.grid_wt_branches[wi][0] = '\0';
+                                    snprintf(app.changes_msg, sizeof(app.changes_msg), "Dropped pane %d worktree", wi + 1);
+                                    break;
+                                }
+                            }
                             if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsTabUnstaged")))) {
                                 app.git_show_staged = false;
                             } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("WsTabStaged")))) {
@@ -10049,6 +10120,45 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                     } else {
                                         (void)prompt_queue_push(&app, blk->text);
                                         snprintf(app.status_msg, sizeof(app.status_msg), "Queued regen (%zu)", app.prompt_queue_len);
+                                    }
+                                    block_ui_hit = true;
+                                    continue;
+                                }
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("RewindUserBtn"), blk->id))) {
+                                    if (!app.is_streaming) {
+                                        char e_id[64] = "", ck_cwd[1024] = "", tree_sha[64] = "";
+                                        if (app.rt->store &&
+                                            fly_store_checkpoint_find_by_text(app.rt->store, app.rt->session.id, blk->text,
+                                                                              e_id, ck_cwd, sizeof(ck_cwd), tree_sha) == FLY_OK) {
+                                            char safety[64] = "", rerr[256] = "";
+                                            if (fly_checkpoint_capture(ck_cwd, safety) == FLY_OK && safety[0]) {
+                                                char sid_safe[64];
+                                                snprintf(sid_safe, sizeof(sid_safe), "pre-rewind-%llu", (unsigned long long)fly_now_ms());
+                                                (void)fly_store_checkpoint_set(app.rt->store, app.rt->session.id, sid_safe, ck_cwd, safety);
+                                            }
+                                            if (fly_checkpoint_restore(ck_cwd, tree_sha, rerr, sizeof(rerr)) == FLY_OK) {
+                                                char *dup = strdup(blk->text);
+                                                if (dup) {
+                                                    if (fly_runtime_fork_before_text(app.rt, dup) == FLY_OK) {
+                                                        load_session_blocks(&app, app.rt->session.id);
+                                                        refresh_sessions(&app);
+                                                    }
+                                                    snprintf(app.input_buf, sizeof(app.input_buf), "%s", dup);
+                                                    app.input_len = strlen(app.input_buf);
+                                                    app.input_caret = app.input_len;
+                                                    app.focus = FOCUS_COMPOSER;
+                                                    free(dup);
+                                                }
+                                                snprintf(app.status_msg, sizeof(app.status_msg), "Rewound files + branch to %.10s", tree_sha);
+                                                if (app.show_drawer && app.drawer_mode == 2) refresh_workspace_changes(&app);
+                                            } else {
+                                                snprintf(app.status_msg, sizeof(app.status_msg), "Rewind failed: %.96s", rerr);
+                                            }
+                                        } else {
+                                            snprintf(app.status_msg, sizeof(app.status_msg), "No checkpoint saved for this turn");
+                                        }
+                                    } else {
+                                        snprintf(app.status_msg, sizeof(app.status_msg), "Stop streaming before rewinding");
                                     }
                                     block_ui_hit = true;
                                     continue;

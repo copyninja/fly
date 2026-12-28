@@ -197,6 +197,58 @@ fly_status_t fly_worktree_diff(const char *wt_path, fly_buf_t *out) {
     return FLY_OK;
 }
 
+fly_status_t fly_worktree_apply(
+    const char *repo_cwd,
+    const char *wt_path,
+    const char *branch,
+    char       *err_buf,
+    size_t      err_cap
+) {
+    if (!repo_cwd || !repo_cwd[0] || !wt_path || !wt_path[0]) return FLY_ERR_INVALID_ARG;
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+
+    /* 1. Export any uncommitted diff from the worktree and apply it cleanly onto repo_cwd. */
+    fly_buf_t patch;
+    fly_buf_init(&patch);
+    char *const d_argv[] = { "git", "-C", (char *)wt_path, "diff", "--binary", "HEAD", nullptr };
+    int drc = wt_run_git(d_argv, &patch, err_buf, err_cap);
+    if (drc == 0 && patch.len > 0) {
+        char ppath[128];
+        snprintf(ppath, sizeof(ppath), "/tmp/fly_wt_patch_%ld.patch", (long)getpid());
+        FILE *pf = fopen(ppath, "wb");
+        if (!pf) {
+            fly_buf_free(&patch);
+            return FLY_ERR_IO;
+        }
+        size_t wr = fwrite(patch.data, 1, patch.len, pf);
+        fclose(pf);
+        fly_buf_free(&patch);
+        if (wr != 0) {
+            char *const chk_argv[] = { "git", "-C", (char *)repo_cwd, "apply", "--check", ppath, nullptr };
+            int crc = wt_run_git(chk_argv, nullptr, err_buf, err_cap);
+            if (crc != 0) {
+                (void)remove(ppath);
+                return FLY_ERR_IO;
+            }
+            char *const ap_argv[] = { "git", "-C", (char *)repo_cwd, "apply", ppath, nullptr };
+            int arc = wt_run_git(ap_argv, nullptr, err_buf, err_cap);
+            (void)remove(ppath);
+            return (arc == 0) ? FLY_OK : FLY_ERR_IO;
+        }
+        (void)remove(ppath);
+    } else {
+        fly_buf_free(&patch);
+    }
+
+    /* 2. If there are commits on the worktree branch, merge them cleanly with --no-edit. */
+    if (branch && branch[0]) {
+        char *const m_argv[] = { "git", "-C", (char *)repo_cwd, "merge", "--no-edit", (char *)branch, nullptr };
+        int mrc = wt_run_git(m_argv, nullptr, err_buf, err_cap);
+        return (mrc == 0) ? FLY_OK : FLY_ERR_IO;
+    }
+    return FLY_OK;
+}
+
 fly_status_t fly_worktree_remove(
     const char *repo_cwd,
     const char *wt_path,

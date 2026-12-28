@@ -21,6 +21,15 @@
 
 [[nodiscard]] fly_status_t fly_worktree_diff(const char *wt_path, fly_buf_t *out);
 
+/* Apply uncommitted tracked diff (or merge branch commits) from a worktree into repo_cwd. */
+[[nodiscard]] fly_status_t fly_worktree_apply(
+    const char *repo_cwd,
+    const char *wt_path,
+    const char *branch,
+    char       *err_buf,
+    size_t      err_cap
+);
+
 [[nodiscard]] fly_status_t fly_worktree_remove(
     const char *repo_cwd,
     const char *wt_path,

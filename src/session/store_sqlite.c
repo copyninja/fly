@@ -1733,6 +1733,39 @@ fly_status_t fly_store_checkpoint_latest(
     return st;
 }
 
+fly_status_t fly_store_checkpoint_find_by_text(
+    fly_store_t *store,
+    const char  *session_id,
+    const char  *user_text,
+    char         out_entry_id[64],
+    char        *out_cwd,
+    size_t       cwd_cap,
+    char         out_tree[64]
+) {
+    if (!store || !session_id || !session_id[0] || !user_text) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *q = nullptr;
+    const char *sql =
+        "SELECT c.entry_id, c.cwd, c.tree_sha "
+        "FROM checkpoints c JOIN entries e ON e.id = c.entry_id "
+        "WHERE c.session_id = ?1 AND e.role = 'user' AND e.text_body = ?2 "
+        "ORDER BY c.created_at_ms DESC, c.rowid DESC LIMIT 1;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &q, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(q, 1, session_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, user_text, -1, SQLITE_STATIC);
+    fly_status_t st = FLY_ERR_NOT_FOUND;
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        const char *e = (const char *)sqlite3_column_text(q, 0);
+        const char *c = (const char *)sqlite3_column_text(q, 1);
+        const char *t = (const char *)sqlite3_column_text(q, 2);
+        if (out_entry_id) snprintf(out_entry_id, 64, "%s", e ? e : "");
+        if (out_cwd && cwd_cap > 0) snprintf(out_cwd, cwd_cap, "%s", c ? c : "");
+        if (out_tree) snprintf(out_tree, 64, "%s", t ? t : "");
+        st = FLY_OK;
+    }
+    sqlite3_finalize(q);
+    return st;
+}
+
 fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out) {
     fly_session_record_t sess = {};
     fly_status_t st = fly_store_session_get(store, session_id, &sess);
