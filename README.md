@@ -1,6 +1,12 @@
-# fly
+<p align="center">
+  <img src="docs/logo.png" width="112" alt="fly logo">
+</p>
 
-A minimal, single-binary AI coding agent and graphical workspace written in **pure C23** with **zero runtime dependencies**.
+<h1 align="center">fly</h1>
+
+<p align="center"><em>Why Pi, when you can Fly?</em></p>
+
+<p align="center">A minimal, single-binary AI coding agent and graphical workspace written in <strong>pure C23</strong> with <strong>zero runtime dependencies</strong>.</p>
 
 ![fly workspace](docs/screenshot.png)
 
