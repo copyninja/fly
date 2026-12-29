@@ -197,16 +197,20 @@ void                       fly_store_close(fly_store_t *store);
 
 /* Full command output, kept for 30 days (newest 300). `out_id` is what the read tool takes after "output:". */
 [[nodiscard]] fly_status_t fly_store_output_put(fly_store_t *store, const char *text, size_t len, char out_id[16]);
+[[nodiscard]] fly_status_t fly_store_output_put_cwd(fly_store_t *store, const char *text, size_t len, const char *cwd, char out_id[16]);
 [[nodiscard]] fly_status_t fly_store_output_get(fly_store_t *store, const char *id, char **out_text, size_t *out_len);
+/* When `cwd` is non-empty, rejects outputs recorded exclusively under a different project directory. */
+[[nodiscard]] fly_status_t fly_store_output_get_cwd(fly_store_t *store, const char *id, const char *cwd, char **out_text, size_t *out_len);
 
 typedef struct fly_output_saving {
-    char     filter[48];
+    char     filter[64];
     uint64_t runs;
     uint64_t bytes_in;  /* what would have been sent */
     uint64_t bytes_out; /* what was sent */
 } fly_output_saving_t;
 
 [[nodiscard]] fly_status_t fly_store_output_saving_add(fly_store_t *store, const char *filter, size_t bytes_in, size_t bytes_out);
+[[nodiscard]] fly_status_t fly_store_output_savings_reset(fly_store_t *store);
 size_t                     fly_store_output_savings(fly_store_t *store, fly_output_saving_t *out, size_t cap); /* biggest first */
 
 /* Project trust & auth credentials in SQLite. */

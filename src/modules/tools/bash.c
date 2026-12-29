@@ -242,13 +242,18 @@ static fly_status_t bash_run(const fly_tool_exec_ctx_t *ctx, bool sandbox, fly_t
         if (env->config == nullptr || fly_toml_get_bool(env->config, "guardrails.redact_secrets", true)) (void)fly_guardrails_redact_secrets(output.data, output.len);
         /* shortcut: only the last 4 MB are saved; store files instead if longer logs matter */
         size_t from = output.len > 4u * 1024u * 1024u ? output.len - 4u * 1024u * 1024u : 0;
-        if (fly_store_output_put(store, output.data + from, output.len - from, id) != FLY_OK) id[0] = '\0';
+        if (fly_store_output_put_cwd(store, output.data + from, output.len - from, env->cwd, id) != FLY_OK) id[0] = '\0';
     }
     if (shorter && id[0] != '\0') {
         fly_trunc_result_t st;
         if (fly_truncate_tail(small.data != nullptr ? small.data : "", small.len, FLY_DEFAULT_MAX_LINES, FLY_DEFAULT_MAX_BYTES, &st) == FLY_OK) {
             size_t before = tr.content != nullptr ? strlen(tr.content) : 0, after = strlen(st.content);
-            (void)fly_store_output_saving_add(store, filter, before > after ? before : after, after);
+            char skey[64];
+            snprintf(skey, sizeof(skey), "output_filters.%s.match", filter);
+            bool is_custom = env->config != nullptr && fly_toml_get(env->config, skey) != nullptr;
+            if (is_custom) snprintf(skey, sizeof(skey), "custom:%s", filter);
+            else snprintf(skey, sizeof(skey), "%s", filter);
+            (void)fly_store_output_saving_add(store, skey, before > after ? before : after, after);
             fly_trunc_result_free(&tr);
             tr = st;
         }

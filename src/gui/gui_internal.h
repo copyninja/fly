@@ -274,7 +274,8 @@ typedef struct gui_app {
 
     /* Sidebar: outline of the current session, or the Control tab. Outline rows are rebuilt every frame. */
     bool                  show_sidebar;
-    int                   sidebar_tab; /* 0 = Outline, 1 = Control */
+    int                   sidebar_tab; /* 0 = Outline, 1 = Control, 2 = Sessions */
+    size_t                sessions_first, sessions_end; /* visible window of SessionsList */
     uint32_t              control_open; /* CTRL_* sections expanded in the Control tab */
     char                  control_key_cwd[1024];
     char                  control_key_session[64];

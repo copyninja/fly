@@ -39,8 +39,12 @@ static fly_status_t tool_read_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
     size_t total_len = 0;
     char *raw = nullptr;
     if (env != nullptr && env->store != nullptr && strncmp(p->as.string.ptr, "output:", 7) == 0) {
-        if (fly_store_output_get(env->store, p->as.string.ptr + 7, &raw, &total_len) != FLY_OK) {
-            return fly_tool_result_set_text(out, "That saved output is gone (fly keeps the newest 300 for 30 days). Run the command again.", true);
+        fly_status_t ost = fly_store_output_get_cwd(env->store, p->as.string.ptr + 7, env->cwd, &raw, &total_len);
+        if (ost == FLY_ERR_VALIDATION) {
+            return fly_tool_result_set_text(out, "That saved output id is ambiguous. Run the command again.", true);
+        }
+        if (ost != FLY_OK) {
+            return fly_tool_result_set_text(out, "That saved output is gone or belongs to another project (fly keeps the newest 300 for 30 days). Run the command again.", true);
         }
     } else {
         raw = read_file_all(abs_path, &total_len);

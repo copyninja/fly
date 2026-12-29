@@ -1554,7 +1554,7 @@ static void toggle_full_output(gui_app_t *app, fly_ui_block_t *blk) {
         char *full = nullptr;
         size_t len = 0;
         fly_trunc_result_t tr = {};
-        if (fly_store_output_get(app->rt->store, blk->output_id, &full, &len) != FLY_OK) {
+        if (fly_store_output_get_cwd(app->rt->store, blk->output_id, app->rt->cwd, &full, &len) != FLY_OK) {
             snprintf(app->status_msg, sizeof(app->status_msg), "The full output is no longer saved");
             return;
         }
@@ -5300,7 +5300,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             app->control_key_session[0] = '\0';
             fly_runtime_rebuild_system_prompt(app->rt);
             refresh_sessions(app);
-            snprintf(app->status_msg, sizeof(app->status_msg), "Session detached (Independent)");
+            snprintf(app->status_msg, sizeof(app->status_msg), "Session detached from workspace");
             return;
         }
         if (strncmp(arg, "edit ", 5) == 0) {
@@ -5380,7 +5380,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
                     fly_runtime_rebuild_system_prompt(app->rt);
                 }
                 refresh_sessions(app);
-                snprintf(app->status_msg, sizeof(app->status_msg), "Deleted workspace %s (sessions kept as Independent)", ws.name);
+                snprintf(app->status_msg, sizeof(app->status_msg), "Deleted workspace %s (sessions kept)", ws.name);
             }
             return;
         }
@@ -5767,6 +5767,15 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Session Tree", sum[0] ? sum : "No sessions.", false);
         }
         app->auto_scroll = true;
+        return;
+    }
+    if (strcmp(raw, "/stats reset") == 0) {
+        if (app->rt && app->rt->store && fly_store_output_savings_reset(app->rt->store) == FLY_OK) {
+            fly_blocks_append_markdown(&app->blocks, "Cleared saved short-output statistics.");
+            snprintf(app->status_msg, sizeof(app->status_msg), "Reset output savings");
+        } else {
+            snprintf(app->status_msg, sizeof(app->status_msg), "Could not reset output savings");
+        }
         return;
     }
     if (strcmp(raw, "/stats") == 0) {
@@ -6185,7 +6194,7 @@ static bool persist_config_toml(const fly_runtime_t *rt, const char *prov, const
     write_toml_escaped(fp, "base_url", base_url);
     write_toml_escaped(fp, "thinking_level", thinking_name(rt->agent.config.thinking_level));
     write_toml_escaped(fp, "tool_mode", tool_mode_name(rt->tool_mode));
-    if (rt->tool_env.full_output) fprintf(fp, "short_output = false\n");
+    fprintf(fp, "short_output = %s\n", rt->tool_env.full_output ? "false" : "true");
     if (g_zoom_save != 1.0f) fprintf(fp, "zoom = %.2f\n", (double)g_zoom_save);
     /* Theme & visual vibe preferences persisted alongside core config. */
     if (g_theme_save_str[0]) write_toml_escaped(fp, "theme", g_theme_save_str);
@@ -7983,6 +7992,29 @@ static void emit_split_grip(const gui_app_t *app, Clay_ElementId parent, Clay_Fl
     }) {}
 }
 
+static bool scrollbar_covered_by_overlay(const gui_app_t *app, float x, float y, float h) {
+    struct { bool open; Clay_ElementId id; } ov[] = {
+        { app->show_sess_ctx, CLAY_ID("SessionCtxMenu") },
+        { app->show_ctx_menu, CLAY_ID("ContextMenu") },
+        { app->show_more,     CLAY_ID("MoreMenu") },
+        { app->show_palette,  CLAY_ID("PaletteOverlay") },
+        { app->show_models,   CLAY_ID("ModelsOverlay") },
+        { app->show_export,   CLAY_ID("ExportOverlay") },
+        { app->show_rename,   CLAY_ID("RenameOverlay") },
+        { app->show_approval, CLAY_ID("ApprovalOverlay") },
+        { app->show_confirm,  CLAY_ID("ConfirmOverlay") },
+    };
+    for (size_t k = 0; k < sizeof(ov) / sizeof(ov[0]); k++) {
+        if (!ov[k].open) continue;
+        Clay_ElementData od = Clay_GetElementData(ov[k].id);
+        if (!od.found) continue;
+        float ox0 = od.boundingBox.x, oy0 = od.boundingBox.y;
+        float ox1 = ox0 + od.boundingBox.width, oy1 = oy0 + od.boundingBox.height;
+        if (x + 6.0f > ox0 && x < ox1 && y + h > oy0 && y < oy1) return true;
+    }
+    return false;
+}
+
 static void draw_scrollbars_overlay(gui_app_t *app) {
     /* Subtle accent highlight on hovered or dragged pane splitters. */
     int hot = app->drag_split_idx >= 0 ? app->drag_split_idx : app->hover_split_idx;
@@ -7994,7 +8026,8 @@ static void draw_scrollbars_overlay(gui_app_t *app) {
     }
     Clay_ElementId ids[3] = {
         CLAY_ID("Stream"),
-        CLAY_ID("OutlineList"),
+        app->sidebar_tab == 2 ? CLAY_ID("SessionsList")
+            : (app->sidebar_tab == 1 ? CLAY_ID("ControlList") : CLAY_ID("OutlineList")),
         CLAY_ID("ArtifactDrawer"),
     };
     for (int i = 0; i < 3; i++) {
@@ -8002,7 +8035,6 @@ static void draw_scrollbars_overlay(gui_app_t *app) {
         sb->id = ids[i];
         sb->visible = false;
         if (i == 1 && !app->show_sidebar) continue;
-        if (i == 0 && app->show_more) continue; /* the menu covers it, and this overlay draws on top */
         Clay_ScrollContainerData sc = Clay_GetScrollContainerData(ids[i]);
         Clay_ElementData ed = Clay_GetElementData(ids[i]);
         if (!sc.found || !ed.found || !sc.scrollPosition) continue;
@@ -8025,6 +8057,8 @@ static void draw_scrollbars_overlay(gui_app_t *app) {
         if (prog < 0.0f) prog = 0.0f;
         if (prog > 1.0f) prog = 1.0f;
         float thumb_y = track_y + prog * (track_h - thumb_h);
+
+        if (scrollbar_covered_by_overlay(app, track_x, track_y, track_h)) continue;
 
         sb->visible = true;
         sb->track_x = track_x;
@@ -8198,7 +8232,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/cwd",             "/cwd [folder]",                  "Switch workspace folder & load AGENTS.md",   "session", false },
         { "/fork",            "/fork",                          "Fork current session into a new branch",     "session", false },
         { "/compact",         "/compact [focus notes]",         "Compact older context into a summary",       "session", false },
-        { "/stats",           "/stats",                         "Show session token, context & cost stats",   "session", false },
+        { "/stats",           "/stats [reset]",                 "Show token, context & cost stats (or reset savings)", "session", false },
         { "/ctx",             "/ctx",                           "Open visual context breakdown inspector",    "session", false },
         { "/app",             "/app [inline] [name [args]]",    "Open live native FLY_MOD_UI mini-app drawer", "ext",   false },
         { "/apps",            "/apps",                          "List installed live native mini-apps",       "ext",     false },
@@ -8839,8 +8873,11 @@ static void update_cursor(gui_app_t *app, float mx, float my) {
             Clay_PointerOver(CLAY_ID("SidebarWorkspace")) ||
             Clay_PointerOver(CLAY_ID("SidebarTabOutline")) ||
             Clay_PointerOver(CLAY_ID("SidebarTabControl")) ||
+            Clay_PointerOver(CLAY_ID("SidebarTabSessions")) ||
             (app->show_sidebar && app->sidebar_tab == 1 && Clay_PointerOver(CLAY_ID("ControlList"))) ||
-            (app->show_sidebar && app->outline_len > 0 && Clay_PointerOver(CLAY_ID("OutlineList"))) ||
+            (app->show_sidebar && app->sidebar_tab == 2 && app->workspace_count > 0 && Clay_PointerOver(CLAY_ID("WsList"))) ||
+            (app->show_sidebar && app->sidebar_tab == 2 && app->session_count > 0 && Clay_PointerOver(CLAY_ID("SessionsList"))) ||
+            (app->show_sidebar && app->sidebar_tab == 0 && app->outline_len > 0 && Clay_PointerOver(CLAY_ID("OutlineList"))) ||
             Clay_PointerOver(CLAY_ID("SendStopBtn"))) {
             want = app->cur_hand;
         } else if (Clay_PointerOver(CLAY_ID("ComposerBox")) ||
@@ -9381,6 +9418,16 @@ static void control_label(gui_app_t *app, const char *text) {
     }
 }
 
+static const char *path_basename_or_root(const char *path) {
+    if (!path || !path[0]) return "/";
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') len--;
+    if (len == 1 && path[0] == '/') return "/";
+    const char *slash = path + len;
+    while (slash > path && slash[-1] != '/') slash--;
+    return slash;
+}
+
 static void emit_control(gui_app_t *app, float w) {
     const gui_theme_t *th = &app->th;
     fly_runtime_t *rt = app->rt;
@@ -9533,7 +9580,9 @@ static void emit_control(gui_app_t *app, float w) {
             snprintf(wline, sizeof(wline), "Workspace: %s", rt->workspace.name);
             control_line(app, w, wline, false, th->accent);
         } else {
-            control_line(app, w, "Workspace: Independent", false, th->text_dim);
+            char fline[192];
+            snprintf(fline, sizeof(fline), "Folder: %s", path_basename_or_root(rt->cwd));
+            control_line(app, w, fline, false, th->text_dim);
         }
         control_line(app, w, rt->cwd[0] ? rt->cwd : "(no folder)", true, th->text_dim);
         control_head(app, 5, CTRL_PROJECT, "Project defaults", app->control_trust);
@@ -9623,6 +9672,192 @@ static bool control_click(gui_app_t *app) {
     return Clay_PointerOver(CLAY_ID("ControlList"));
 }
 
+#define SESS_ROW_H 44.0f
+
+static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
+    const gui_theme_t *th = &app->th;
+    const char *active_id = (app->rt != nullptr) ? app->rt->session.id : "";
+    const char *active_ws = (app->rt != nullptr) ? app->rt->workspace.id : "";
+    CLAY({
+        .layout = {
+            .layoutDirection = CLAY_TOP_TO_BOTTOM,
+            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+            .padding = { 0, 0, 2, 4 },
+            .childGap = 2,
+        },
+        .border = { .color = th->border, .width = { 0, 0, 0, 1, 0 } },
+    }) {
+        CLAY({
+            .layout = {
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(20) },
+                .padding = { 8, 8, 0, 0 },
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+            },
+        }) {
+            CLAY_TEXT(CLAY_STRING("Workspaces"),
+                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11, .textColor = th->text_dim }));
+        }
+        if (app->workspace_count == 0) {
+            CLAY({ .layout = { .padding = { 8, 8, 2, 4 } } }) {
+                CLAY_TEXT(CLAY_STRING("None yet — /workspace add"),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 11, .textColor = th->text_dim }));
+            }
+        } else {
+            CLAY({
+                .id = CLAY_ID("WsList"),
+                .layout = {
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                    .childGap = 1,
+                },
+            }) {
+                for (size_t wi = 0; wi < app->workspace_count; wi++) {
+                    const fly_workspace_record_t *ws = &app->workspaces[wi];
+                    bool wact = active_ws[0] != '\0' && strcmp(ws->id, active_ws) == 0;
+                    CLAY({
+                        .id = CLAY_IDI("WsRow", (uint32_t)wi),
+                        .layout = {
+                            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                            .sizing = { CLAY_SIZING_FIXED(w), CLAY_SIZING_FIXED(26) },
+                            .padding = { 8, 10, 0, 0 },
+                            .childGap = 6,
+                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                        },
+                        .backgroundColor = wact ? th->accent_bg : (Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                        .cornerRadius = CLAY_CORNER_RADIUS(5),
+                        .border = { .color = th->accent, .width = { wact ? 2 : 0, 0, 0, 0, 0 } },
+                    }) {
+                        emit_ui_icon(app, FLY_ICON_FOLDER, 11.0f, wact ? th->accent : th->text_dim);
+                        CLAY_TEXT(fit_text(app, ws->name, wact ? FLY_FONT_UI_BOLD : FLY_FONT_UI, 12, w - 36.0f, false),
+                                  CLAY_TEXT_CONFIG({ .fontId = wact ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 12,
+                                                     .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = wact ? th->accent : th->text_hi }));
+                    }
+                }
+            }
+        }
+    }
+    CLAY({
+        .layout = {
+            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(26) },
+            .padding = { 8, 4, 0, 0 },
+            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+        },
+    }) {
+        char cbuf[32];
+        snprintf(cbuf, sizeof(cbuf), "Sessions (%zu)", app->session_count);
+        CLAY_TEXT(str_arena_cstr(&app->sarena, cbuf),
+                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11, .textColor = th->text_dim }));
+        CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+        CLAY({
+            .id = CLAY_ID("NewSessionBtn"),
+            .layout = { .padding = { 8, 8, 3, 3 } },
+            .backgroundColor = Clay_Hovered() ? th->accent_bg : (Clay_Color){ 0, 0, 0, 0 },
+            .cornerRadius = CLAY_CORNER_RADIUS(5),
+        }) {
+            CLAY_TEXT(CLAY_STRING("+ New session"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = th->accent }));
+        }
+    }
+    if (app->session_count == 0) {
+        app->sessions_first = app->sessions_end = 0;
+        CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = { 8, 8, 6, 4 } } }) {
+            const char *hint = "No saved sessions yet. Click + New session to start one.";
+            emit_wrapped_text(app, hint, strlen(hint), FLY_FONT_UI, 12, w - 16.0f, th->text_dim);
+        }
+        return;
+    }
+    Clay_ScrollContainerData sc = Clay_GetScrollContainerData(CLAY_ID("SessionsList"));
+    float top = sc.found && sc.scrollPosition ? fmaxf(0.0f, -sc.scrollPosition->y) : 0.0f;
+    size_t first = (size_t)(top / SESS_ROW_H), end = first + (size_t)(body_h / SESS_ROW_H) + 2;
+    if (end > app->session_count) end = app->session_count;
+    if (first > end) first = end;
+    app->sessions_first = first;
+    app->sessions_end = end;
+    CLAY({
+        .id = CLAY_ID("SessionsList"),
+        .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) }, .padding = { .right = 10 } },
+        .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
+    }) {
+        if (first > 0) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)first * SESS_ROW_H) } } }) {}
+        float row_w = fmaxf(0.0f, w - 10.0f);
+        for (size_t i = first; i < end; i++) {
+            const fly_session_record_t *sr = &app->sessions[i];
+            bool active = active_id[0] != '\0' && strcmp(sr->id, active_id) == 0;
+            const char *title = sr->name[0] ? sr->name : "Untitled session";
+            char meta[256];
+            format_session_meta_ws(app, sr, meta, sizeof(meta));
+            CLAY({
+                .id = CLAY_IDI("SessionRow", (uint32_t)i),
+                .layout = {
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                    .sizing = { CLAY_SIZING_FIXED(row_w), CLAY_SIZING_FIXED(SESS_ROW_H) },
+                    .padding = { 8, 10, 5, 5 },
+                    .childGap = 2,
+                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                },
+                .backgroundColor = active ? th->accent_bg : (Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                .cornerRadius = CLAY_CORNER_RADIUS(5),
+                .border = { .color = th->accent, .width = { active ? 2 : 0, 0, 0, 0, 0 } },
+            }) {
+                CLAY({
+                    .layout = {
+                        .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                        .childGap = 6,
+                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                    },
+                }) {
+                    CLAY_TEXT(fit_text(app, title, active ? FLY_FONT_UI_BOLD : FLY_FONT_UI, 13,
+                                       row_w - (sr->parent_session_id[0] ? 52.0f : 20.0f), false),
+                              CLAY_TEXT_CONFIG({ .fontId = active ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 13,
+                                                 .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->text_hi }));
+                    if (sr->parent_session_id[0] != '\0') {
+                        CLAY_TEXT(CLAY_STRING("fork"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = th->accent }));
+                    }
+                }
+                CLAY_TEXT(fit_text(app, meta, FLY_FONT_MONO, 11, row_w - 20.0f, true),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11,
+                                             .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->text_dim }));
+            }
+        }
+        if (end < app->session_count) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)(app->session_count - end) * SESS_ROW_H) } } }) {}
+    }
+}
+
+static bool sessions_sidebar_click(gui_app_t *app) {
+    if (!app->show_sidebar || app->sidebar_tab != 2) return false;
+    if (app->workspace_count > 0 && Clay_PointerOver(CLAY_ID("WsList"))) {
+        for (size_t wi = 0; wi < app->workspace_count; wi++) {
+            if (!Clay_PointerOver(CLAY_IDI("WsRow", (uint32_t)wi))) continue;
+            if (app->is_streaming) {
+                snprintf(app->status_msg, sizeof(app->status_msg), "Stop streaming before switching workspaces");
+                return true;
+            }
+            char cmd[160];
+            snprintf(cmd, sizeof(cmd), "/workspace open %s", app->workspaces[wi].name);
+            submit_prompt(app, cmd);
+            app->show_favorites = false;
+            app->drawer_max = false;
+            return true;
+        }
+        return true;
+    }
+    if (!Clay_PointerOver(CLAY_ID("SessionsList"))) return false;
+    for (size_t i = app->sessions_first; i < app->sessions_end && i < app->session_count; i++) {
+        if (!Clay_PointerOver(CLAY_IDI("SessionRow", (uint32_t)i))) continue;
+        if (app->is_streaming) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "Stop streaming before switching sessions");
+            return true;
+        }
+        open_session_in_ui(app, app->sessions[i].id);
+        app->show_favorites = false;
+        app->drawer_max = false;
+        return true;
+    }
+    return true;
+}
+
 static void emit_outline(gui_app_t *app, float body_h) {
     const gui_theme_t *th = &app->th;
     const fly_block_stream_t *bs = outline_blocks(app);
@@ -9641,9 +9876,17 @@ static void emit_outline(gui_app_t *app, float body_h) {
         .backgroundColor = th->sidebar_bg,
     }) {
         {
-            const char *ws_title = (app->rt && app->rt->workspace.id[0]) ? app->rt->workspace.name : "Independent";
             bool has_ws = (app->rt && app->rt->workspace.id[0] != '\0');
             const char *src_path = has_ws ? app->rt->workspace.root_path : (app->rt && app->rt->cwd[0] ? app->rt->cwd : "/");
+            char title_buf[256];
+            const char *ws_title = has_ws ? app->rt->workspace.name : path_basename_or_root(src_path);
+            snprintf(title_buf, sizeof(title_buf), "%s", ws_title);
+            /* Strip trailing slash from folder name copied into title_buf. */
+            if (!has_ws && strlen(title_buf) > 1) {
+                size_t tl = strlen(title_buf);
+                while (tl > 1 && title_buf[tl - 1] == '/') title_buf[--tl] = '\0';
+            }
+            ws_title = title_buf;
             char pbuf[256];
             const char *home = getenv("HOME");
             size_t hlen = home ? strlen(home) : 0;
@@ -9694,41 +9937,52 @@ static void emit_outline(gui_app_t *app, float body_h) {
             .layout = {
                 .layoutDirection = CLAY_LEFT_TO_RIGHT,
                 .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(26) },
-                .padding = { 8, 0, 0, 0 },
+                .padding = { 4, 2, 0, 0 },
                 .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
             },
         }) {
             CLAY({
                 .id = CLAY_ID("SidebarTabOutline"),
-                .layout = { .padding = { 8, 8, 4, 4 } },
+                .layout = { .padding = { 7, 7, 4, 4 } },
                 .backgroundColor = app->sidebar_tab == 0 ? th->accent_bg : (Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 }),
                 .cornerRadius = CLAY_CORNER_RADIUS(5),
             }) {
-                CLAY_TEXT(CLAY_STRING("Outline"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = app->sidebar_tab == 0 ? th->text_hi : th->text_dim }));
+                CLAY_TEXT(CLAY_STRING("Outline"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 12, .textColor = app->sidebar_tab == 0 ? th->text_hi : th->text_dim }));
             }
-            CLAY({ .layout = { .sizing = { CLAY_SIZING_FIXED(4), CLAY_SIZING_FIXED(1) } } }) {}
+            CLAY({ .layout = { .sizing = { CLAY_SIZING_FIXED(2), CLAY_SIZING_FIXED(1) } } }) {}
             CLAY({
                 .id = CLAY_ID("SidebarTabControl"),
-                .layout = { .padding = { 8, 8, 4, 4 } },
+                .layout = { .padding = { 7, 7, 4, 4 } },
                 .backgroundColor = app->sidebar_tab == 1 ? th->accent_bg : (Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 }),
                 .cornerRadius = CLAY_CORNER_RADIUS(5),
             }) {
-                CLAY_TEXT(CLAY_STRING("Control"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = app->sidebar_tab == 1 ? th->text_hi : th->text_dim }));
+                CLAY_TEXT(CLAY_STRING("Control"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 12, .textColor = app->sidebar_tab == 1 ? th->text_hi : th->text_dim }));
+            }
+            CLAY({ .layout = { .sizing = { CLAY_SIZING_FIXED(2), CLAY_SIZING_FIXED(1) } } }) {}
+            CLAY({
+                .id = CLAY_ID("SidebarTabSessions"),
+                .layout = { .padding = { 7, 7, 4, 4 } },
+                .backgroundColor = app->sidebar_tab == 2 ? th->accent_bg : (Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 }),
+                .cornerRadius = CLAY_CORNER_RADIUS(5),
+            }) {
+                CLAY_TEXT(CLAY_STRING("Sessions"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 12, .textColor = app->sidebar_tab == 2 ? th->text_hi : th->text_dim }));
             }
             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
             if (app->sidebar_tab == 0) {
                 CLAY({
                     .id = CLAY_ID("NewSessionBtn"),
-                    .layout = { .padding = { 8, 8, 4, 4 } },
+                    .layout = { .padding = { 6, 6, 3, 3 } },
                     .backgroundColor = Clay_Hovered() ? th->accent_bg : (Clay_Color){ 0, 0, 0, 0 },
                     .cornerRadius = CLAY_CORNER_RADIUS(5),
                 }) {
-                    CLAY_TEXT(CLAY_STRING("+ New session"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = th->accent }));
+                    CLAY_TEXT(CLAY_STRING("+"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = th->accent }));
                 }
             }
         }
         if (app->sidebar_tab == 1) {
             emit_control(app, w);
+        } else if (app->sidebar_tab == 2) {
+            emit_sessions_sidebar(app, w, body_h);
         } else {
         if (app->outline_len == 0) {
             CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = { 8, 8, 4, 4 } } }) {
@@ -12002,6 +12256,40 @@ static bool selftest_window(void) {
                       strcmp(app->control_key_cwd, rt.cwd) == 0;
         if (!ctl_ok) printf("  window      control tab FAILED\n");
         ok = ok && ctl_ok;
+        /* Sessions tab: Workspaces section + windowed old-session list lay out cleanly. */
+        fly_workspace_record_t dummy_ws = {};
+        snprintf(dummy_ws.id, sizeof(dummy_ws.id), "ws-1");
+        snprintf(dummy_ws.name, sizeof(dummy_ws.name), "alpha");
+        snprintf(dummy_ws.root_path, sizeof(dummy_ws.root_path), "/tmp/alpha");
+        fly_workspace_record_t *saved_ws = app->workspaces;
+        size_t saved_wc = app->workspace_count;
+        app->workspaces = &dummy_ws;
+        app->workspace_count = 1;
+        fly_session_record_t dummy_sess[2] = {};
+        snprintf(dummy_sess[0].id, sizeof(dummy_sess[0].id), "s-cur");
+        snprintf(dummy_sess[0].name, sizeof(dummy_sess[0].name), "Current work");
+        snprintf(dummy_sess[0].cwd, sizeof(dummy_sess[0].cwd), "/tmp");
+        snprintf(dummy_sess[1].id, sizeof(dummy_sess[1].id), "s-old");
+        snprintf(dummy_sess[1].name, sizeof(dummy_sess[1].name), "Older work");
+        snprintf(dummy_sess[1].cwd, sizeof(dummy_sess[1].cwd), "/tmp");
+        fly_session_record_t *saved_sess = app->sessions;
+        size_t saved_sc = app->session_count;
+        app->sessions = dummy_sess;
+        app->session_count = 2;
+        app->sidebar_tab = 2;
+        (void)layout_frame(app, &unsettled);
+        bool sess_ok = Clay_GetElementData(CLAY_ID("SidebarTabSessions")).found &&
+                       Clay_GetElementData(CLAY_ID("WsList")).found &&
+                       Clay_GetElementData(CLAY_IDI("WsRow", 0)).found &&
+                       Clay_GetElementData(CLAY_ID("SessionsList")).found &&
+                       Clay_GetElementData(CLAY_IDI("SessionRow", 0)).found &&
+                       Clay_GetElementData(CLAY_IDI("SessionRow", 1)).found;
+        if (!sess_ok) printf("  window      sessions tab FAILED\n");
+        ok = ok && sess_ok;
+        app->workspaces = saved_ws;
+        app->workspace_count = saved_wc;
+        app->sessions = saved_sess;
+        app->session_count = saved_sc;
         app->sidebar_tab = 0;
         app->show_sidebar = false;
         /* Split view: panes fill the space, and dragging each divider moves it to the mouse. */
@@ -12735,6 +13023,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     memset(&app, 0, sizeof(app));
     app.rt = rt;
     app.window = window;
+    app.sidebar_tab = 2; /* Default left drawer tab: Sessions */
     if (!getcwd(app.launch_cwd, sizeof(app.launch_cwd))) app.launch_cwd[0] = '\0';
     if (strcmp(rt->cwd, "/") == 0) {
         char last_ws[1024] = { 0 };
@@ -13168,6 +13457,16 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 app.show_sess_ctx = true;
                                 app.show_ctx_menu = false;
                                 snprintf(app.sess_ctx_id, sizeof(app.sess_ctx_id), "%s", pit[i].cmd + 6);
+                                app.sess_ctx_x = mx;
+                                app.sess_ctx_y = my;
+                                break;
+                            }
+                        } else if (app.show_sidebar && app.sidebar_tab == 2 && Clay_PointerOver(CLAY_ID("SessionsList"))) {
+                            for (size_t i = app.sessions_first; i < app.sessions_end && i < app.session_count; i++) {
+                                if (!Clay_PointerOver(CLAY_IDI("SessionRow", (uint32_t)i))) continue;
+                                app.show_sess_ctx = true;
+                                app.show_ctx_menu = false;
+                                snprintf(app.sess_ctx_id, sizeof(app.sess_ctx_id), "%s", app.sessions[i].id);
                                 app.sess_ctx_x = mx;
                                 app.sess_ctx_y = my;
                                 break;
@@ -13866,7 +14165,12 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         app.sidebar_tab = 1;
                         app.control_key_cwd[0] = '\0'; /* fresh counts every time the tab is opened */
                         if (!app.control_open) app.control_open = CTRL_TOOLS | CTRL_DEFAULTS;
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarTabSessions")))) {
+                        app.sidebar_tab = 2;
+                        refresh_sessions(&app);
                     } else if (control_click(&app)) {
+                        /* handled */
+                    } else if (sessions_sidebar_click(&app)) {
                         /* handled */
                     } else if (outline_click(&app)) {
                         /* handled */

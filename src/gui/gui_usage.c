@@ -100,6 +100,9 @@ static bool stat_cost(const fly_usage_model_stat_t *s, double *out) {
     return fly_usage_cost(s->model, &u, out);
 }
 
+#define FLY_USAGE_MODEL_LIMIT 64u
+#define FLY_USAGE_CHART_BARS  8u
+
 static double cost_today(fly_store_t *store) {
     time_t now = time(nullptr);
     struct tm t;
@@ -109,7 +112,7 @@ static double cost_today(fly_store_t *store) {
     fly_usage_model_stat_t *stats = nullptr;
     size_t n = 0;
     double sum = 0.0, c;
-    if (fly_store_usage_by_model(store, (uint64_t)mktime(&t) * 1000u, 64, &stats, &n) != FLY_OK) return 0.0;
+    if (fly_store_usage_by_model(store, (uint64_t)mktime(&t) * 1000u, FLY_USAGE_MODEL_LIMIT, &stats, &n) != FLY_OK) return 0.0;
     for (size_t i = 0; i < n; i++) if (stat_cost(&stats[i], &c)) sum += c;
     free(stats);
     return sum;
@@ -121,17 +124,17 @@ fly_viz_chart_t *fly_usage_build_model_chart(fly_store_t *store, char *out_summa
 
     fly_usage_model_stat_t *stats = nullptr;
     size_t count = 0;
-    if (fly_store_usage_by_model(store, 0, 8, &stats, &count) != FLY_OK || count == 0) {
+    if (fly_store_usage_by_model(store, 0, FLY_USAGE_MODEL_LIMIT, &stats, &count) != FLY_OK || count == 0) {
         free(stats);
         if (out_summary) snprintf(out_summary, summary_cap, "No token usage recorded yet.");
         return nullptr;
     }
 
-    size_t n = count < 8 ? count : 8;
+    size_t n = count < FLY_USAGE_CHART_BARS ? count : FLY_USAGE_CHART_BARS;
     fly_viz_chart_t *c = calloc(1, sizeof(*c));
     if (!c) { free(stats); return nullptr; }
     c->kind = FLY_CHART_BAR;
-    snprintf(c->title, sizeof(c->title), "Token Usage by Model");
+    snprintf(c->title, sizeof(c->title), count > FLY_USAGE_CHART_BARS ? "Token Usage by Model (top 8)" : "Token Usage by Model");
     snprintf(c->unit, sizeof(c->unit), "k");
     c->hover_series = -1;
     c->hover_index = -1;
@@ -148,17 +151,19 @@ fly_viz_chart_t *fly_usage_build_model_chart(fly_store_t *store, char *out_summa
     uint64_t grand_tok = 0, grand_turns = 0;
     double grand_cost = 0.0;
     size_t unpriced = 0;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < count; i++) {
         uint64_t tot = stats[i].total_tokens > 0 ? stats[i].total_tokens : (stats[i].in_tokens + stats[i].out_tokens);
         double est = 0.0;
         if (!stat_cost(&stats[i], &est)) unpriced++;
         grand_tok += tot;
         grand_turns += stats[i].turns;
         grand_cost += est;
-        c->series[0].ys[i] = (float)((double)tot / 1000.0);
-        char lbl[24];
-        snprintf(lbl, sizeof(lbl), "%.18s", stats[i].model);
-        c->x_labels[i] = strdup(lbl);
+        if (i < n) {
+            c->series[0].ys[i] = (float)((double)tot / 1000.0);
+            char lbl[24];
+            snprintf(lbl, sizeof(lbl), "%.18s", stats[i].model);
+            c->x_labels[i] = strdup(lbl);
+        }
     }
     if (out_summary) {
         snprintf(out_summary, summary_cap,

@@ -420,7 +420,7 @@ static void test_compact_output(void) {
     fly_output_saving_t sv[4];
     CHECK(fly_store_output_saving_add(store, "git diff", 100, 40) == FLY_OK && fly_store_output_saving_add(store, "git diff", 100, 60) == FLY_OK);
     CHECK(fly_store_output_savings(store, sv, 4) == 1 && sv[0].runs == 2 && sv[0].bytes_in == 200 && sv[0].bytes_out == 100);
-    /* /short-output off: the same command then arrives whole. */
+    /* /short-output off: the same command then arrives whole; custom filter savings use custom:<name>. */
     fly_toml_doc_t seq = {};
     static const char seq_cfg[] = "[output_filters.seq]\nmatch = \"seq\"\nmax_lines = 5\n";
     CHECK(fly_toml_parse(&seq, seq_cfg, strlen(seq_cfg), nullptr, 0) == FLY_OK);
@@ -434,6 +434,24 @@ static void test_compact_output(void) {
     }
     env.config = nullptr;
     fly_toml_destroy(&seq);
+    size_t svn = fly_store_output_savings(store, sv, 4);
+    bool saw_custom_seq = false;
+    for (size_t i = 0; i < svn; i++) if (strcmp(sv[i].filter, "custom:seq") == 0) saw_custom_seq = true;
+    CHECK(saw_custom_seq);
+    CHECK(fly_store_output_savings_reset(store) == FLY_OK && fly_store_output_savings(store, sv, 4) == 0);
+    /* Scoped outputs stay isolated per project cwd (identical content shared cleanly). */
+    char sid_a[16], sid_b[16];
+    char *sgot = nullptr;
+    size_t slen = 0;
+    CHECK(fly_store_output_put_cwd(store, "secret-proj-a", 13, "/proj-a", sid_a) == FLY_OK);
+    CHECK(fly_store_output_get_cwd(store, sid_a, "/proj-a", &sgot, &slen) == FLY_OK && strcmp(sgot, "secret-proj-a") == 0);
+    free(sgot);
+    CHECK(fly_store_output_get_cwd(store, sid_a, "/proj-b", &sgot, &slen) == FLY_ERR_NOT_FOUND);
+    CHECK(fly_store_output_put_cwd(store, "secret-proj-a", 13, "/proj-b", sid_b) == FLY_OK && strcmp(sid_a, sid_b) == 0);
+    CHECK(fly_store_output_get_cwd(store, sid_a, "/proj-a", &sgot, &slen) == FLY_OK);
+    free(sgot);
+    CHECK(fly_store_output_get_cwd(store, sid_a, "/proj-b", &sgot, &slen) == FLY_OK);
+    free(sgot);
     /* Only the newest 300 are kept; pictures in the same table are left alone. */
     char id[16], first[16] = "", sha[65];
     CHECK(fly_store_blob_put(store, "image/png", "png", 3, sha) == FLY_OK);

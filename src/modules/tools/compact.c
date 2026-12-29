@@ -5,10 +5,23 @@
 #include "fly/tools.h"
 
 #include <ctype.h>
-#include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef FLY_HAVE_SCRIPT_LIBS
+#ifndef PCRE2_CODE_UNIT_WIDTH
+#define PCRE2_CODE_UNIT_WIDTH 8
+#endif
+#ifndef PCRE2_STATIC
+#define PCRE2_STATIC
+#endif
+#include "pcre2.h"
+typedef pcre2_code *fly_compact_re_t;
+#else
+#include <regex.h>
+typedef regex_t fly_compact_re_t;
+#endif
 
 typedef struct line {
     const char *p;
@@ -269,7 +282,7 @@ static const fly_toml_val_t *filter_key(const fly_toml_doc_t *cfg, const char *n
     return fly_toml_get(cfg, k);
 }
 
-static bool compile_all(const fly_toml_val_t *v, const char *name, regex_t re[16], size_t *n) {
+static bool compile_all(const fly_toml_val_t *v, const char *name, fly_compact_re_t re[16], size_t *n) {
     *n = 0;
     if (v == nullptr) return true;
     if (v->kind != FLY_TOML_ARRAY || v->as.array.len > 16) {
@@ -278,7 +291,21 @@ static bool compile_all(const fly_toml_val_t *v, const char *name, regex_t re[16
     }
     for (size_t i = 0; i < v->as.array.len; i++) {
         const fly_toml_val_t *p = &v->as.array.items[i];
-        if (p->kind != FLY_TOML_STRING || regcomp(&re[*n], p->as.string.ptr, REG_EXTENDED | REG_NOSUB) != 0) {
+        bool ok = p->kind == FLY_TOML_STRING;
+        if (ok) {
+#ifdef FLY_HAVE_SCRIPT_LIBS
+            int ec = 0;
+            PCRE2_SIZE eo = 0;
+            pcre2_compile_context *cc = pcre2_compile_context_create(nullptr);
+            if (cc != nullptr) (void)pcre2_set_parens_nest_limit(cc, 64u);
+            re[*n] = pcre2_compile((PCRE2_SPTR)p->as.string.ptr, PCRE2_ZERO_TERMINATED, 0, &ec, &eo, cc);
+            if (cc != nullptr) pcre2_compile_context_free(cc);
+            ok = (re[*n] != nullptr);
+#else
+            ok = (regcomp(&re[*n], p->as.string.ptr, REG_EXTENDED | REG_NOSUB) == 0);
+#endif
+        }
+        if (!ok) {
             FLY_LOGW("compact", "output_filters.%s: pattern %zu is not valid, so the filter is off", name, i + 1);
             return false;
         }
@@ -287,16 +314,51 @@ static bool compile_all(const fly_toml_val_t *v, const char *name, regex_t re[16
     return true;
 }
 
-static bool any_match(const regex_t *re, size_t n, const char *s) {
+static void free_all(fly_compact_re_t *re, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+#ifdef FLY_HAVE_SCRIPT_LIBS
+        if (re[i] != nullptr) pcre2_code_free(re[i]);
+#else
+        regfree(&re[i]);
+#endif
+    }
+}
+
+#ifdef FLY_HAVE_SCRIPT_LIBS
+static bool any_match(const fly_compact_re_t *re, size_t n, const char *s, size_t slen,
+                      pcre2_match_data *md, pcre2_match_context *mc) {
+    for (size_t i = 0; i < n; i++) {
+        if (pcre2_match(re[i], (PCRE2_SPTR)s, slen, 0, 0, md, mc) >= 0) return true;
+    }
+    return false;
+}
+#else
+static bool any_match(const fly_compact_re_t *re, size_t n, const char *s, size_t slen) {
+    (void)slen;
     for (size_t i = 0; i < n; i++) if (regexec(&re[i], s, 0, nullptr, 0) == 0) return true;
     return false;
 }
+#endif
 
 static bool compact_custom(const fly_toml_doc_t *cfg, const char *name, const char *s, size_t len, fly_buf_t *out) {
-    regex_t drop[16], keep[16];
+    fly_compact_re_t drop[16] = { 0 }, keep[16] = { 0 };
     size_t nd = 0, nk = 0, hidden = 0;
     const fly_toml_val_t *kv = filter_key(cfg, name, "keep");
     bool ok = compile_all(filter_key(cfg, name, "drop"), name, drop, &nd) && compile_all(kv, name, keep, &nk);
+#ifdef FLY_HAVE_SCRIPT_LIBS
+    pcre2_match_context *mc = nullptr;
+    pcre2_match_data *md = nullptr;
+    if (ok) {
+        mc = pcre2_match_context_create(nullptr);
+        if (mc != nullptr) {
+            (void)pcre2_set_match_limit(mc, 250000u);
+            (void)pcre2_set_depth_limit(mc, 2000u);
+            (void)pcre2_set_heap_limit(mc, 16384u);
+        }
+        md = pcre2_match_data_create(16u, nullptr);
+        if (md == nullptr) ok = false;
+    }
+#endif
     const char *end = s + len;
     fly_buf_t one;
     fly_buf_init(&one);
@@ -305,12 +367,23 @@ static bool compact_custom(const fly_toml_doc_t *cfg, const char *name, const ch
         fly_buf_reset(&one);
         if (fly_buf_append(&one, l.p, l.n) != FLY_OK) { ok = false; break; }
         const char *t = one.data != nullptr ? one.data : "";
-        if (any_match(drop, nd, t) || (kv != nullptr && !any_match(keep, nk, t))) hidden++;
+#ifdef FLY_HAVE_SCRIPT_LIBS
+        bool drop_hit = any_match(drop, nd, t, one.len, md, mc);
+        bool keep_miss = (kv != nullptr && !any_match(keep, nk, t, one.len, md, mc));
+#else
+        bool drop_hit = any_match(drop, nd, t, one.len);
+        bool keep_miss = (kv != nullptr && !any_match(keep, nk, t, one.len));
+#endif
+        if (drop_hit || keep_miss) hidden++;
         else put(out, l);
     }
     fly_buf_free(&one);
-    for (size_t i = 0; i < nd; i++) regfree(&drop[i]);
-    for (size_t i = 0; i < nk; i++) regfree(&keep[i]);
+#ifdef FLY_HAVE_SCRIPT_LIBS
+    if (md != nullptr) pcre2_match_data_free(md);
+    if (mc != nullptr) pcre2_match_context_free(mc);
+#endif
+    free_all(drop, nd);
+    free_all(keep, nk);
     const fly_toml_val_t *max = filter_key(cfg, name, "max_lines");
     if (ok && max != nullptr && max->kind == FLY_TOML_INT && max->as.integer > 0 && out->len > 0) {
         fly_trunc_result_t tr;

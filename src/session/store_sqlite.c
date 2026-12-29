@@ -286,6 +286,12 @@ static const char *TEMPLATE_SCHEMA_SQL =
     "  bytes_in INTEGER NOT NULL,"
     "  bytes_out INTEGER NOT NULL"
     ");"
+    "CREATE TABLE IF NOT EXISTS output_meta ("
+    "  sha256 TEXT NOT NULL,"
+    "  cwd TEXT NOT NULL,"
+    "  created_at_ms INTEGER NOT NULL,"
+    "  PRIMARY KEY (sha256, cwd)"
+    ");"
     "CREATE TABLE IF NOT EXISTS prompt_templates ("
     "  name TEXT PRIMARY KEY,"
     "  body TEXT NOT NULL,"
@@ -1213,43 +1219,124 @@ fly_status_t fly_store_blob_get(
 
 #define OUTPUT_MIME "text/x-fly-output"
 
-fly_status_t fly_store_output_put(fly_store_t *store, const char *text, size_t len, char out_id[16]) {
+fly_status_t fly_store_output_put_cwd(fly_store_t *store, const char *text, size_t len, const char *cwd, char out_id[16]) {
+    if (store == nullptr || out_id == nullptr) return FLY_ERR_INVALID_ARG;
     char sha[65];
     fly_status_t s = fly_store_blob_put(store, OUTPUT_MIME, text, len, sha);
     if (s != FLY_OK) return s;
     snprintf(out_id, 16, "%.12s", sha);
+    int64_t now = (int64_t)fly_now_ms();
     sqlite3_stmt *st = nullptr;
-    /* The same output again counts as new. */
+    /* Relies on blobs.sha256 being PRIMARY KEY (INSERT OR IGNORE in fly_store_blob_put):
+     * identical output reuses the single row and refreshes its retention timestamp. */
     if (sqlite3_prepare_v2(store->db, "UPDATE blobs SET created_at_ms = ?2 WHERE sha256 = ?1 AND mime_type = '" OUTPUT_MIME "';", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
     sqlite3_bind_text(st, 1, sha, -1, SQLITE_STATIC);
-    sqlite3_bind_int64(st, 2, (sqlite3_int64)fly_now_ms());
+    sqlite3_bind_int64(st, 2, now);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) return FLY_ERR_IO;
+    if (cwd != nullptr && cwd[0] != '\0') {
+        if (sqlite3_prepare_v2(store->db,
+                               "INSERT INTO output_meta(sha256, cwd, created_at_ms) VALUES (?1, ?2, ?3) "
+                               "ON CONFLICT(sha256, cwd) DO UPDATE SET created_at_ms = ?3;",
+                               -1, &st, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, sha, -1, SQLITE_STATIC);
+            sqlite3_bind_text(st, 2, cwd, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(st, 3, now);
+            (void)sqlite3_step(st);
+            sqlite3_finalize(st);
+        }
+    }
     if (sqlite3_prepare_v2(store->db, "DELETE FROM blobs WHERE mime_type = '" OUTPUT_MIME "' AND (created_at_ms < ?1 OR rowid IN "
                                       "(SELECT rowid FROM blobs WHERE mime_type = '" OUTPUT_MIME "' ORDER BY created_at_ms DESC, rowid DESC LIMIT -1 OFFSET 300));",
                            -1, &st, nullptr) != SQLITE_OK) return FLY_OK; /* it is saved; the cleanup gets another chance */
-    sqlite3_bind_int64(st, 1, (sqlite3_int64)fly_now_ms() - 30ll * 24 * 3600 * 1000);
+    sqlite3_bind_int64(st, 1, now - 30ll * 24 * 3600 * 1000);
     (void)sqlite3_step(st);
     sqlite3_finalize(st);
+    (void)sqlite3_exec(store->db, "DELETE FROM output_meta WHERE sha256 NOT IN (SELECT sha256 FROM blobs WHERE mime_type = '" OUTPUT_MIME "');", nullptr, nullptr, nullptr);
+    return FLY_OK;
+}
+
+fly_status_t fly_store_output_put(fly_store_t *store, const char *text, size_t len, char out_id[16]) {
+    return fly_store_output_put_cwd(store, text, len, nullptr, out_id);
+}
+
+fly_status_t fly_store_output_get_cwd(fly_store_t *store, const char *id, const char *cwd, char **out_text, size_t *out_len) {
+    if (store == nullptr || id == nullptr || out_text == nullptr || out_len == nullptr) return FLY_ERR_NOT_FOUND;
+    *out_text = nullptr;
+    *out_len = 0;
+    size_t id_len = strlen(id);
+    if ((id_len != 12 && id_len != 64) || strspn(id, "0123456789abcdef") != id_len) return FLY_ERR_NOT_FOUND;
+
+    const char *sql = (id_len == 64)
+        ? "SELECT sha256, data FROM blobs WHERE sha256 = ?1 AND mime_type = '" OUTPUT_MIME "' LIMIT 2;"
+        : "SELECT sha256, data FROM blobs WHERE sha256 LIKE ?1 || '%' AND mime_type = '" OUTPUT_MIME "' LIMIT 2;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return rc == SQLITE_DONE ? FLY_ERR_NOT_FOUND : FLY_ERR_IO;
+    }
+
+    const unsigned char *sha_col = sqlite3_column_text(st, 0);
+    if (sha_col == nullptr || strlen((const char *)sha_col) != 64 || strncmp((const char *)sha_col, id, id_len) != 0) {
+        sqlite3_finalize(st);
+        return FLY_ERR_NOT_FOUND;
+    }
+    char full_sha[65];
+    snprintf(full_sha, sizeof(full_sha), "%s", (const char *)sha_col);
+    const char *data = sqlite3_column_blob(st, 1);
+    size_t dlen = (size_t)sqlite3_column_bytes(st, 1);
+    char *copy = fly_heap_strndup(data != nullptr ? data : "", dlen);
+    if (copy == nullptr) {
+        sqlite3_finalize(st);
+        return FLY_ERR_NO_MEMORY;
+    }
+
+    /* Fail loudly if a 12-char prefix collides with another saved output. */
+    int rc2 = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc2 == SQLITE_ROW) {
+        free(copy);
+        return FLY_ERR_VALIDATION;
+    }
+
+    /* Enforce project boundary when metadata exists for this output. */
+    if (cwd != nullptr && cwd[0] != '\0') {
+        sqlite3_stmt *mst = nullptr;
+        if (sqlite3_prepare_v2(store->db,
+                               "SELECT EXISTS(SELECT 1 FROM output_meta WHERE sha256 = ?1), "
+                               "EXISTS(SELECT 1 FROM output_meta WHERE sha256 = ?1 AND cwd = ?2);",
+                               -1, &mst, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(mst, 1, full_sha, -1, SQLITE_STATIC);
+            sqlite3_bind_text(mst, 2, cwd, -1, SQLITE_STATIC);
+            if (sqlite3_step(mst) == SQLITE_ROW) {
+                int has_any = sqlite3_column_int(mst, 0);
+                int has_cwd = sqlite3_column_int(mst, 1);
+                if (has_any && !has_cwd) {
+                    sqlite3_finalize(mst);
+                    free(copy);
+                    return FLY_ERR_NOT_FOUND;
+                }
+            }
+            sqlite3_finalize(mst);
+        }
+    }
+
+    *out_text = copy;
+    *out_len = dlen;
     return FLY_OK;
 }
 
 fly_status_t fly_store_output_get(fly_store_t *store, const char *id, char **out_text, size_t *out_len) {
-    if (store == nullptr || id == nullptr || strlen(id) != 12 || strspn(id, "0123456789abcdef") != 12) return FLY_ERR_NOT_FOUND;
-    sqlite3_stmt *st = nullptr;
-    if (sqlite3_prepare_v2(store->db, "SELECT data FROM blobs WHERE sha256 >= ?1 AND sha256 < ?1 || 'g' AND mime_type = '" OUTPUT_MIME "' LIMIT 1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
-    sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
-    int rc = sqlite3_step(st);
-    fly_status_t s = rc == SQLITE_ROW ? FLY_OK : rc == SQLITE_DONE ? FLY_ERR_NOT_FOUND : FLY_ERR_IO;
-    if (s == FLY_OK) {
-        const char *data = sqlite3_column_blob(st, 0);
-        *out_len = (size_t)sqlite3_column_bytes(st, 0);
-        *out_text = fly_heap_strndup(data != nullptr ? data : "", *out_len);
-        if (*out_text == nullptr) s = FLY_ERR_NO_MEMORY;
-    }
-    sqlite3_finalize(st);
-    return s;
+    return fly_store_output_get_cwd(store, id, nullptr, out_text, out_len);
+}
+
+fly_status_t fly_store_output_savings_reset(fly_store_t *store) {
+    if (store == nullptr) return FLY_ERR_INVALID_ARG;
+    return sqlite3_exec(store->db, "DELETE FROM output_savings;", nullptr, nullptr, nullptr) == SQLITE_OK ? FLY_OK : FLY_ERR_IO;
 }
 
 fly_status_t fly_store_output_saving_add(fly_store_t *store, const char *filter, size_t bytes_in, size_t bytes_out) {

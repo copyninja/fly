@@ -27,7 +27,7 @@ tool_mode        = "auto"               # auto | ask | readonly (saved by /mode 
 tool_allow       = ""                   # optional CSV: a tool ("mcp__github__*"), "bash:make test" or "write:docs/"
 sandbox_allowed  = true                 # macOS: limit commands that run without asking in ask and readonly mode (see below)
 sandbox_auto     = false                # macOS: the same limits for every bash command in auto mode
-short_output     = true                 # shorten long command output before the model reads it (saved by /short-output; see below; the key is omitted when true, since true is the default)
+short_output     = true                 # shorten long command output before the model reads it (saved by /short-output)
 prompt_cache     = true                 # Claude only: reuse the earlier conversation at a lower price (writing the cache costs 1.25x input; restart to apply)
 xray             = "meta"               # meta | full (opt-in redacted wire JSON capture for /xray; metadata spans are always on in memory)
 tool_deny        = ""                   # optional CSV globs always blocked (e.g. "bash:rm -rf")
@@ -143,7 +143,7 @@ The tool row shows the size before and after, and **Show full output** shows the
 ```toml
 [output_filters.terraform]
 match     = "terraform plan"            # the words the command starts with
-drop      = ["Refreshing state", "^$"]  # hide lines matching any of these (extended regular expressions)
+drop      = ["Refreshing state", "^$"]  # hide lines matching any of these (PCRE2 regular expressions; POSIX ERE in builds without the script SDK)
 # keep    = ["^Plan:", "^  # "]         # or show only lines matching one of these
 max_lines = 100                         # then only the last 100
 ```
