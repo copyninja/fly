@@ -72,6 +72,14 @@ typedef enum {
     FLY_APPROVE_SESSION = 8, /* added to one of those: only for this session */
 } fly_approval_t;
 
+typedef struct fly_remote_server {
+    char name[64];         /* [remotes.<name>] identifier */
+    char host[192];        /* SSH target, e.g. user@host or ~/.ssh/config alias */
+    char port[16];         /* optional TCP port digits (empty = ssh default) */
+    char fly_bin[192];     /* remote fly executable path (default: "fly") */
+    char default_cwd[512]; /* optional remote folder */
+} fly_remote_server_t;
+
 typedef struct fly_runtime {
     fly_runtime_opts_t      opts;
     char                    cwd[1024];
@@ -105,6 +113,8 @@ typedef struct fly_runtime {
     size_t                  mcp_servers_len;
     char                  **mcp_commands;
     size_t                  mcp_commands_len;
+    fly_remote_server_t    *remotes;
+    size_t                  remote_count;
     fly_lsp_server_t      **lsp_servers;
     size_t                  lsp_servers_len;
     int                     subagent_depth;
@@ -151,6 +161,12 @@ void                       fly_runtime_mcp_commands_load(fly_runtime_t *rt);
 [[nodiscard]] fly_status_t fly_runtime_mcp_command_remove(fly_runtime_t *rt, size_t idx);
 void                       fly_runtime_mcp_write_toml(const fly_runtime_t *rt, FILE *fp);
 [[nodiscard]] fly_status_t fly_runtime_mcp_reload(fly_runtime_t *rt, size_t *out_connected);
+
+/* Saved SSH remote fly servers ([remotes.<name>] in config.toml). */
+void                       fly_runtime_remotes_load(fly_runtime_t *rt);
+[[nodiscard]] fly_status_t fly_runtime_remote_add(fly_runtime_t *rt, const fly_remote_server_t *srv);
+[[nodiscard]] fly_status_t fly_runtime_remote_remove(fly_runtime_t *rt, size_t idx);
+void                       fly_runtime_remotes_write_toml(const fly_runtime_t *rt, FILE *fp);
 
 [[nodiscard]] fly_status_t fly_runtime_set_model(fly_runtime_t *rt, const char *provider, const char *model_id);
 [[nodiscard]] fly_status_t fly_runtime_set_thinking(fly_runtime_t *rt, const char *level_str);

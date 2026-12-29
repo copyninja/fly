@@ -1275,6 +1275,7 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
 
     /* Load configured MCP server commands regardless of trust so /config preserves them. */
     fly_runtime_mcp_commands_load(rt);
+    fly_runtime_remotes_load(rt);
 
     /* Connect optional out-of-process stdio tool servers from TOML config. */
     if (opts->api != nullptr && !project_denied) {
@@ -1412,6 +1413,9 @@ void fly_runtime_destroy(fly_runtime_t *rt) {
     free(rt->mcp_commands);
     rt->mcp_commands = nullptr;
     rt->mcp_commands_len = 0;
+    free(rt->remotes);
+    rt->remotes = nullptr;
+    rt->remote_count = 0;
     for (size_t i = 0; i < rt->lsp_servers_len; ++i) {
         fly_lsp_server_close(rt->lsp_servers[i]);
     }
@@ -1708,6 +1712,119 @@ void fly_runtime_mcp_write_toml(const fly_runtime_t *rt, FILE *fp) {
         fputs("\",\n", fp);
     }
     fputs("]\n", fp);
+}
+
+static bool valid_remote_name(const char *s) {
+    if (!s || !s[0] || strlen(s) >= 64u) return false;
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+    }
+    return true;
+}
+
+static bool valid_remote_host(const char *s) {
+    if (!s || !s[0] || s[0] == '-' || strlen(s) >= 192u) return false;
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= ' ' || c == 0x7f || c == ';' || c == '|' || c == '&' || c == '$' ||
+            c == '`' || c == '\'' || c == '"' || c == '\\') return false;
+    }
+    return true;
+}
+
+static bool valid_remote_port(const char *s) {
+    if (!s || !s[0]) return true;
+    if (strlen(s) > 5u) return false;
+    for (const char *p = s; *p; ++p) if (*p < '0' || *p > '9') return false;
+    long v = strtol(s, nullptr, 10);
+    return v >= 1 && v <= 65535;
+}
+
+static bool valid_remote_bin(const char *s) {
+    if (!s || !s[0]) return true;
+    if (strlen(s) >= 192u || s[0] == '-') return false;
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '/' || c == '.' ||
+              c == '-' || c == '_' || c == '~')) return false;
+    }
+    return true;
+}
+
+void fly_runtime_remotes_load(fly_runtime_t *rt) {
+    if (!rt) return;
+    free(rt->remotes);
+    rt->remotes = nullptr;
+    rt->remote_count = 0;
+
+    for (size_t i = 0; i < rt->config.len; ++i) {
+        const char *k = rt->config.entries[i].key;
+        if (!k || strncmp(k, "remotes.", 8) != 0) continue;
+        const char *rest = k + 8;
+        const char *dot = strchr(rest, '.');
+        if (!dot || dot == rest || strcmp(dot + 1, "host") != 0) continue;
+        size_t nlen = (size_t)(dot - rest);
+        if (nlen >= 64u) continue;
+        fly_remote_server_t srv = {};
+        memcpy(srv.name, rest, nlen);
+        srv.name[nlen] = '\0';
+        char key[160];
+        snprintf(key, sizeof(key), "remotes.%s.host", srv.name);
+        snprintf(srv.host, sizeof(srv.host), "%s", fly_toml_get_str(&rt->config, key, ""));
+        snprintf(key, sizeof(key), "remotes.%s.port", srv.name);
+        snprintf(srv.port, sizeof(srv.port), "%s", fly_toml_get_str(&rt->config, key, ""));
+        snprintf(key, sizeof(key), "remotes.%s.fly_bin", srv.name);
+        snprintf(srv.fly_bin, sizeof(srv.fly_bin), "%s", fly_toml_get_str(&rt->config, key, "fly"));
+        snprintf(key, sizeof(key), "remotes.%s.default_cwd", srv.name);
+        snprintf(srv.default_cwd, sizeof(srv.default_cwd), "%s", fly_toml_get_str(&rt->config, key, ""));
+        (void)fly_runtime_remote_add(rt, &srv);
+    }
+}
+
+fly_status_t fly_runtime_remote_add(fly_runtime_t *rt, const fly_remote_server_t *srv) {
+    if (!rt || !srv) return FLY_ERR_INVALID_ARG;
+    if (!valid_remote_name(srv->name) || !valid_remote_host(srv->host) ||
+        !valid_remote_port(srv->port) || !valid_remote_bin(srv->fly_bin)) {
+        return FLY_ERR_INVALID_ARG;
+    }
+    fly_remote_server_t clean = *srv;
+    if (!clean.fly_bin[0]) snprintf(clean.fly_bin, sizeof(clean.fly_bin), "fly");
+    for (size_t i = 0; i < rt->remote_count; ++i) {
+        if (strcmp(rt->remotes[i].name, clean.name) == 0) {
+            rt->remotes[i] = clean;
+            return FLY_OK;
+        }
+    }
+    fly_remote_server_t *g = realloc(rt->remotes, (rt->remote_count + 1u) * sizeof(*g));
+    if (!g) return FLY_ERR_NO_MEMORY;
+    rt->remotes = g;
+    rt->remotes[rt->remote_count++] = clean;
+    return FLY_OK;
+}
+
+fly_status_t fly_runtime_remote_remove(fly_runtime_t *rt, size_t idx) {
+    if (!rt || idx >= rt->remote_count) return FLY_ERR_INVALID_ARG;
+    if (idx + 1u < rt->remote_count) {
+        memmove(&rt->remotes[idx], &rt->remotes[idx + 1u],
+                (rt->remote_count - idx - 1u) * sizeof(*rt->remotes));
+    }
+    rt->remote_count--;
+    return FLY_OK;
+}
+
+void fly_runtime_remotes_write_toml(const fly_runtime_t *rt, FILE *fp) {
+    if (!rt || !fp) return;
+    for (size_t i = 0; i < rt->remote_count; ++i) {
+        const fly_remote_server_t *r = &rt->remotes[i];
+        fprintf(fp, "\n[remotes.%s]\n", r->name);
+        write_toml_str_line(fp, "host", r->host);
+        if (r->port[0]) write_toml_str_line(fp, "port", r->port);
+        if (r->fly_bin[0] && strcmp(r->fly_bin, "fly") != 0) write_toml_str_line(fp, "fly_bin", r->fly_bin);
+        if (r->default_cwd[0]) write_toml_str_line(fp, "default_cwd", r->default_cwd);
+    }
 }
 
 fly_status_t fly_runtime_mcp_reload(fly_runtime_t *rt, size_t *out_connected) {

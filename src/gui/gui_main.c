@@ -1444,6 +1444,11 @@ static bool stop_main(gui_app_t *app) {
     }
     if (!app->is_streaming) return false;
     app->main_stopped = true;
+    if (app->remote_conn != nullptr) {
+        (void)fly_remote_abort(app->remote_conn);
+        snprintf(app->status_msg, sizeof(app->status_msg), "Stopping remote...");
+        return true;
+    }
     fly_agent_abort(&app->rt->agent);
     approval_cancel(app, -1);
     snprintf(app->status_msg, sizeof(app->status_msg), "Stopping...");
@@ -1468,6 +1473,11 @@ static void normalize_focus(gui_app_t *app) {
         case FOCUS_CFG_MODEL: case FOCUS_CFG_AUX: case FOCUS_CFG_URL: case FOCUS_CFG_KEY: case FOCUS_CFG_NAME:
             ok = settings_open(app) && app->cfg_tab == 0; break;
         case FOCUS_CFG_MCP:    ok = settings_open(app) && app->cfg_tab == 3; break;
+        case FOCUS_CFG_REM_NAME:
+        case FOCUS_CFG_REM_HOST:
+        case FOCUS_CFG_REM_PORT:
+        case FOCUS_CFG_REM_BIN:
+            ok = settings_open(app) && app->cfg_tab == 4; break;
         case FOCUS_PALETTE:    ok = app->show_palette; break;
         case FOCUS_MODELS:     ok = app->show_models; break;
         case FOCUS_EXP_DIR: case FOCUS_EXP_NAME: ok = app->show_export; break;
@@ -2744,6 +2754,30 @@ static void *bg_worker_thread_main(void *arg) {
 
 static void launch_single_prompt(gui_app_t *app, const char *raw) {
     if (!app || !raw || !raw[0] || !app->rt) return;
+    if (app->remote_conn != nullptr) {
+        if (app->is_streaming) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "Remote session is already working");
+            return;
+        }
+        undo_drop_file_offer(app);
+        app->main_stopped = false;
+        fly_blocks_push(&app->blocks, FLY_BLK_USER, "You", raw, false);
+        app->active_prose_id = 0;
+        app->active_think_id = 0;
+        app->stream_start_ms = fly_now_ms();
+        app->stream_chars = 0;
+        app->is_streaming = true;
+        char err[256] = "";
+        if (!fly_remote_prompt(app->remote_conn, raw, err, sizeof(err))) {
+            app->is_streaming = false;
+            fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Remote Error", err[0] ? err : "Failed to send remote prompt", false);
+            snprintf(app->status_msg, sizeof(app->status_msg), "Remote error");
+        } else {
+            snprintf(app->status_msg, sizeof(app->status_msg), "Streaming from %s...", app->remote_active_name);
+        }
+        app->auto_scroll |= app->stream_follow;
+        return;
+    }
     if (bg_find_slot_by_sid(app, app->rt->session.id) >= 0) {
         snprintf(app->status_msg, sizeof(app->status_msg), "This session is already working");
         return;
@@ -3945,6 +3979,61 @@ static void drain_agent_events(gui_app_t *app) {
                 snprintf(app->model_test_msg, sizeof(app->model_test_msg), "%s", e->text ? e->text : (e->is_error ? "Failed" : "OK"));
                 snprintf(app->status_msg, sizeof(app->status_msg), "%s", e->is_error ? "Model test failed" : "Model test OK");
                 break;
+            case UI_EV_REMOTE_DONE: {
+                if (app->remote_worker_active) {
+                    pthread_join(app->remote_worker, nullptr);
+                    app->remote_worker_active = false;
+                }
+                app->remote_busy = false;
+                app->remote_msg_ok = !e->is_error;
+                snprintf(app->remote_msg, sizeof(app->remote_msg), "%s", e->text ? e->text : (e->is_error ? "SSH failed" : "OK"));
+                typedef struct rem_res_hdr {
+                    int                     op;
+                    char                    name[64];
+                    fly_remote_conn_t      *conn;
+                    fly_remote_state_t      state;
+                    fly_workspace_record_t *ws_list;
+                    size_t                  ws_count;
+                    fly_remote_dir_list_t   dirs;
+                } rem_res_hdr_t;
+                rem_res_hdr_t *rr = (rem_res_hdr_t *)app->pending_remote_result;
+                app->pending_remote_result = nullptr;
+                if (rr != nullptr) {
+                    if (!e->is_error) {
+                        if (rr->op == 1) { /* connect */
+                            if (app->remote_conn) fly_remote_disconnect(app->remote_conn);
+                            app->remote_conn = rr->conn;
+                            rr->conn = nullptr;
+                            snprintf(app->remote_active_name, sizeof(app->remote_active_name), "%s", rr->name);
+                            app->remote_state = rr->state;
+                            free(app->remote_workspaces);
+                            app->remote_workspaces = rr->ws_list;
+                            app->remote_ws_count = rr->ws_count;
+                            rr->ws_list = nullptr;
+                            rr->ws_count = 0;
+                            snprintf(app->status_msg, sizeof(app->status_msg), "Connected to %s", rr->name);
+                        } else if (rr->op == 2 || rr->op == 3) { /* ws_open / set_cwd */
+                            app->remote_state = rr->state;
+                            app->show_remote_dirs = false;
+                            snprintf(app->status_msg, sizeof(app->status_msg), "Remote folder: %.60s", rr->state.cwd);
+                        } else if (rr->op == 4) { /* list_dirs */
+                            fly_remote_dir_list_free(&app->remote_dirs);
+                            app->remote_dirs = rr->dirs;
+                            memset(&rr->dirs, 0, sizeof(rr->dirs));
+                            app->remote_dirs_err[0] = '\0';
+                            app->show_remote_dirs = true;
+                        }
+                    } else if (rr->op == 4) {
+                        snprintf(app->remote_dirs_err, sizeof(app->remote_dirs_err), "%s", app->remote_msg);
+                    }
+                    if (rr->conn) fly_remote_disconnect(rr->conn);
+                    free(rr->ws_list);
+                    fly_remote_dir_list_free(&rr->dirs);
+                    free(rr);
+                }
+                if (e->is_error) snprintf(app->status_msg, sizeof(app->status_msg), "SSH: %.80s", app->remote_msg);
+                break;
+            }
             case UI_EV_HOT_MOD_DONE: {
                 if (app->hot_mod_worker_active) {
                     pthread_join(app->hot_mod_worker, nullptr);
@@ -5235,6 +5324,14 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         app->auto_scroll = true;
         return;
     }
+    if (strcmp(raw, "/remote") == 0) {
+        app->show_drawer = true;
+        app->drawer_mode = 3;
+        app->cfg_tab = 4;
+        app->focus = FOCUS_CFG_REM_NAME;
+        input_sel_clear(app);
+        return;
+    }
     if (strcmp(raw, "/mcp") == 0) {
         fly_buf_t mb;
         fly_buf_init(&mb);
@@ -6501,7 +6598,7 @@ static bool persist_skip_managed_key(const char *k) {
     for (size_t i = 0; i < sizeof(k_exact) / sizeof(k_exact[0]); i++) {
         if (strcmp(k, k_exact[i]) == 0) return true;
     }
-    if (strncmp(k, "providers.", 10) == 0) return true;
+    if (strncmp(k, "providers.", 10) == 0 || strncmp(k, "remotes.", 8) == 0) return true;
     return false;
 }
 
@@ -6550,6 +6647,7 @@ static bool persist_config_toml(const fly_runtime_t *rt, const char *prov, const
     }
     fly_runtime_profiles_write_toml(rt, fp);
     fly_runtime_mcp_write_toml(rt, fp);
+    fly_runtime_remotes_write_toml(rt, fp);
     /* Preserve all other sections ([lsp], [guardrails], [web.search], [web.fetch], [stdio_tools], etc.). */
     fly_toml_write_filtered(&rt->config, fp, persist_skip_managed_or_toplevel);
     if (fclose(fp) != 0) {
@@ -6612,6 +6710,172 @@ static void add_mcp_server(gui_app_t *app) {
     app->cfg_mcp_cmd_len = 0;
     app->cfg_mcp_cmd_caret = 0;
     snprintf(app->status_msg, sizeof(app->status_msg), "Added MCP server (click Reload)");
+}
+
+typedef struct rem_res_hdr_t {
+    int                     op; /* 0=test, 1=connect, 2=ws_open, 3=set_cwd, 4=list_dirs */
+    char                    name[64];
+    fly_remote_conn_t      *conn;
+    fly_remote_state_t      state;
+    fly_workspace_record_t *ws_list;
+    size_t                  ws_count;
+    fly_remote_dir_list_t   dirs;
+} rem_res_hdr_t;
+
+typedef struct rem_job_t {
+    gui_app_t          *app;
+    int                 op;
+    fly_remote_server_t srv;
+    fly_remote_conn_t  *conn;
+    char                arg[1024];
+    bool                show_hidden;
+} rem_job_t;
+
+static void remote_stream_event_cb(
+    fly_remote_ev_kind_t kind,
+    const char          *tool_name,
+    const char          *tool_call_id,
+    const char          *text,
+    bool                 is_error,
+    void                *ctx
+) {
+    gui_app_t *app = (gui_app_t *)ctx;
+    if (!app) return;
+    switch (kind) {
+        case FLY_REM_EV_TEXT_DELTA:
+            if (text && text[0]) ui_ev_push_id_sid(&app->evq, UI_EV_TEXT_DELTA, nullptr, nullptr, nullptr, text, false);
+            break;
+        case FLY_REM_EV_THINKING_DELTA:
+            if (text && text[0]) ui_ev_push_id_sid(&app->evq, UI_EV_THINKING_DELTA, nullptr, nullptr, nullptr, text, false);
+            break;
+        case FLY_REM_EV_TOOL_START:
+            ui_ev_push_id_sid(&app->evq, UI_EV_TOOL_START, tool_name, tool_call_id, nullptr, nullptr, false);
+            break;
+        case FLY_REM_EV_TOOL_UPDATE:
+            ui_ev_push_id_sid(&app->evq, UI_EV_TOOL_UPDATE, tool_name, tool_call_id, nullptr, text, false);
+            break;
+        case FLY_REM_EV_TOOL_END:
+            ui_ev_push_id_sid(&app->evq, UI_EV_TOOL_END, tool_name, tool_call_id, nullptr, text, is_error);
+            break;
+        case FLY_REM_EV_ERROR:
+            ui_ev_push_id_sid(&app->evq, UI_EV_ERROR, tool_name, nullptr, nullptr, text, true);
+            break;
+        case FLY_REM_EV_SETTLED:
+            ui_ev_push_id_sid(&app->evq, UI_EV_RUN_DONE, nullptr, nullptr, nullptr, text, is_error);
+            break;
+    }
+}
+
+static void *remote_worker_main(void *arg) {
+    rem_job_t *j = (rem_job_t *)arg;
+    gui_app_t *app = j->app;
+    char err[256] = "";
+    char msg[256] = "";
+    bool ok = false;
+
+    rem_res_hdr_t *res = calloc(1, sizeof(*res));
+    if (res) {
+        res->op = j->op;
+        snprintf(res->name, sizeof(res->name), "%s", j->srv.name);
+        if (j->op == 0) {
+            ok = fly_remote_ping(&j->srv, msg, sizeof(msg), err, sizeof(err));
+        } else if (j->op == 1) {
+            res->conn = fly_remote_connect(&j->srv, &res->state, remote_stream_event_cb, app, err, sizeof(err));
+            if (res->conn) {
+                ok = true;
+                (void)fly_remote_workspace_list(res->conn, &res->ws_list, &res->ws_count, nullptr, 0);
+                snprintf(msg, sizeof(msg), "Connected to %s (%s)", j->srv.name, res->state.cwd[0] ? res->state.cwd : "~");
+            }
+        } else if (j->op == 2) {
+            ok = fly_remote_workspace_open(j->conn, j->arg, &res->state, err, sizeof(err));
+            if (ok) snprintf(msg, sizeof(msg), "Switched remote workspace to %s", res->state.workspace_name[0] ? res->state.workspace_name : res->state.cwd);
+        } else if (j->op == 3) {
+            ok = fly_remote_set_cwd(j->conn, j->arg, &res->state, err, sizeof(err));
+            if (ok) snprintf(msg, sizeof(msg), "Remote folder: %s", res->state.cwd);
+        } else if (j->op == 4) {
+            ok = fly_remote_list_dirs(j->conn, j->arg, j->show_hidden, &res->dirs, err, sizeof(err));
+            if (ok) snprintf(msg, sizeof(msg), "%s", res->dirs.path);
+        }
+    } else {
+        snprintf(err, sizeof(err), "Out of memory");
+    }
+    app->pending_remote_result = res;
+    ui_ev_push(&app->evq, UI_EV_REMOTE_DONE, j->srv.name, ok ? msg : (err[0] ? err : "SSH failed"), !ok);
+    free(j);
+    return nullptr;
+}
+
+static void start_remote_op(gui_app_t *app, int op, const fly_remote_server_t *srv, const char *arg, bool show_hidden) {
+    if (!app || app->remote_busy) return;
+    if ((op == 2 || op == 3 || op == 4) && !app->remote_conn) return;
+    rem_job_t *j = calloc(1, sizeof(*j));
+    if (!j) return;
+    j->app = app;
+    j->op = op;
+    if (srv) j->srv = *srv;
+    else snprintf(j->srv.name, sizeof(j->srv.name), "%s", app->remote_active_name);
+    j->conn = app->remote_conn;
+    if (arg) snprintf(j->arg, sizeof(j->arg), "%s", arg);
+    j->show_hidden = show_hidden;
+    app->remote_busy = true;
+    app->remote_msg_ok = true;
+    snprintf(app->remote_msg, sizeof(app->remote_msg), op == 0 ? "Testing SSH..." : "Running SSH...");
+    if (pthread_create(&app->remote_worker, nullptr, remote_worker_main, j) == 0) {
+        app->remote_worker_active = true;
+    } else {
+        free(j);
+        app->remote_busy = false;
+        app->remote_msg_ok = false;
+        snprintf(app->remote_msg, sizeof(app->remote_msg), "Failed to start SSH thread");
+    }
+}
+
+static void remote_disconnect_active(gui_app_t *app) {
+    if (!app) return;
+    if (app->remote_worker_active) {
+        pthread_join(app->remote_worker, nullptr);
+        app->remote_worker_active = false;
+    }
+    app->remote_busy = false;
+    if (app->remote_conn) {
+        fly_remote_disconnect(app->remote_conn);
+        app->remote_conn = nullptr;
+    }
+    if (app->is_streaming && !app->worker_active && !app->shell_running) {
+        app->is_streaming = false;
+        fly_blocks_stop_running(&app->blocks);
+    }
+    app->remote_active_name[0] = '\0';
+    memset(&app->remote_state, 0, sizeof(app->remote_state));
+    free(app->remote_workspaces);
+    app->remote_workspaces = nullptr;
+    app->remote_ws_count = 0;
+    app->show_remote_dirs = false;
+    fly_remote_dir_list_free(&app->remote_dirs);
+    snprintf(app->remote_msg, sizeof(app->remote_msg), "Disconnected");
+    app->remote_msg_ok = true;
+}
+
+static void add_remote_server(gui_app_t *app) {
+    if (!app || !app->rt) return;
+    fly_remote_server_t srv = {};
+    snprintf(srv.name, sizeof(srv.name), "%s", app->cfg_rem_name);
+    snprintf(srv.host, sizeof(srv.host), "%s", app->cfg_rem_host);
+    snprintf(srv.port, sizeof(srv.port), "%s", app->cfg_rem_port);
+    snprintf(srv.fly_bin, sizeof(srv.fly_bin), "%s", app->cfg_rem_bin_len ? app->cfg_rem_bin : "fly");
+    if (fly_runtime_remote_add(app->rt, &srv) != FLY_OK) {
+        app->remote_msg_ok = false;
+        snprintf(app->remote_msg, sizeof(app->remote_msg), "Invalid server (use name [a-z0-9_-], user@host, numeric port)");
+        return;
+    }
+    (void)persist_config_toml(app->rt, app->rt->provider_buf, app->rt->model_buf, app->rt->base_url_buf);
+    app->cfg_rem_name[0] = '\0'; app->cfg_rem_name_len = 0; app->cfg_rem_name_caret = 0;
+    app->cfg_rem_host[0] = '\0'; app->cfg_rem_host_len = 0; app->cfg_rem_host_caret = 0;
+    app->cfg_rem_port[0] = '\0'; app->cfg_rem_port_len = 0; app->cfg_rem_port_caret = 0;
+    app->cfg_rem_bin[0] = '\0'; app->cfg_rem_bin_len = 0; app->cfg_rem_bin_caret = 0;
+    app->remote_msg_ok = true;
+    snprintf(app->remote_msg, sizeof(app->remote_msg), "Saved SSH server '%s'", srv.name);
+    snprintf(app->status_msg, sizeof(app->status_msg), "Saved SSH server '%s'", srv.name);
 }
 
 static void save_config_modal(gui_app_t *app) {
@@ -7717,6 +7981,18 @@ static void draw_caret_overlay(gui_app_t *app) {
         } else if (app->focus == FOCUS_CFG_MCP) {
             box_id = CLAY_ID("CfgMcpCmd"); text = app->cfg_mcp_cmd; text_len = app->cfg_mcp_cmd_len; caret = app->cfg_mcp_cmd_caret;
             pad_x = 12.0f; pad_y = 8.0f; font_size = 13; multiline = false;
+        } else if (app->focus == FOCUS_CFG_REM_NAME) {
+            box_id = CLAY_ID("CfgRemName"); text = app->cfg_rem_name; text_len = app->cfg_rem_name_len; caret = app->cfg_rem_name_caret;
+            pad_x = 10.0f; pad_y = 8.0f; font_size = 13; multiline = false;
+        } else if (app->focus == FOCUS_CFG_REM_HOST) {
+            box_id = CLAY_ID("CfgRemHost"); text = app->cfg_rem_host; text_len = app->cfg_rem_host_len; caret = app->cfg_rem_host_caret;
+            pad_x = 10.0f; pad_y = 8.0f; font_size = 13; multiline = false;
+        } else if (app->focus == FOCUS_CFG_REM_PORT) {
+            box_id = CLAY_ID("CfgRemPort"); text = app->cfg_rem_port; text_len = app->cfg_rem_port_len; caret = app->cfg_rem_port_caret;
+            pad_x = 10.0f; pad_y = 8.0f; font_size = 13; multiline = false;
+        } else if (app->focus == FOCUS_CFG_REM_BIN) {
+            box_id = CLAY_ID("CfgRemBin"); text = app->cfg_rem_bin; text_len = app->cfg_rem_bin_len; caret = app->cfg_rem_bin_caret;
+            pad_x = 10.0f; pad_y = 8.0f; font_size = 13; multiline = false;
         } else if (app->focus == FOCUS_CFG_MODEL) {
             box_id = CLAY_ID("CfgModel"); text = app->cfg_model; text_len = app->cfg_model_len; caret = app->cfg_model_caret;
             pad_x = 12.0f; pad_y = 8.0f; font_size = 13; multiline = false;
@@ -10091,10 +10367,58 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
         }) {
             CLAY_TEXT(CLAY_STRING("Workspaces"),
                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11, .textColor = th->text_dim }));
+            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+            CLAY({
+                .id = CLAY_ID("RemOpenCfg"),
+                .layout = { .padding = { 4, 4, 1, 1 } },
+                .backgroundColor = Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                .cornerRadius = CLAY_CORNER_RADIUS(4),
+            }) {
+                CLAY_TEXT(str_arena_cstr(&app->sarena, app->remote_conn ? "Remote" : "+ SSH"),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = app->remote_conn ? th->green : th->accent }));
+            }
         }
-        if (app->workspace_count == 0) {
+        if (app->remote_conn != nullptr) {
+            char rlbl[192];
+            const char *rcwd = app->remote_state.cwd[0] ? app->remote_state.cwd : "~";
+            snprintf(rlbl, sizeof(rlbl), "%s · %s", app->remote_active_name, rcwd);
+            CLAY({
+                .layout = {
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                    .sizing = { CLAY_SIZING_FIXED(w), CLAY_SIZING_FIT(0) },
+                    .padding = { 8, 8, 4, 4 },
+                    .childGap = 4,
+                },
+                .backgroundColor = th->card,
+                .cornerRadius = CLAY_CORNER_RADIUS(6),
+            }) {
+                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+                    CLAY({ .layout = { .sizing = { CLAY_SIZING_FIXED(6), CLAY_SIZING_FIXED(6) } }, .backgroundColor = th->green, .cornerRadius = CLAY_CORNER_RADIUS(3) }) {}
+                    CLAY_TEXT(fit_text(app, rlbl, FLY_FONT_MONO, 10, w - 30.0f, false),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->text_hi }));
+                }
+                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 6 } }) {
+                    CLAY({
+                        .id = CLAY_ID("RemBrowseBtn"),
+                        .layout = { .padding = { 6, 6, 2, 2 } },
+                        .backgroundColor = Clay_Hovered() ? th->card_hi : th->bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(4),
+                    }) { CLAY_TEXT(CLAY_STRING("Browse folder"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = th->accent })); }
+                    CLAY({
+                        .id = CLAY_ID("RemDiscBtn"),
+                        .layout = { .padding = { 6, 6, 2, 2 } },
+                        .backgroundColor = Clay_Hovered() ? th->err_bg : th->bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(4),
+                    }) { CLAY_TEXT(CLAY_STRING("Disconnect"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = th->red })); }
+                }
+            }
+        }
+        const fly_workspace_record_t *ws_items = app->remote_conn ? app->remote_workspaces : app->workspaces;
+        size_t ws_total = app->remote_conn ? app->remote_ws_count : app->workspace_count;
+        const char *ws_act_id = app->remote_conn ? app->remote_state.workspace_id : active_ws;
+        if (ws_total == 0) {
             CLAY({ .layout = { .padding = { 8, 8, 2, 4 } } }) {
-                CLAY_TEXT(CLAY_STRING("None yet — /workspace add"),
+                CLAY_TEXT(str_arena_cstr(&app->sarena, app->remote_conn ? "No remote workspaces — Browse folder" : "None yet — /workspace add"),
                           CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 11, .textColor = th->text_dim }));
             }
         } else {
@@ -10106,9 +10430,9 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
                     .childGap = 1,
                 },
             }) {
-                for (size_t wi = 0; wi < app->workspace_count; wi++) {
-                    const fly_workspace_record_t *ws = &app->workspaces[wi];
-                    bool wact = active_ws[0] != '\0' && strcmp(ws->id, active_ws) == 0;
+                for (size_t wi = 0; wi < ws_total; wi++) {
+                    const fly_workspace_record_t *ws = &ws_items[wi];
+                    bool wact = ws_act_id[0] != '\0' && strcmp(ws->id, ws_act_id) == 0;
                     CLAY({
                         .id = CLAY_IDI("WsRow", (uint32_t)wi),
                         .layout = {
@@ -10231,12 +10555,39 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
 
 static bool sessions_sidebar_click(gui_app_t *app) {
     if (!app->show_sidebar || app->sidebar_tab != 2) return false;
-    if (app->workspace_count > 0 && Clay_PointerOver(CLAY_ID("WsList"))) {
-        for (size_t wi = 0; wi < app->workspace_count; wi++) {
+    if (Clay_PointerOver(CLAY_ID("RemOpenCfg"))) {
+        app->show_drawer = true;
+        app->drawer_mode = 3;
+        app->cfg_tab = 4;
+        app->focus = FOCUS_CFG_REM_NAME;
+        input_sel_clear(app);
+        return true;
+    }
+    if (app->remote_conn != nullptr) {
+        if (Clay_PointerOver(CLAY_ID("RemBrowseBtn"))) {
+            app->show_remote_dirs = true;
+            app->remote_dirs_err[0] = '\0';
+            start_remote_op(app, 4, nullptr, app->remote_state.cwd, app->remote_dirs_hidden);
+            return true;
+        }
+        if (Clay_PointerOver(CLAY_ID("RemDiscBtn"))) {
+            remote_disconnect_active(app);
+            snprintf(app->status_msg, sizeof(app->status_msg), "Disconnected from remote server");
+            return true;
+        }
+    }
+    const fly_workspace_record_t *ws_items = app->remote_conn ? app->remote_workspaces : app->workspaces;
+    size_t ws_total = app->remote_conn ? app->remote_ws_count : app->workspace_count;
+    if (ws_total > 0 && Clay_PointerOver(CLAY_ID("WsList"))) {
+        for (size_t wi = 0; wi < ws_total; wi++) {
             if (!Clay_PointerOver(CLAY_IDI("WsRow", (uint32_t)wi))) continue;
-            char cmd[160];
-            snprintf(cmd, sizeof(cmd), "/workspace open %s", app->workspaces[wi].name);
-            submit_prompt(app, cmd);
+            if (app->remote_conn != nullptr) {
+                start_remote_op(app, 2, nullptr, ws_items[wi].id, false);
+            } else {
+                char cmd[160];
+                snprintf(cmd, sizeof(cmd), "/workspace open %s", ws_items[wi].name);
+                submit_prompt(app, cmd);
+            }
             app->show_favorites = false;
             app->drawer_max = false;
             return true;
@@ -11973,6 +12324,14 @@ static edit_field_t active_edit_field(gui_app_t *app) {
             return (edit_field_t){ app->cfg_aux, &app->cfg_aux_len, &app->cfg_aux_caret, sizeof(app->cfg_aux), false };
         if (app->focus == FOCUS_CFG_MCP)
             return (edit_field_t){ app->cfg_mcp_cmd, &app->cfg_mcp_cmd_len, &app->cfg_mcp_cmd_caret, sizeof(app->cfg_mcp_cmd), false };
+        if (app->focus == FOCUS_CFG_REM_NAME)
+            return (edit_field_t){ app->cfg_rem_name, &app->cfg_rem_name_len, &app->cfg_rem_name_caret, sizeof(app->cfg_rem_name), false };
+        if (app->focus == FOCUS_CFG_REM_HOST)
+            return (edit_field_t){ app->cfg_rem_host, &app->cfg_rem_host_len, &app->cfg_rem_host_caret, sizeof(app->cfg_rem_host), false };
+        if (app->focus == FOCUS_CFG_REM_PORT)
+            return (edit_field_t){ app->cfg_rem_port, &app->cfg_rem_port_len, &app->cfg_rem_port_caret, sizeof(app->cfg_rem_port), false };
+        if (app->focus == FOCUS_CFG_REM_BIN)
+            return (edit_field_t){ app->cfg_rem_bin, &app->cfg_rem_bin_len, &app->cfg_rem_bin_caret, sizeof(app->cfg_rem_bin), false };
         if (app->focus == FOCUS_CFG_URL)
             return (edit_field_t){ app->cfg_url, &app->cfg_url_len, &app->cfg_url_caret, sizeof(app->cfg_url), false };
         if (app->focus == FOCUS_CFG_KEY)
@@ -14374,17 +14733,74 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         }
                         dirty = true;
                         break;
+                    } else if (app.show_remote_dirs && app.remote_conn &&
+                               Clay_PointerOver(Clay_GetElementId(CLAY_STRING("RemoteDirOverlay")))) {
+                        if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("RemDirClose")))) {
+                            app.show_remote_dirs = false;
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("RemDirUp")))) {
+                            if (app.remote_dirs.parent[0]) start_remote_op(&app, 4, nullptr, app.remote_dirs.parent, app.remote_dirs_hidden);
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("RemDirHidden")))) {
+                            app.remote_dirs_hidden = !app.remote_dirs_hidden;
+                            start_remote_op(&app, 4, nullptr, app.remote_dirs.path, app.remote_dirs_hidden);
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("RemDirSelect")))) {
+                            if (app.remote_dirs.path[0]) start_remote_op(&app, 3, nullptr, app.remote_dirs.path, false);
+                        } else {
+                            for (size_t di = 0; di < app.remote_dirs.count; di++) {
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("RemDirRow"), (uint32_t)di))) {
+                                    char next[1280];
+                                    snprintf(next, sizeof(next), "%s/%s",
+                                             strcmp(app.remote_dirs.path, "/") == 0 ? "" : app.remote_dirs.path,
+                                             app.remote_dirs.dirs[di].name);
+                                    start_remote_op(&app, 4, nullptr, next, app.remote_dirs_hidden);
+                                    break;
+                                }
+                            }
+                        }
+                        dirty = true;
+                        break;
                     } else if (settings_open(&app) &&
                                Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SettingsPage")))) {
-                        for (int t = 0; t < 4; t++) {
+                        for (int t = 0; t < 5; t++) {
                             if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgTab"), (uint32_t)t))) {
                                 app.cfg_tab = t;
                                 app.cfg_pick_target = 0;
-                                app.focus = (t == 0) ? FOCUS_CFG_MODEL : ((t == 3) ? FOCUS_CFG_MCP : FOCUS_COMPOSER);
+                                app.focus = (t == 0) ? FOCUS_CFG_MODEL : (t == 3) ? FOCUS_CFG_MCP : (t == 4) ? FOCUS_CFG_REM_NAME : FOCUS_COMPOSER;
                                 input_sel_clear(&app);
                                 dirty = true;
                                 break;
                             }
+                        }
+                        if (app.cfg_tab == 4) {
+                            for (size_t ri = 0; ri < app.rt->remote_count && ri < 16; ri++) {
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgRemTest"), (uint32_t)ri))) {
+                                    start_remote_op(&app, 0, &app.rt->remotes[ri], nullptr, false);
+                                    dirty = true;
+                                    break;
+                                }
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgRemConn"), (uint32_t)ri))) {
+                                    bool is_active = (app.remote_conn && strcmp(app.remote_active_name, app.rt->remotes[ri].name) == 0);
+                                    if (is_active) remote_disconnect_active(&app);
+                                    else start_remote_op(&app, 1, &app.rt->remotes[ri], nullptr, false);
+                                    dirty = true;
+                                    break;
+                                }
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CfgRemDel"), (uint32_t)ri))) {
+                                    if (app.remote_conn && strcmp(app.remote_active_name, app.rt->remotes[ri].name) == 0) {
+                                        remote_disconnect_active(&app);
+                                    }
+                                    (void)fly_runtime_remote_remove(app.rt, ri);
+                                    (void)persist_config_toml(app.rt, app.rt->provider_buf, app.rt->model_buf, app.rt->base_url_buf);
+                                    snprintf(app.remote_msg, sizeof(app.remote_msg), "Removed SSH server");
+                                    app.remote_msg_ok = true;
+                                    dirty = true;
+                                    break;
+                                }
+                            }
+                            if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgRemName")))) { app.focus = FOCUS_CFG_REM_NAME; input_sel_clear(&app); }
+                            else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgRemHost")))) { app.focus = FOCUS_CFG_REM_HOST; input_sel_clear(&app); }
+                            else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgRemPort")))) { app.focus = FOCUS_CFG_REM_PORT; input_sel_clear(&app); }
+                            else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgRemBin")))) { app.focus = FOCUS_CFG_REM_BIN; input_sel_clear(&app); }
+                            else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CfgRemAdd")))) { add_remote_server(&app); }
                         }
                         if (app.cfg_tab == 2) {
                             static const char *const k_tm[3] = { "auto", "ask", "readonly" };
@@ -15592,20 +16008,32 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             app.focus = FOCUS_COMPOSER;
                             input_sel_clear(&app);
                         } else if (key == SDLK_TAB) {
-                            /* Same order as on screen; the MCP tab has a single field. */
-                            static const focus_target_t k_order[5] = {
-                                FOCUS_CFG_NAME, FOCUS_CFG_URL, FOCUS_CFG_KEY, FOCUS_CFG_MODEL, FOCUS_CFG_AUX,
-                            };
-                            for (int i = 0; i < 5; i++) {
-                                if (app.focus != k_order[i]) continue;
-                                app.focus = k_order[(i + (shift ? 4 : 1)) % 5];
-                                break;
+                            if (app.cfg_tab == 4) {
+                                static const focus_target_t k_rorder[4] = {
+                                    FOCUS_CFG_REM_NAME, FOCUS_CFG_REM_HOST, FOCUS_CFG_REM_PORT, FOCUS_CFG_REM_BIN,
+                                };
+                                for (int i = 0; i < 4; i++) {
+                                    if (app.focus != k_rorder[i]) continue;
+                                    app.focus = k_rorder[(i + (shift ? 3 : 1)) % 4];
+                                    break;
+                                }
+                            } else {
+                                /* Same order as on screen; the MCP tab has a single field. */
+                                static const focus_target_t k_order[5] = {
+                                    FOCUS_CFG_NAME, FOCUS_CFG_URL, FOCUS_CFG_KEY, FOCUS_CFG_MODEL, FOCUS_CFG_AUX,
+                                };
+                                for (int i = 0; i < 5; i++) {
+                                    if (app.focus != k_order[i]) continue;
+                                    app.focus = k_order[(i + (shift ? 4 : 1)) % 5];
+                                    break;
+                                }
                             }
                             app.cfg_pick_target = 0;
                             input_sel_clear(&app);
                         } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
                             input_sel_clear(&app);
                             if (app.focus == FOCUS_CFG_MCP) add_mcp_server(&app);
+                            else if (app.focus >= FOCUS_CFG_REM_NAME && app.focus <= FOCUS_CFG_REM_BIN) add_remote_server(&app);
                             else save_config_modal(&app);
                         } else {
                             (void)handle_edit_key(&app, key, mod);
@@ -15849,6 +16277,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
         fly_cancel_destroy(&app.title_cancel);
         app.title_cancel_init = false;
     }
+    remote_disconnect_active(&app);
     fly_runtime_set_event_hook(rt, nullptr, nullptr);
 
     SDL_StopTextInput(window);

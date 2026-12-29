@@ -2,8 +2,8 @@
 
 All persistent user data lives under `~/.fly/`:
 
-- `~/.fly/config.toml` — default provider/model, named `[providers.<name>]` profiles, `aux_*`, `theme`, `style`, `syntax_theme`, `daily_budget_usd`, `tool_mode`/`tool_allow`/`tool_deny`, `[guardrails]`, `[lsp]`, `[mcp]`, `[web.search]`, `[web.fetch]`, and optional `[stdio_tools]`
-- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `plan_items`, `memories`, `memories_fts`, `checkpoints` (shadow-git tree SHAs per user turn), and `history` (what you typed at the input line, with secrets filtered out)
+- `~/.fly/config.toml` — default provider/model, named `[providers.<name>]` profiles, `[remotes.<name>]` SSH servers, `aux_*`, `theme`, `style`, `syntax_theme`, `daily_budget_usd`, `tool_mode`/`tool_allow`/`tool_deny`, `[guardrails]`, `[lsp]`, `[mcp]`, `[web.search]`, `[web.fetch]`, and optional `[stdio_tools]`
+- `~/.fly/fly.db` — SQLite database (WAL + FTS5) storing `sessions` (with pinned per-session `cwd`, `model_provider`, `model_id`, and `thinking_level`), `workspaces`, `entries`, `entries_fts`, `blobs`, `project_trust`, `auth`, `favorites`, `plan_items`, `memories`, `memories_fts`, `checkpoints` (shadow-git tree SHAs per user turn), `trace_turns` / `trace_events` (30-day rolling retention), and `history` (what you typed at the input line, with secrets filtered out)
 - `~/.fly/last_export_dir` — remembered folder for `/export` (defaults to launch directory, then `$HOME`)
 - `~/.fly/tour_loop` — finished tour steps
 - `~/.fly/last_cwd` — remembered workspace folder when `fly.app` is launched from Finder (`cwd = "/"`)
@@ -95,6 +95,13 @@ api_key_env = "MY_FETCH_KEY"
 # Optional runtime escape-hatch subprocess tools (JSONL over stdio)
 [stdio_tools]
 commands = []
+
+# Optional SSH remote fly servers (see docs/remote.md)
+# [remotes.devbox]
+# host        = "user@host"
+# port        = "22"
+# fly_bin     = "fly"
+# default_cwd = "/home/user/project"
 ```
 
 ## Tool Approval Mode

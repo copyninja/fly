@@ -11,6 +11,7 @@
 #include "gui_find.h"
 #include "gui_git.h"
 #include "gui_gpu.h"
+#include "gui_remote.h"
 #include "gui_svg.h"
 #include "gui_text.h"
 #include "gui_widgets.h"
@@ -98,6 +99,7 @@ typedef enum : uint8_t {
     UI_EV_QUAD_TOOL_END,
     UI_EV_COMPACT_DONE,
     UI_EV_SHELL_DONE,
+    UI_EV_REMOTE_DONE,
     UI_EV_QUAD_DONE,
     UI_EV_MODELS_DONE,
     UI_EV_CHANGES_DONE,
@@ -158,6 +160,10 @@ typedef enum : uint8_t {
     FOCUS_CFG_KEY,
     FOCUS_CFG_NAME,
     FOCUS_CFG_MCP,
+    FOCUS_CFG_REM_NAME,
+    FOCUS_CFG_REM_HOST,
+    FOCUS_CFG_REM_PORT,
+    FOCUS_CFG_REM_BIN,
     FOCUS_EXP_DIR,
     FOCUS_EXP_NAME,
     FOCUS_RENAME,
@@ -407,7 +413,7 @@ typedef struct gui_app {
     char                  models_msg[128];
     char                  models_fetch_key[1200];
     int                   cfg_pick_target; /* 0=closed, 1=Model ID, 2=Aux Model */
-    int                   cfg_tab;         /* 0=Models, 1=Visuals, 2=Tools & Safety, 3=MCP */
+    int                   cfg_tab;         /* 0=Models, 1=Visuals, 2=Tools & Safety, 3=MCP, 4=Remote */
     int                   log_filter;      /* 0=All, 1=Warn+, 2=Error */
     uint64_t              last_log_seq;
     size_t                xray_turn_idx;   /* 0 = newest captured turn */
@@ -488,6 +494,36 @@ typedef struct gui_app {
     char                  cfg_mcp_cmd[512];
     size_t                cfg_mcp_cmd_len;
     size_t                cfg_mcp_cmd_caret;
+    /* Settings -> Remote SSH server add form */
+    char                  cfg_rem_name[64];
+    size_t                cfg_rem_name_len;
+    size_t                cfg_rem_name_caret;
+    char                  cfg_rem_host[192];
+    size_t                cfg_rem_host_len;
+    size_t                cfg_rem_host_caret;
+    char                  cfg_rem_port[16];
+    size_t                cfg_rem_port_len;
+    size_t                cfg_rem_port_caret;
+    char                  cfg_rem_bin[192];
+    size_t                cfg_rem_bin_len;
+    size_t                cfg_rem_bin_caret;
+    /* Active Option-A remote SSH fly --mode rpc session */
+    fly_remote_conn_t    *remote_conn;
+    char                  remote_active_name[64];
+    fly_remote_state_t    remote_state;
+    fly_workspace_record_t *remote_workspaces;
+    size_t                remote_ws_count;
+    pthread_t             remote_worker;
+    bool                  remote_worker_active;
+    bool                  remote_busy;
+    bool                  remote_msg_ok;
+    char                  remote_msg[256];
+    void                 *pending_remote_result;
+    /* Remote directory picker overlay (fs_list_dirs) */
+    bool                  show_remote_dirs;
+    bool                  remote_dirs_hidden;
+    fly_remote_dir_list_t remote_dirs;
+    char                  remote_dirs_err[160];
     uint32_t              selected_block_id;
 
     /* Interactive /export modal (format, directory picker, rename file) */
@@ -715,7 +751,7 @@ static inline bool settings_open(const gui_app_t *app) {
 }
 
 static inline bool focus_is_settings(const gui_app_t *app) {
-    return settings_open(app) && app->focus >= FOCUS_CFG_MODEL && app->focus <= FOCUS_CFG_MCP;
+    return settings_open(app) && app->focus >= FOCUS_CFG_MODEL && app->focus <= FOCUS_CFG_REM_BIN;
 }
 
 /* The pane whose agent Stop / Esc / Enter should act on, or -1. */

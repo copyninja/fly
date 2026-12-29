@@ -52,7 +52,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit` and MCP tools, or block mutations). It applies to every pane and is saved to `config.toml`; also click the mode in the bottom status bar
 - `!command` — run a shell command in the current folder, without the model. Output appears live, and `Ctrl+C` stops it. The model does not see the command or its output, tool approval and guardrails do not apply, and programs that need a real terminal (`vim`, `top`, password prompts) will not work
 - `/stop` — stop every running agent, including all 2×2 panes. Queued prompts wait until you continue
-- `/xray [full|meta|clear]` — open the right-hand **X-ray** drawer for the turn trace ring (last 20 turns, in memory). Sections appear in order: **Decisions & Safety** (expanded by default), **Wire Payloads** (metadata always on; `full` captures redacted request JSON up to 64 KB for new turns), and **Performance & Cost** (TTFT, tokens, cache, est. cost). Also click **X-ray** on any hovered user prompt
+- `/xray [full|meta|clear]` — open the right-hand **X-ray** drawer for turn traces (persisted in SQLite `trace_turns`/`trace_events` with 30-day rolling retention and live in-memory view while streaming). Sections appear in order: **Decisions & Safety** (expanded by default), **Wire Payloads** (metadata + `wire_sha256` always on; `full` captures redacted request JSON up to 64 KB, deduplicated in `blobs`), and **Performance & Cost** (TTFT, tokens, cache, est. cost). Shows `prompt <hash>` and warns when `dropped_spans > 0`. Also click **X-ray** on any hovered user prompt
 - `@file` — type `@` in the prompt box to fuzzy-insert a workspace file path
 - `/title [custom name]` — summarize the session into a short title using the active LLM, or set a custom name (unnamed sessions also auto-title after 2 interactions)
 - `/theme [system|dark|light]` — follow OS appearance or lock dark/light mode (persisted in `~/.fly/config.toml`)
@@ -81,6 +81,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/guardrails` — inspect active `[guardrails]` bash deny patterns, protected paths, and secret redaction status
 - `/logs` (or `/debug`) — open the live right slide-out Debug Logs drawer (level filters, copy, clear; also under **View → Debug Logs**)
 - `/mcp [resources|read <server> <uri>|prompts|reload]` — list connected MCP (JSON-RPC 2.0 over stdio) servers & tools, inspect resources/prompts, or reload configured `[mcp]` servers (also editable in `/config`)
+- `/remote` — open **Settings → Remote** to add, test, connect, and disconnect SSH servers running `fly --mode rpc` (Option A in-place remote folder/workspace switching and live prompt streaming; see [remote.md](remote.md))
 - `/trust [allow|deny]` — view or set SQLite project trust decision for the active workspace
 - `/delete-session` — delete the current session and switch to the latest remaining one (`Undo` is offered for 10 seconds)
 - `/split` (or `/2x2`) — toggle the 2x2 split-session workspace (an empty pane has `Open...` and `+ New`)

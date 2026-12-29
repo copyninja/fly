@@ -70,6 +70,122 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
         }
     }
 
+        /* --- Remote SSH Directory Picker Modal (Option A: fs_list_dirs) --- */
+        if (app->show_remote_dirs && app->remote_conn) {
+            CLAY({
+                .id = CLAY_ID("RemoteDirOverlay"),
+                .layout = {
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                    .sizing = { CLAY_SIZING_FIXED(540), CLAY_SIZING_FIT(0) },
+                    .padding = { 18, 18, 16, 16 },
+                    .childGap = 10,
+                },
+                .backgroundColor = card,
+                .cornerRadius = CLAY_CORNER_RADIUS(12),
+                .floating = {
+                    .attachTo = CLAY_ATTACH_TO_ROOT,
+                    .attachPoints = { .element = CLAY_ATTACH_POINT_CENTER_CENTER, .parent = CLAY_ATTACH_POINT_CENTER_CENTER },
+                    .zIndex = 58,
+                },
+            }) {
+                CLAY({
+                    .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                }) {
+                    CLAY_TEXT(CLAY_STRING("Remote Folder"),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 16, .textColor = text_hi }));
+                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                    CLAY({
+                        .id = CLAY_ID("RemDirClose"),
+                        .layout = { .padding = { 8, 8, 4, 4 } },
+                        .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                        .cornerRadius = CLAY_CORNER_RADIUS(6),
+                    }) { emit_ui_icon(app, FLY_ICON_CLOSE, 12.0f, text_dim); }
+                }
+                CLAY({
+                    .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                }) {
+                    CLAY({
+                        .id = CLAY_ID("RemDirUp"),
+                        .layout = { .padding = { 10, 10, 6, 6 } },
+                        .backgroundColor = Clay_Hovered() ? card_hi : bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(6),
+                    }) { CLAY_TEXT(CLAY_STRING("↑ Up"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent })); }
+                    CLAY({
+                        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(30) }, .padding = { 10, 10, 0, 0 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                        .backgroundColor = bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(6),
+                    }) {
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, app->remote_dirs.path[0] ? app->remote_dirs.path : "~"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_hi, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                    }
+                }
+                if (app->remote_dirs_err[0]) {
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->remote_dirs_err),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = red }));
+                }
+                CLAY({
+                    .id = CLAY_ID("RemDirList"),
+                    .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(260) }, .childGap = 2 },
+                    .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
+                }) {
+                    if (app->remote_dirs.count == 0) {
+                        CLAY({ .layout = { .padding = { 10, 10, 8, 8 } } }) {
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, app->remote_busy ? "Loading remote folders..." : "No subdirectories"),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
+                        }
+                    } else {
+                        for (size_t di = 0; di < app->remote_dirs.count; di++) {
+                            const fly_remote_dir_entry_t *de = &app->remote_dirs.dirs[di];
+                            CLAY({
+                                .id = CLAY_IDI("RemDirRow", (uint32_t)di),
+                                .layout = {
+                                    .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(28) },
+                                    .padding = { 10, 10, 0, 0 },
+                                    .childGap = 8,
+                                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                },
+                                .backgroundColor = Clay_Hovered() ? card_hi : bg,
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) {
+                                emit_ui_icon(app, FLY_ICON_FOLDER, 12.0f, de->is_git ? accent : text_dim);
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, de->name),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_hi, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                                if (de->is_git) {
+                                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                                    CLAY_TEXT(CLAY_STRING("git"),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = accent }));
+                                }
+                            }
+                        }
+                    }
+                }
+                CLAY({
+                    .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 8, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                }) {
+                    CLAY({
+                        .id = CLAY_ID("RemDirHidden"),
+                        .layout = { .padding = { 10, 10, 6, 6 } },
+                        .backgroundColor = app->remote_dirs_hidden ? accent_bg : bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(6),
+                    }) {
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, app->remote_dirs_hidden ? "Hide dotfiles" : "Show dotfiles"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = app->remote_dirs_hidden ? accent : text_dim }));
+                    }
+                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                    CLAY({
+                        .id = CLAY_ID("RemDirSelect"),
+                        .layout = { .padding = { 14, 14, 7, 7 } },
+                        .backgroundColor = accent_bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(7),
+                    }) {
+                        CLAY_TEXT(CLAY_STRING("Use this folder"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = accent }));
+                    }
+                }
+            }
+        }
+
         /* --- Interactive /export Modal (format, directory picker, rename file) --- */
         if (app->show_export) {
             static const char *const k_fmts[4] = { "markdown (.md)", "html (.html)", "json (.json)", "word (.docx)" };
@@ -952,7 +1068,7 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
     Clay_Color accent = th->accent, accent_bg = th->accent_bg;
     Clay_Color green = th->green, red = th->red, text_hi = th->text_hi, text_dim = th->text_dim;
 
-    static const char *const k_tabs[4] = { "Models", "Visuals", "Tools", "MCP" };
+    static const char *const k_tabs[5] = { "Models", "Visuals", "Tools", "MCP", "Remote" };
     static const char *const k_provs[3] = { "Anthropic", "OpenAI Chat", "Responses" };
     char masked[260];
     size_t mn = app->cfg_key_len < 255 ? app->cfg_key_len : 255;
@@ -1022,7 +1138,7 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
             .backgroundColor = card,
             .cornerRadius = CLAY_CORNER_RADIUS(9),
         }) {
-            for (int t = 0; t < 4; t++) {
+            for (int t = 0; t < 5; t++) {
                 bool act = (app->cfg_tab == t);
                 CLAY({
                     .id = CLAY_IDI("CfgTab", (uint32_t)t),
@@ -1456,7 +1572,7 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
                               CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = text_hi }));
                 }
             }
-        } else {
+        } else if (app->cfg_tab == 3) {
             /* --- MCP Servers --- */
             CLAY({
                 .layout = {
@@ -1521,6 +1637,155 @@ void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_
                         .backgroundColor = Clay_Hovered() ? accent_bg : bg,
                         .cornerRadius = CLAY_CORNER_RADIUS(8),
                     }) { CLAY_TEXT(CLAY_STRING("Reload"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = accent })); }
+                }
+            }
+        } else if (app->cfg_tab == 4) {
+            /* --- Remote SSH Servers (Option A: one persistent fly --mode rpc per server) --- */
+            if (app->remote_busy || app->remote_msg[0] != '\0') {
+                Clay_Color tc = app->remote_busy ? text_dim : (app->remote_msg_ok ? green : red);
+                Clay_Color tbg = app->remote_busy ? card : (app->remote_msg_ok ? accent_bg : err_bg);
+                CLAY({
+                    .layout = {
+                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                        .padding = { 12, 12, 9, 9 },
+                    },
+                    .backgroundColor = tbg,
+                    .cornerRadius = CLAY_CORNER_RADIUS(8),
+                }) {
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, app->remote_busy ? "Connecting over SSH..." : app->remote_msg),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = tc }));
+                }
+            }
+            CLAY({
+                .layout = {
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                    .padding = { 16, 16, 14, 14 },
+                    .childGap = 10,
+                },
+                .backgroundColor = card,
+                .cornerRadius = CLAY_CORNER_RADIUS(12),
+            }) {
+                CLAY_TEXT(CLAY_STRING("SSH Servers"),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 14, .textColor = text_hi }));
+                CLAY_TEXT(CLAY_STRING("Runs `fly --mode rpc` over SSH (uses your keys / ~/.ssh/config). Switch remote folders in-place."),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
+                if (app->rt->remote_count == 0) {
+                    CLAY_TEXT(CLAY_STRING("No remote servers configured yet."),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
+                } else {
+                    for (size_t ri = 0; ri < app->rt->remote_count && ri < 16; ri++) {
+                        const fly_remote_server_t *rs = &app->rt->remotes[ri];
+                        bool is_active = (app->remote_conn != nullptr && strcmp(app->remote_active_name, rs->name) == 0);
+                        char meta[256];
+                        if (rs->port[0]) snprintf(meta, sizeof(meta), "%s:%s (%s)", rs->host, rs->port, rs->fly_bin[0] ? rs->fly_bin : "fly");
+                        else snprintf(meta, sizeof(meta), "%s (%s)", rs->host, rs->fly_bin[0] ? rs->fly_bin : "fly");
+                        CLAY({
+                            .layout = {
+                                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                .childGap = 8,
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                .padding = { 12, 12, 8, 8 },
+                            },
+                            .backgroundColor = bg,
+                            .cornerRadius = CLAY_CORNER_RADIUS(8),
+                        }) {
+                            CLAY({
+                                .layout = { .sizing = { CLAY_SIZING_FIXED(7), CLAY_SIZING_FIXED(7) } },
+                                .backgroundColor = is_active ? green : text_dim,
+                                .cornerRadius = CLAY_CORNER_RADIUS(4),
+                            }) {}
+                            CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .childGap = 1 } }) {
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, rs->name),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = text_hi }));
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, meta),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim }));
+                            }
+                            CLAY({
+                                .id = CLAY_IDI("CfgRemTest", (uint32_t)ri),
+                                .layout = { .padding = { 8, 8, 4, 4 } },
+                                .backgroundColor = Clay_Hovered() ? card_hi : card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) { CLAY_TEXT(CLAY_STRING("Test"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim })); }
+                            CLAY({
+                                .id = CLAY_IDI("CfgRemConn", (uint32_t)ri),
+                                .layout = { .padding = { 10, 10, 4, 4 } },
+                                .backgroundColor = is_active ? err_bg : accent_bg,
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) {
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, is_active ? "Disconnect" : "Connect"),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = is_active ? red : accent }));
+                            }
+                            CLAY({
+                                .id = CLAY_IDI("CfgRemDel", (uint32_t)ri),
+                                .layout = { .padding = { 8, 8, 4, 4 } },
+                                .backgroundColor = Clay_Hovered() ? err_bg : card,
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                            }) { CLAY_TEXT(CLAY_STRING("Remove"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = red })); }
+                        }
+                    }
+                }
+            }
+            /* Add Remote Server form */
+            CLAY({
+                .layout = {
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                    .padding = { 16, 16, 14, 14 },
+                    .childGap = 8,
+                },
+                .backgroundColor = card,
+                .cornerRadius = CLAY_CORNER_RADIUS(12),
+            }) {
+                CLAY_TEXT(CLAY_STRING("Add Remote Server"),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 14, .textColor = text_hi }));
+                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                    CLAY({
+                        .id = CLAY_ID("CfgRemName"),
+                        .layout = { .sizing = { CLAY_SIZING_FIXED(120), CLAY_SIZING_FIXED(38) }, .padding = { 10, 10, 8, 8 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                        .backgroundColor = (app->focus == FOCUS_CFG_REM_NAME) ? card_hi : bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(8),
+                    }) {
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_rem_name_len ? app->cfg_rem_name : "devbox"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_rem_name_len ? text_hi : text_dim }));
+                    }
+                    CLAY({
+                        .id = CLAY_ID("CfgRemHost"),
+                        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(38) }, .padding = { 10, 10, 8, 8 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                        .backgroundColor = (app->focus == FOCUS_CFG_REM_HOST) ? card_hi : bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(8),
+                    }) {
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_rem_host_len ? app->cfg_rem_host : "user@host"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_rem_host_len ? text_hi : text_dim }));
+                    }
+                }
+                CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) } } }) {
+                    CLAY({
+                        .id = CLAY_ID("CfgRemPort"),
+                        .layout = { .sizing = { CLAY_SIZING_FIXED(90), CLAY_SIZING_FIXED(38) }, .padding = { 10, 10, 8, 8 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                        .backgroundColor = (app->focus == FOCUS_CFG_REM_PORT) ? card_hi : bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(8),
+                    }) {
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_rem_port_len ? app->cfg_rem_port : "port 22"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_rem_port_len ? text_hi : text_dim }));
+                    }
+                    CLAY({
+                        .id = CLAY_ID("CfgRemBin"),
+                        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(38) }, .padding = { 10, 10, 8, 8 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                        .backgroundColor = (app->focus == FOCUS_CFG_REM_BIN) ? card_hi : bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(8),
+                    }) {
+                        CLAY_TEXT(str_arena_cstr(&app->sarena, app->cfg_rem_bin_len ? app->cfg_rem_bin : "fly"),
+                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = app->cfg_rem_bin_len ? text_hi : text_dim }));
+                    }
+                    CLAY({
+                        .id = CLAY_ID("CfgRemAdd"),
+                        .layout = { .padding = { 14, 14, 9, 9 } },
+                        .backgroundColor = Clay_Hovered() ? accent_bg : bg,
+                        .cornerRadius = CLAY_CORNER_RADIUS(8),
+                    }) { CLAY_TEXT(CLAY_STRING("+ Add"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 13, .textColor = accent })); }
                 }
             }
         }

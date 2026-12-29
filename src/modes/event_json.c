@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "fly/json.h"
 #include "fly/runtime.h"
 
@@ -291,12 +293,16 @@ void fly_json_write_agent_event(FILE *fp, const fly_agent_event_t *ev) {
             break;
     }
     (void)fly_buf_append_ch(&out, '\n');
+    flockfile(fp);
     fwrite(out.data, 1, out.len, fp);
     fflush(fp);
+    funlockfile(fp);
     fly_buf_free(&out);
 }
 
 void fly_json_write_agent_settled(FILE *fp, bool aborted) {
+    flockfile(fp);
     fprintf(fp, "{\"type\":\"agent_settled\",\"aborted\":%s}\n", aborted ? "true" : "false");
     fflush(fp);
+    funlockfile(fp);
 }
