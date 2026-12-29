@@ -12737,29 +12737,37 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                             cbd.boundingBox.width, cbd.boundingBox.height, 9.0f, 12.0f, 1.0f, acc_glow);
                     }
                 }
-                /* Only draw shadows for floating overlays actually active THIS frame
-                 * (Clay_GetElementData can retain stale bounds from a closed popup). */
-                struct { const char *id; bool open; } k_floats[] = {
-                    { "SlashPopup",      slash_menu_active(&app) },
-                    { "FilePopup",       file_menu_active(&app) },
-                    { "PaletteOverlay",  app.show_palette },
-                    { "FindBar",         app.find.open },
-                    { "ModelsOverlay",   app.show_models },
-                    { "ConfirmOverlay",  app.show_confirm },
-                    { "UndoToast",       app.undo.kind != UNDO_NONE },
-                    { "ExportOverlay",   app.show_export },
-                    { "ApprovalOverlay", app.show_approval },
-                    { "MoreMenu",        app.show_more },
-                    { "ContextMenu",     app.show_ctx_menu },
-                    { "SessionCtxMenu",  app.show_sess_ctx },
-                    { "RenameOverlay",   app.show_rename },
+                /* Only draw shadows for floating overlays actually emitted in THIS frame's render commands
+                 * (Clay_GetElementData retains stale bounds when a popup isn't emitted, e.g. SlashPopup with 0 matches). */
+                static const char *const k_floats[] = {
+                    "SlashPopup",
+                    "FilePopup",
+                    "PaletteOverlay",
+                    "FindBar",
+                    "ModelsOverlay",
+                    "ConfirmOverlay",
+                    "UndoToast",
+                    "ExportOverlay",
+                    "ApprovalOverlay",
+                    "MoreMenu",
+                    "ContextMenu",
+                    "SessionCtxMenu",
+                    "RenameOverlay",
                 };
+                uint32_t float_ids[sizeof(k_floats) / sizeof(k_floats[0])];
                 for (size_t fi = 0; fi < sizeof(k_floats) / sizeof(k_floats[0]); fi++) {
-                    if (!k_floats[fi].open) continue;
-                    Clay_ElementData fed = Clay_GetElementData(Clay_GetElementId((Clay_String){ .isStaticallyAllocated = true, .length = (int32_t)strlen(k_floats[fi].id), .chars = k_floats[fi].id }));
-                    if (fed.found && fed.boundingBox.width > 10.0f) {
-                        fly_gpu_push_shadow(&app.gpu, fed.boundingBox.x, fed.boundingBox.y + 4.0f,
-                                            fed.boundingBox.width, fed.boundingBox.height, 12.0f, 22.0f, 0.0f, sh_col);
+                    float_ids[fi] = Clay_GetElementId((Clay_String){ .isStaticallyAllocated = true, .length = (int32_t)strlen(k_floats[fi]), .chars = k_floats[fi] }).id;
+                }
+                for (int32_t ci = 0; ci < cmds.length; ci++) {
+                    const Clay_RenderCommand *rc = &cmds.internalArray[ci];
+                    if (rc->commandType != CLAY_RENDER_COMMAND_TYPE_RECTANGLE || rc->boundingBox.width <= 10.0f) continue;
+                    for (size_t fi = 0; fi < sizeof(k_floats) / sizeof(k_floats[0]); fi++) {
+                        if (float_ids[fi] != 0 && rc->id == float_ids[fi]) {
+                            fly_gpu_push_shadow(&app.gpu, rc->boundingBox.x, rc->boundingBox.y + 4.0f,
+                                                rc->boundingBox.width, rc->boundingBox.height, 12.0f, 22.0f, 0.0f, sh_col);
+                            float_ids[fi] = 0;
+                            break;
+                        }
                     }
                 }
                 bool reduced_motion = fly_toml_get_bool(&app.rt->config, "reduced_motion", false);
