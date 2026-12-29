@@ -1,0 +1,63 @@
+name: build
+
+on:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake make pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxinerama-dev libxss-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libdrm-dev libgbm-dev
+
+      - name: Build headless fly and fly-gui
+        run: |
+          make build-only
+          make gui
+          ./build/fly --version
+          file build/fly build/fly-gui
+          test "$(uname -m)" = "x86_64"
+
+      - name: Package Linux x64 artifacts
+        run: |
+          mkdir -p dist/fly-linux-x64/fonts
+          cp build/fly build/fly-gui dist/fly-linux-x64/
+          cp vendor/fonts/* dist/fly-linux-x64/fonts/
+          tar -C dist -czf fly-linux-x64.tar.gz fly-linux-x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fly-linux-x64
+          path: fly-linux-x64.tar.gz
+          if-no-files-found: error
+
+  macos-app:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build macOS app bundle
+        run: |
+          make app
+          test -x build/fly.app/Contents/MacOS/fly
+          ./build/fly.app/Contents/MacOS/fly --version
+          ditto -c -k --keepParent build/fly.app fly-macos-app.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fly-macos-app
+          path: fly-macos-app.zip
+          if-no-files-found: error

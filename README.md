@@ -76,6 +76,8 @@ make gui                  # outputs build/fly-gui
 make app                  # outputs build/fly.app (with procedural dragonfly icon)
 ```
 
+GitHub Actions (`.github/workflows/build.yml`) builds `fly` + `fly-gui` on Linux x64 and `fly.app` on macOS when a tag is pushed, and uploads those artifacts.
+
 ### Linux GUI via `sbuild` / Rootless `unshare` (Debian)
 To build `build/fly-gui` without installing X11/Wayland dev packages on the host, use an `sbuild` unshare tarball (e.g. `~/.cache/sbuild/unstable-amd64-sbuild.tar`):
 ```sh
