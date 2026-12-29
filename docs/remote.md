@@ -55,10 +55,13 @@ This uses **Option A (single persistent RPC session per server)**: one long-live
 - On every `set_cwd` / `workspace_open`, the remote `fly` verifies the directory via `realpath()` + `stat()`, updates workspace association, checks remote `project_trust`, rebuilds the system prompt (`AGENTS.md`, memory scope), and calls `fly_runtime_mcp_reload()`.
 
 ### 4. Stream prompts and stop mid-stream
-- Once connected, typing in the composer and hitting **Send** sends `{"type":"prompt","message":"..."}` over SSH instead of invoking your local runtime.
+- Once connected, the left sidebar **Sessions** tab lists remote sessions from `list_sessions`. Click a row to `switch_session` and replay `get_messages`. **+ New session**, `/new`, and `Cmd+N` create a remote session.
+- Typing in the composer and hitting **Send** sends `{"type":"prompt","message":"..."}` over SSH instead of invoking your local runtime.
 - Text deltas, thinking deltas, tool start/update/end pills, and errors stream live into the chat window.
 - When the remote turn finishes (or fails / disconnects), `agent_settled` ends streaming and re-parses completed Markdown, code blocks, diffs, and SVGs.
 - Clicking **Stop** (or pressing `Esc`) sends `{"type":"abort"}` immediately to the remote agent loop.
+- In `ask` mode, remote tools emit `approval_request`; the local Approval overlay answers with `approval_response`.
+- The **X-ray** drawer loads remote turns over `trace_list` / `trace_get`.
 
 ---
 
@@ -135,13 +138,17 @@ Transport is strict **LF-delimited JSONL** over `stdin` (commands) and `stdout` 
 | `workspace_open` | `id` | `{ cwd, workspaceId, workspaceName, sessionId }` (switches in place & reloads MCP) |
 | `fs_list_dirs` | `path?`, `showHidden?` | `{ path, parent, dirs: [{ name, isGit }] }` (max 256 dirs, sorted) |
 | `list_sessions` | `limit?` (1–200) | `{ sessions: [{ id, name, cwd, workspaceId, updatedAtMs }] }` |
+| `set_approval_mode` | `enabled` (bool) | `{ enabled }` — when true, `ask`-mode tools emit `approval_request` and wait |
+| `approval_response` | `id`, `decision` (`no`/`once`/`exact`/`prefix`/`tool`), `session?` | `null` |
 | `trace_list` | `sessionId?`, `limit?` (1–200) | `{ turns: [{ id, sessionId, model, status, promptHash, startedMs, durationUs, ttftUs, inTokens, outTokens, cacheRead, droppedSpans }] }` |
+| `trace_get` | `turnId` | full persisted turn: metadata, `promptHash`, timings, tokens, and `events[]` spans |
 | `search` | `query` (FTS5) | `{ hits: [{ entryId, sessionId, snippet }] }` |
 
 ### Streaming events (`stdout`)
 
 | Event `type` | Key fields | Mapped GUI event |
 | --- | --- | --- |
+| `approval_request` | `id`, `tool`, `argsJson`, `cwd`, `prefix`, `canExact`, `canTool`, `unconfined` | local Approval overlay; GUI replies with `approval_response` |
 | `agent_start` | — | marks connection streaming |
 | `turn_start` | — | — |
 | `message_start` | `message` | — |
@@ -165,14 +172,14 @@ If SSH drops unexpectedly while streaming, `gui_remote.c`'s reader thread emits 
 | `SSH timed out or closed` on **Test** / **Connect** | Verify `ssh -T -o BatchMode=yes user@host fly --mode rpc` works in your terminal. Add your key to `ssh-agent` (`ssh-add`) if it has a passphrase. |
 | `fly: command not found` (shows as closed pipe) | Non-interactive SSH shells often skip `.zshrc`/`.bashrc` `PATH` additions. Set **Remote fly binary** to the full path (e.g. `/usr/local/bin/fly`). |
 | `Already streaming` | One remote prompt runs at a time per SSH connection. Click **Stop** (or wait for `agent_settled`) before sending the next prompt. |
-| Remote tools blocked in `ask` mode | Headless `--mode rpc` cannot show interactive approval dialogs, so commands requiring approval are blocked. Use `tool_mode = "auto"` (with `[guardrails]` / `sandbox_auto = true`) or pre-seed `tool_allow` / `allow_rules` on the remote host. |
+| Remote tools blocked in `ask` mode | The GUI enables `set_approval_mode` on connect and shows the local Approval overlay for each `approval_request`. A raw `fly --mode rpc` client that never enables approval mode still blocks tools that would ask. |
 | `Directory not found or inaccessible` | Ensure the remote path exists and is readable by the SSH user; `~` expands against the remote `$HOME`. |
 
 ### Manual smoke test (no SSH required)
 You can verify the full RPC protocol locally over pipes:
 
 ```sh
-printf '{"id":"1","type":"get_state"}\n{"id":"2","type":"fs_list_dirs","path":"."}\n{"id":"3","type":"set_cwd","path":"/tmp"}\n{"id":"4","type":"workspace_list"}\n{"id":"5","type":"trace_list","limit":5}\n' \
+printf '{"id":"1","type":"get_state"}\n{"id":"2","type":"fs_list_dirs","path":"."}\n{"id":"3","type":"set_cwd","path":"/tmp"}\n{"id":"4","type":"workspace_list"}\n{"id":"5","type":"list_sessions","limit":5}\n{"id":"6","type":"trace_list","limit":5}\n{"id":"7","type":"set_approval_mode","enabled":true}\n' \
   | ./build/fly --mode rpc --no-session --no-tools
 ```
 
@@ -180,9 +187,7 @@ printf '{"id":"1","type":"get_state"}\n{"id":"2","type":"fs_list_dirs","path":".
 
 ## Current Limitations & Future Work
 
-- **Tool approval round-trips:** remote `--mode rpc` cannot prompt the local GUI for `ask`-mode approvals yet (it blocks commands that would ask).
-- **Remote session list / history replay in the sidebar:** the RPC endpoints (`list_sessions`, `switch_session`, `new_session`, `get_messages`) exist, but the left sidebar `Sessions` tab still reads the local `fly.db` by default.
-- **Remote X-ray trace drawer:** `trace_list` is implemented in RPC; loading full persisted remote `trace_events` into the X-ray drawer is not wired yet.
 - **Image attachments & diff/changes panel:** remote file changes panel and remote image attachments are not routed over SSH yet.
+- **`/trace` summary/export** reads the local `fly.db`. Remote turns are inspected in the X-ray drawer (`trace_list` + `trace_get`).
 - **Local-to-remote MCP proxy:** only remote MCP servers (configured on the remote host) are invoked automatically.
 - **Single-session-per-connection:** one active remote stream per SSH connection; switching between multiple remote sessions concurrently would need per-event `sessionId` tagging.

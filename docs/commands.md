@@ -9,6 +9,7 @@ fly --docs search <query>          # FTS5 ranked search across embedded docs
 fly --docs <doc-name>              # print a specific embedded doc
 fly search <fts5-query> [--db p]   # search session history in SQLite FTS5
 fly export <session-id> [--format jsonl|markdown|html|json|docx] [--out <path>] [--db <path>]
+fly trace [summary|export] [--session <id>] [--limit <n>] [--out <path>] [--db <path>]
 fly script [--cc ftlc|cc] <file.c> [args...]  # run pure-C script (ftlc run -O0; cc + libfly_script.a for fly/script.h)
 fly rebuild [--dry-run]            # rebuild binary from fly.modules
 fly --list-modules [--json]        # list compiled-in C modules
@@ -52,7 +53,8 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit` and MCP tools, or block mutations). It applies to every pane and is saved to `config.toml`; also click the mode in the bottom status bar
 - `!command` — run a shell command in the current folder, without the model. Output appears live, and `Ctrl+C` stops it. The model does not see the command or its output, tool approval and guardrails do not apply, and programs that need a real terminal (`vim`, `top`, password prompts) will not work
 - `/stop` — stop every running agent, including all 2×2 panes. Queued prompts wait until you continue
-- `/xray [full|meta|clear]` — open the right-hand **X-ray** drawer for turn traces (persisted in SQLite `trace_turns`/`trace_events` with 30-day rolling retention and live in-memory view while streaming). Sections appear in order: **Decisions & Safety** (expanded by default), **Wire Payloads** (metadata + `wire_sha256` always on; `full` captures redacted request JSON up to 64 KB, deduplicated in `blobs`), and **Performance & Cost** (TTFT, tokens, cache, est. cost). Shows `prompt <hash>` and warns when `dropped_spans > 0`. Also click **X-ray** on any hovered user prompt
+- `/xray [full|meta|clear]` — open the right-hand **X-ray** drawer for turn traces (persisted in SQLite `trace_turns`/`trace_events` with 30-day rolling retention and live in-memory view while streaming; also loads remote traces when connected via SSH). Sections appear in order: **Decisions & Safety** (expanded by default), **Wire Payloads** (metadata + `wire_sha256` always on; `full` captures redacted request JSON up to 64 KB, deduplicated in `blobs`), and **Performance & Cost** (TTFT, tokens, cache, est. cost, and long-prompt pricing-cliff warnings). Shows `prompt <hash>` and warns when `dropped_spans > 0`. Also click **X-ray** on any hovered user prompt
+- `/trace [all|export [path]]` — show a tuning summary over persisted traces (avg TTFT, cache-hit %, prompt-hash changes, errors, dropped spans) or export neutral JSONL (CLI: `fly trace [summary|export] [--session <id>] [--limit <n>] [--out <path>] [--db <path>]`)
 - `@file` — type `@` in the prompt box to fuzzy-insert a workspace file path
 - `/title [custom name]` — summarize the session into a short title using the active LLM, or set a custom name (unnamed sessions also auto-title after 2 interactions)
 - `/theme [system|dark|light]` — follow OS appearance or lock dark/light mode (persisted in `~/.fly/config.toml`)

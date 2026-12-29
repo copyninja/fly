@@ -513,6 +513,15 @@ typedef struct gui_app {
     fly_remote_state_t    remote_state;
     fly_workspace_record_t *remote_workspaces;
     size_t                remote_ws_count;
+    fly_session_record_t *remote_sessions;
+    size_t                remote_session_count;
+    char                  remote_approval_id[32];
+    /* Cached remote X-ray turn list/snapshot to avoid per-frame SSH round-trips */
+    char                  rem_xray_sid[64];
+    size_t                rem_xray_idx;
+    uint32_t              rem_xray_gen;
+    size_t                rem_xray_total;
+    fly_trace_turn_t     *rem_xray_cache;
     pthread_t             remote_worker;
     bool                  remote_worker_active;
     bool                  remote_busy;

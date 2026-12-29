@@ -1310,6 +1310,20 @@ static void resolve_tool_approval(gui_app_t *app, int answer) { /* fly_approval_
     if (!app || !app->show_approval) return;
     approval_hide(app);
     tour_mark(app, FLY_TOUR_APPROVE);
+    if (app->remote_approval_id[0] && app->remote_conn) {
+        char rid[32];
+        snprintf(rid, sizeof(rid), "%s", app->remote_approval_id);
+        app->remote_approval_id[0] = '\0';
+        pthread_mutex_lock(&app->approval_mu);
+        app->approval_busy = false;
+        app->approval_decided = true;
+        pthread_mutex_unlock(&app->approval_mu);
+        (void)fly_remote_approve(app->remote_conn, rid, answer);
+        snprintf(app->status_msg, sizeof(app->status_msg),
+                 answer == FLY_APPROVE_NO ? "Denied remote %s" : answer == FLY_APPROVE_ONCE ? "Allowed remote %s" : "Allowed remote %s (rule saved remotely)",
+                 app->approval_tool);
+        return;
+    }
     pthread_mutex_lock(&app->approval_mu);
     snprintf(app->status_msg, sizeof(app->status_msg), answer == FLY_APPROVE_NO ? "Denied %s" : answer == FLY_APPROVE_ONCE ? "Allowed %s" : "Always allowed. /allow lists and removes rules.",
              app->approval_tool);
@@ -1445,6 +1459,14 @@ static bool stop_main(gui_app_t *app) {
     if (!app->is_streaming) return false;
     app->main_stopped = true;
     if (app->remote_conn != nullptr) {
+        if (app->remote_approval_id[0]) {
+            (void)fly_remote_approve(app->remote_conn, app->remote_approval_id, FLY_APPROVE_NO);
+            app->remote_approval_id[0] = '\0';
+            approval_hide(app);
+            pthread_mutex_lock(&app->approval_mu);
+            app->approval_busy = false;
+            pthread_mutex_unlock(&app->approval_mu);
+        }
         (void)fly_remote_abort(app->remote_conn);
         snprintf(app->status_msg, sizeof(app->status_msg), "Stopping remote...");
         return true;
@@ -2852,6 +2874,8 @@ static void launch_single_prompt(gui_app_t *app, const char *raw) {
 
 static void clear_blocks_with_textures(gui_app_t *app);
 static void load_session_blocks(gui_app_t *app, const char *session_id);
+static void replay_remote_messages(gui_app_t *app, const fly_remote_msg_t *msgs, size_t count);
+static void start_remote_op(gui_app_t *app, int op, const fly_remote_server_t *srv, const char *arg, bool show_hidden);
 static void update_window_title(gui_app_t *app);
 static void input_sel_clear(gui_app_t *app);
 static void caret_reset(gui_app_t *app);
@@ -3404,6 +3428,24 @@ static void run_fts_search(gui_app_t *app) {
     /* The last word is still being typed, so match words that start with it. */
     snprintf(query, sizeof(query), "%s%s", q, isalnum((unsigned char)q[strlen(q) - 1]) || (unsigned char)q[strlen(q) - 1] >= 0x80 ? "*" : "");
     (void)fly_store_search_fts(app->rt->store, query, 40, &app->fts_hits, &app->fts_count);
+}
+
+static void replay_remote_messages(gui_app_t *app, const fly_remote_msg_t *msgs, size_t count) {
+    if (!app) return;
+    clear_blocks_with_textures(app);
+    for (size_t mi = 0; mi < count; mi++) {
+        const fly_remote_msg_t *rm = &msgs[mi];
+        if (!rm->text || !rm->text[0]) continue;
+        if (strcmp(rm->role, "user") == 0) {
+            fly_blocks_push(&app->blocks, FLY_BLK_USER, "You", rm->text, false);
+        } else if (strcmp(rm->role, "assistant") == 0) {
+            fly_blocks_append_markdown(&app->blocks, rm->text);
+        } else if (strcmp(rm->role, "toolResult") == 0) {
+            fly_ui_block_t *tb = fly_blocks_tool_start(&app->blocks, rm->tool_name[0] ? rm->tool_name : "tool", "", nullptr);
+            if (tb) fly_block_tool_end(tb, rm->text, rm->is_error);
+        }
+    }
+    app->auto_scroll = true;
 }
 
 static void clear_blocks_with_textures(gui_app_t *app) {
@@ -3994,10 +4036,15 @@ static void drain_agent_events(gui_app_t *app) {
                     fly_remote_state_t      state;
                     fly_workspace_record_t *ws_list;
                     size_t                  ws_count;
+                    fly_session_record_t   *sess_list;
+                    size_t                  sess_count;
+                    fly_remote_msg_t       *msgs;
+                    size_t                  msg_count;
                     fly_remote_dir_list_t   dirs;
                 } rem_res_hdr_t;
                 rem_res_hdr_t *rr = (rem_res_hdr_t *)app->pending_remote_result;
                 app->pending_remote_result = nullptr;
+                int rem_op = rr ? rr->op : -1;
                 if (rr != nullptr) {
                     if (!e->is_error) {
                         if (rr->op == 1) { /* connect */
@@ -4011,10 +4058,29 @@ static void drain_agent_events(gui_app_t *app) {
                             app->remote_ws_count = rr->ws_count;
                             rr->ws_list = nullptr;
                             rr->ws_count = 0;
+                            free(app->remote_sessions);
+                            app->remote_sessions = rr->sess_list;
+                            app->remote_session_count = rr->sess_count;
+                            rr->sess_list = nullptr;
+                            rr->sess_count = 0;
+                            replay_remote_messages(app, rr->msgs, rr->msg_count);
+                            app->sidebar_tab = 2;
+                            app->rem_xray_sid[0] = '\0';
+                            app->xray_turn_idx = 0;
                             snprintf(app->status_msg, sizeof(app->status_msg), "Connected to %s", rr->name);
                         } else if (rr->op == 2 || rr->op == 3) { /* ws_open / set_cwd */
                             app->remote_state = rr->state;
                             app->show_remote_dirs = false;
+                            if (rr->sess_list) {
+                                free(app->remote_sessions);
+                                app->remote_sessions = rr->sess_list;
+                                app->remote_session_count = rr->sess_count;
+                                rr->sess_list = nullptr;
+                                rr->sess_count = 0;
+                            }
+                            replay_remote_messages(app, rr->msgs, rr->msg_count);
+                            app->rem_xray_sid[0] = '\0';
+                            app->xray_turn_idx = 0;
                             snprintf(app->status_msg, sizeof(app->status_msg), "Remote folder: %.60s", rr->state.cwd);
                         } else if (rr->op == 4) { /* list_dirs */
                             fly_remote_dir_list_free(&app->remote_dirs);
@@ -4022,16 +4088,46 @@ static void drain_agent_events(gui_app_t *app) {
                             memset(&rr->dirs, 0, sizeof(rr->dirs));
                             app->remote_dirs_err[0] = '\0';
                             app->show_remote_dirs = true;
+                        } else if (rr->op == 5) { /* new_session */
+                            app->remote_state = rr->state;
+                            if (rr->sess_list) {
+                                free(app->remote_sessions);
+                                app->remote_sessions = rr->sess_list;
+                                app->remote_session_count = rr->sess_count;
+                                rr->sess_list = nullptr;
+                                rr->sess_count = 0;
+                            }
+                            clear_blocks_with_textures(app);
+                            app->rem_xray_sid[0] = '\0';
+                            app->xray_turn_idx = 0;
+                            snprintf(app->status_msg, sizeof(app->status_msg), "New remote session");
+                        } else if (rr->op == 6) { /* switch_session + get_messages */
+                            app->remote_state = rr->state;
+                            replay_remote_messages(app, rr->msgs, rr->msg_count);
+                            app->rem_xray_sid[0] = '\0';
+                            app->xray_turn_idx = 0;
+                            app->auto_scroll = true;
+                            snprintf(app->status_msg, sizeof(app->status_msg), "Loaded remote session");
+                        } else if (rr->op == 7) { /* refresh session list */
+                            if (rr->sess_list) {
+                                free(app->remote_sessions);
+                                app->remote_sessions = rr->sess_list;
+                                app->remote_session_count = rr->sess_count;
+                                rr->sess_list = nullptr;
+                                rr->sess_count = 0;
+                            }
                         }
                     } else if (rr->op == 4) {
                         snprintf(app->remote_dirs_err, sizeof(app->remote_dirs_err), "%s", app->remote_msg);
                     }
                     if (rr->conn) fly_remote_disconnect(rr->conn);
                     free(rr->ws_list);
+                    free(rr->sess_list);
+                    fly_remote_msg_array_free(rr->msgs, rr->msg_count);
                     fly_remote_dir_list_free(&rr->dirs);
                     free(rr);
                 }
-                if (e->is_error) snprintf(app->status_msg, sizeof(app->status_msg), "SSH: %.80s", app->remote_msg);
+                if (e->is_error && rem_op != 7) snprintf(app->status_msg, sizeof(app->status_msg), "SSH: %.80s", app->remote_msg);
                 break;
             }
             case UI_EV_HOT_MOD_DONE: {
@@ -4268,6 +4364,10 @@ static void drain_agent_events(gui_app_t *app) {
                 app->active_think_id = 0;
                 snprintf(app->status_msg, sizeof(app->status_msg), "%s", app->main_stopped ? "Stopped" : (e->is_error ? "Error" : "Ready"));
                 refresh_sessions(app);
+                if (app->remote_conn) {
+                    app->rem_xray_sid[0] = '\0';
+                    if (!app->remote_busy) start_remote_op(app, 7, nullptr, nullptr, false);
+                }
                 if (!e->is_error) (void)maybe_start_title_job(app, false);
                 app->auto_scroll |= app->stream_follow;
                 run_next_queued(app, e->is_error);
@@ -5093,6 +5193,10 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         return;
     }
     if (strcmp(raw, "/new") == 0) {
+        if (app->remote_conn != nullptr) {
+            start_remote_op(app, 5, nullptr, nullptr, false);
+            return;
+        }
         bg_detach_current(app);
         if (fly_runtime_new_session(app->rt, nullptr, nullptr) == FLY_OK) {
             clear_blocks_with_textures(app);
@@ -5330,6 +5434,73 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         app->cfg_tab = 4;
         app->focus = FOCUS_CFG_REM_NAME;
         input_sel_clear(app);
+        return;
+    }
+    if (strcmp(raw, "/trace") == 0 || strncmp(raw, "/trace ", 7) == 0) {
+        const char *arg = (strlen(raw) > 7) ? (raw + 7) : "";
+        while (*arg == ' ') arg++;
+        if (strncmp(arg, "export", 6) == 0 && (arg[6] == '\0' || arg[6] == ' ')) {
+            const char *p = arg + 6;
+            while (*p == ' ') p++;
+            char path[1024];
+            if (*p) snprintf(path, sizeof(path), "%s", p);
+            else {
+                const char *home = getenv("HOME");
+                snprintf(path, sizeof(path), "%s/.fly/traces_export.jsonl", (home && home[0]) ? home : ".");
+            }
+            fly_buf_t out;
+            fly_buf_init(&out);
+            const char *sid = (app->rt && app->rt->session.id[0]) ? app->rt->session.id : nullptr;
+            if (app->rt && app->rt->store && fly_store_trace_export_jsonl(app->rt->store, sid, 200u, &out) == FLY_OK) {
+                FILE *fp = fopen(path, "wb");
+                if (fp) {
+                    if (out.len > 0) fwrite(out.data, 1, out.len, fp);
+                    fclose(fp);
+                    char msg[1120];
+                    snprintf(msg, sizeof(msg), "Exported traces (%zu bytes) to `%s`.", out.len, path);
+                    fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Trace Export", msg, false);
+                } else {
+                    fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Trace Export", "Failed to open output file.", false);
+                }
+            } else {
+                fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Trace Export", "No persisted trace store available.", false);
+            }
+            fly_buf_free(&out);
+        } else {
+            fly_trace_turn_record_t *items = nullptr;
+            size_t n = 0;
+            const char *sid = (strcmp(arg, "all") == 0) ? nullptr : (app->rt ? app->rt->session.id : nullptr);
+            if (app->rt && app->rt->store) (void)fly_store_trace_list(app->rt->store, sid, 100u, &items, &n);
+            uint64_t sum_ttft = 0, sum_in = 0, sum_cr = 0, sum_out = 0;
+            uint32_t errs = 0, drops = 0, ph_changes = 0;
+            char last_ph[65] = "";
+            for (size_t i = n; i > 0; --i) {
+                const fly_trace_turn_record_t *r = &items[i - 1u];
+                sum_ttft += r->ttft_us; sum_in += r->in_tokens; sum_cr += r->cache_read; sum_out += r->out_tokens;
+                errs += r->error_count; drops += r->dropped_spans;
+                if (r->prompt_hash[0]) {
+                    if (last_ph[0] && strcmp(last_ph, r->prompt_hash) != 0) ph_changes++;
+                    snprintf(last_ph, sizeof(last_ph), "%s", r->prompt_hash);
+                }
+            }
+            uint64_t denom = sum_in + sum_cr;
+            double cache_pct = denom > 0 ? (100.0 * (double)sum_cr / (double)denom) : 0.0;
+            char md[512];
+            snprintf(md, sizeof(md),
+                     "**Trace summary** (%s · %zu turn%s)\n\n"
+                     "- Avg TTFT: **%.0f ms**\n"
+                     "- Tokens: in=%llu · cache_read=%llu (**%.1f%%**) · out=%llu\n"
+                     "- Prompt hash changes: **%u**\n"
+                     "- Errors/blocked: **%u** · Dropped spans: **%u**\n\n"
+                     "Use `/trace all`, `/trace export [path]`, or `fly trace export`.",
+                     sid ? "this session" : "all sessions", n, n == 1 ? "" : "s",
+                     n > 0 ? (double)sum_ttft / (double)n / 1000.0 : 0.0,
+                     (unsigned long long)sum_in, (unsigned long long)sum_cr, cache_pct, (unsigned long long)sum_out,
+                     ph_changes, errs, drops);
+            fly_blocks_append_markdown(&app->blocks, md);
+            free(items);
+        }
+        app->auto_scroll = true;
         return;
     }
     if (strcmp(raw, "/mcp") == 0) {
@@ -6713,12 +6884,16 @@ static void add_mcp_server(gui_app_t *app) {
 }
 
 typedef struct rem_res_hdr_t {
-    int                     op; /* 0=test, 1=connect, 2=ws_open, 3=set_cwd, 4=list_dirs */
+    int                     op; /* 0=test, 1=connect, 2=ws_open, 3=set_cwd, 4=list_dirs, 5=new_sess, 6=switch_sess, 7=list_sess */
     char                    name[64];
     fly_remote_conn_t      *conn;
     fly_remote_state_t      state;
     fly_workspace_record_t *ws_list;
     size_t                  ws_count;
+    fly_session_record_t   *sess_list;
+    size_t                  sess_count;
+    fly_remote_msg_t       *msgs;
+    size_t                  msg_count;
     fly_remote_dir_list_t   dirs;
 } rem_res_hdr_t;
 
@@ -6760,6 +6935,40 @@ static void remote_stream_event_cb(
         case FLY_REM_EV_ERROR:
             ui_ev_push_id_sid(&app->evq, UI_EV_ERROR, tool_name, nullptr, nullptr, text, true);
             break;
+        case FLY_REM_EV_APPROVAL: {
+            if (!text || !text[0]) break;
+            fly_arena_t aa;
+            fly_arena_init(&aa, 4096u);
+            fly_json_t *aj = nullptr;
+            char perr[64] = "";
+            if (fly_json_parse(&aa, text, strlen(text), &aj, perr, sizeof(perr)) == FLY_OK && aj && aj->kind == FLY_JSON_OBJECT) {
+                const fly_json_t *v;
+                const char *args_s = (v = fly_json_obj_get(aj, "argsJson")) && v->kind == FLY_JSON_STRING ? v->as.string.ptr : "";
+                const char *cwd_s  = (v = fly_json_obj_get(aj, "cwd")) && v->kind == FLY_JSON_STRING ? v->as.string.ptr : "";
+                const char *pre_s  = (v = fly_json_obj_get(aj, "prefix")) && v->kind == FLY_JSON_STRING ? v->as.string.ptr : "";
+                bool can_exact = (v = fly_json_obj_get(aj, "canExact")) && v->kind == FLY_JSON_BOOL && v->as.boolean;
+                bool can_tool  = (v = fly_json_obj_get(aj, "canTool")) && v->kind == FLY_JSON_BOOL && v->as.boolean;
+                bool unconf    = (v = fly_json_obj_get(aj, "unconfined")) && v->kind == FLY_JSON_BOOL && v->as.boolean;
+                pthread_mutex_lock(&app->approval_mu);
+                app->approval_busy = true;
+                app->approval_decided = false;
+                app->approval_answer = FLY_APPROVE_NO;
+                app->approval_slot = -1;
+                free(app->approval_text);
+                app->approval_text = strdup(args_s[0] ? args_s : (tool_name ? tool_name : "tool"));
+                snprintf(app->approval_tool, sizeof(app->approval_tool), "%s", tool_name ? tool_name : "tool");
+                snprintf(app->approval_cwd, sizeof(app->approval_cwd), "%s", cwd_s);
+                snprintf(app->approval_prefix, sizeof(app->approval_prefix), "%s", pre_s);
+                app->approval_can_exact = can_exact;
+                app->approval_can_tool = can_tool;
+                app->approval_unconfined = unconf;
+                snprintf(app->remote_approval_id, sizeof(app->remote_approval_id), "%s", tool_call_id ? tool_call_id : "");
+                pthread_mutex_unlock(&app->approval_mu);
+                ui_ev_push(&app->evq, UI_EV_APPROVAL_REQ, nullptr, nullptr, false);
+            }
+            fly_arena_destroy(&aa);
+            break;
+        }
         case FLY_REM_EV_SETTLED:
             ui_ev_push_id_sid(&app->evq, UI_EV_RUN_DONE, nullptr, nullptr, nullptr, text, is_error);
             break;
@@ -6783,18 +6992,44 @@ static void *remote_worker_main(void *arg) {
             res->conn = fly_remote_connect(&j->srv, &res->state, remote_stream_event_cb, app, err, sizeof(err));
             if (res->conn) {
                 ok = true;
+                (void)fly_remote_set_approval_mode(res->conn, true);
                 (void)fly_remote_workspace_list(res->conn, &res->ws_list, &res->ws_count, nullptr, 0);
+                (void)fly_remote_list_sessions(res->conn, 100u, &res->sess_list, &res->sess_count, nullptr, 0);
+                (void)fly_remote_get_messages(res->conn, &res->msgs, &res->msg_count, nullptr, 0);
                 snprintf(msg, sizeof(msg), "Connected to %s (%s)", j->srv.name, res->state.cwd[0] ? res->state.cwd : "~");
             }
         } else if (j->op == 2) {
             ok = fly_remote_workspace_open(j->conn, j->arg, &res->state, err, sizeof(err));
-            if (ok) snprintf(msg, sizeof(msg), "Switched remote workspace to %s", res->state.workspace_name[0] ? res->state.workspace_name : res->state.cwd);
+            if (ok) {
+                (void)fly_remote_list_sessions(j->conn, 100u, &res->sess_list, &res->sess_count, nullptr, 0);
+                (void)fly_remote_get_messages(j->conn, &res->msgs, &res->msg_count, nullptr, 0);
+                snprintf(msg, sizeof(msg), "Switched remote workspace to %s", res->state.workspace_name[0] ? res->state.workspace_name : res->state.cwd);
+            }
         } else if (j->op == 3) {
             ok = fly_remote_set_cwd(j->conn, j->arg, &res->state, err, sizeof(err));
-            if (ok) snprintf(msg, sizeof(msg), "Remote folder: %s", res->state.cwd);
+            if (ok) {
+                (void)fly_remote_list_sessions(j->conn, 100u, &res->sess_list, &res->sess_count, nullptr, 0);
+                (void)fly_remote_get_messages(j->conn, &res->msgs, &res->msg_count, nullptr, 0);
+                snprintf(msg, sizeof(msg), "Remote folder: %s", res->state.cwd);
+            }
         } else if (j->op == 4) {
             ok = fly_remote_list_dirs(j->conn, j->arg, j->show_hidden, &res->dirs, err, sizeof(err));
             if (ok) snprintf(msg, sizeof(msg), "%s", res->dirs.path);
+        } else if (j->op == 5) {
+            ok = fly_remote_new_session(j->conn, &res->state, err, sizeof(err));
+            if (ok) {
+                (void)fly_remote_list_sessions(j->conn, 100u, &res->sess_list, &res->sess_count, nullptr, 0);
+                snprintf(msg, sizeof(msg), "New remote session");
+            }
+        } else if (j->op == 6) {
+            ok = fly_remote_switch_session(j->conn, j->arg, &res->state, err, sizeof(err));
+            if (ok) {
+                (void)fly_remote_get_messages(j->conn, &res->msgs, &res->msg_count, nullptr, 0);
+                snprintf(msg, sizeof(msg), "Switched remote session");
+            }
+        } else if (j->op == 7) {
+            ok = fly_remote_list_sessions(j->conn, 100u, &res->sess_list, &res->sess_count, err, sizeof(err));
+            if (ok) snprintf(msg, sizeof(msg), "Remote sessions refreshed");
         }
     } else {
         snprintf(err, sizeof(err), "Out of memory");
@@ -6807,7 +7042,7 @@ static void *remote_worker_main(void *arg) {
 
 static void start_remote_op(gui_app_t *app, int op, const fly_remote_server_t *srv, const char *arg, bool show_hidden) {
     if (!app || app->remote_busy) return;
-    if ((op == 2 || op == 3 || op == 4) && !app->remote_conn) return;
+    if ((op == 2 || op == 3 || op == 4 || op == 5 || op == 6 || op == 7) && !app->remote_conn) return;
     rem_job_t *j = calloc(1, sizeof(*j));
     if (!j) return;
     j->app = app;
@@ -6850,8 +7085,21 @@ static void remote_disconnect_active(gui_app_t *app) {
     free(app->remote_workspaces);
     app->remote_workspaces = nullptr;
     app->remote_ws_count = 0;
+    free(app->remote_sessions);
+    app->remote_sessions = nullptr;
+    app->remote_session_count = 0;
+    app->remote_approval_id[0] = '\0';
+    if (app->rem_xray_cache) {
+        fly_trace_turn_free(app->rem_xray_cache);
+        free(app->rem_xray_cache);
+        app->rem_xray_cache = nullptr;
+    }
+    app->rem_xray_sid[0] = '\0';
+    app->rem_xray_total = 0;
     app->show_remote_dirs = false;
     fly_remote_dir_list_free(&app->remote_dirs);
+    if (app->rt && app->rt->session.id[0]) load_session_blocks(app, app->rt->session.id);
+    else clear_blocks_with_textures(app);
     snprintf(app->remote_msg, sizeof(app->remote_msg), "Disconnected");
     app->remote_msg_ok = true;
 }
@@ -8883,6 +9131,8 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/mcp",            "/mcp [resources|prompts|reload]","MCP servers, resources, prompts & reload",   "ext",     false },
         { "/trust",           "/trust [allow|deny]",            "View/set project trust in SQLite",           "safety",  false },
         { "/xray",            "/xray [full|meta|clear]",        "Inspect turn decisions, wire & perf trace",  "dev",     false },
+        { "/trace",           "/trace [all|export [path]]",     "Summarize persisted turn traces or write JSONL", "dev",  false },
+        { "/remote",          "/remote",                        "Open Settings → Remote SSH servers",         "session", false },
         { "/delete-session",  "/delete-session",                "Delete current session from SQLite",         "session", false },
         { "/split",           "/split",                         "Toggle 2x2 split-session workspace",         "ui",      false },
         { "/thinking",        "/thinking <level>",              "Set thinking (off|low|medium|high|max)",     "model",   true  },
@@ -9483,8 +9733,8 @@ static void update_cursor(gui_app_t *app, float mx, float my) {
             Clay_PointerOver(CLAY_ID("SidebarTabControl")) ||
             Clay_PointerOver(CLAY_ID("SidebarTabSessions")) ||
             (app->show_sidebar && app->sidebar_tab == 1 && Clay_PointerOver(CLAY_ID("ControlList"))) ||
-            (app->show_sidebar && app->sidebar_tab == 2 && app->workspace_count > 0 && Clay_PointerOver(CLAY_ID("WsList"))) ||
-            (app->show_sidebar && app->sidebar_tab == 2 && app->session_count > 0 && Clay_PointerOver(CLAY_ID("SessionsList"))) ||
+            (app->show_sidebar && app->sidebar_tab == 2 && (app->remote_conn ? app->remote_ws_count : app->workspace_count) > 0 && Clay_PointerOver(CLAY_ID("WsList"))) ||
+            (app->show_sidebar && app->sidebar_tab == 2 && (app->remote_conn ? app->remote_session_count : app->session_count) > 0 && Clay_PointerOver(CLAY_ID("SessionsList"))) ||
             (app->show_sidebar && app->sidebar_tab == 0 && app->outline_len > 0 && Clay_PointerOver(CLAY_ID("OutlineList"))) ||
             Clay_PointerOver(CLAY_ID("SendStopBtn"))) {
             want = app->cur_hand;
@@ -10328,13 +10578,15 @@ static void format_session_short_meta(const gui_app_t *app, const fly_session_re
             strftime(when, sizeof(when), "%b %d", &ltm);
         }
     }
-    const char *cur_cwd = (app && app->rt) ? app->rt->cwd : "";
+    const char *cur_cwd = (app && app->remote_conn) ? app->remote_state.cwd : ((app && app->rt) ? app->rt->cwd : "");
     bool diff_dir = sr->cwd[0] != '\0' && cur_cwd[0] != '\0' && strcmp(sr->cwd, cur_cwd) != 0;
     const char *ws_name = nullptr;
     if (app && sr->workspace_id[0]) {
-        for (size_t i = 0; i < app->workspace_count; i++) {
-            if (strcmp(app->workspaces[i].id, sr->workspace_id) == 0) {
-                ws_name = app->workspaces[i].name;
+        const fly_workspace_record_t *ws = app->remote_conn ? app->remote_workspaces : app->workspaces;
+        size_t wn = app->remote_conn ? app->remote_ws_count : app->workspace_count;
+        for (size_t i = 0; ws && i < wn; i++) {
+            if (strcmp(ws[i].id, sr->workspace_id) == 0) {
+                ws_name = ws[i].name;
                 break;
             }
         }
@@ -10454,6 +10706,9 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
             }
         }
     }
+    const fly_session_record_t *s_src = app->remote_conn ? app->remote_sessions : app->sessions;
+    size_t s_cnt = app->remote_conn ? app->remote_session_count : app->session_count;
+    const char *s_act_id = app->remote_conn ? app->remote_state.session_id : active_id;
     CLAY({
         .layout = {
             .layoutDirection = CLAY_LEFT_TO_RIGHT,
@@ -10462,8 +10717,9 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
             .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
         },
     }) {
-        char cbuf[32];
-        snprintf(cbuf, sizeof(cbuf), "Sessions (%zu)", app->session_count);
+        char cbuf[48];
+        if (app->remote_conn) snprintf(cbuf, sizeof(cbuf), "Remote Sessions (%zu)", s_cnt);
+        else snprintf(cbuf, sizeof(cbuf), "Sessions (%zu)", s_cnt);
         CLAY_TEXT(str_arena_cstr(&app->sarena, cbuf),
                   CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11, .textColor = th->text_dim }));
         CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
@@ -10476,16 +10732,22 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
             emit_ui_icon(app, FLY_ICON_PLUS, 12.0f, Clay_Hovered() ? th->text_hi : th->text_dim);
         }
     }
-    if (app->session_count == 0) {
+    if (s_cnt == 0) {
         app->sessions_first = app->sessions_end = 0;
         CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = { 8, 8, 6, 4 } } }) {
-            const char *hint = "No saved sessions yet. Click + New session to start one.";
+            const char *hint = app->remote_conn ? "No remote sessions yet. Click + to start one." : "No saved sessions yet. Click + New session to start one.";
             emit_wrapped_text(app, hint, strlen(hint), FLY_FONT_UI, 12, w - 16.0f, th->text_dim);
         }
         return;
     }
     size_t order[512];
-    size_t total = sessions_sorted_order(app, order, 512);
+    size_t total = 0;
+    if (app->remote_conn) {
+        total = s_cnt < 512 ? s_cnt : 512;
+        for (size_t i = 0; i < total; i++) order[i] = i;
+    } else {
+        total = sessions_sorted_order(app, order, 512);
+    }
     Clay_ScrollContainerData sc = Clay_GetScrollContainerData(CLAY_ID("SessionsList"));
     float top = sc.found && sc.scrollPosition ? fmaxf(0.0f, -sc.scrollPosition->y) : 0.0f;
     size_t first = (size_t)(top / SESS_ROW_H), end = first + (size_t)(body_h / SESS_ROW_H) + 2;
@@ -10501,8 +10763,8 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
         if (first > 0) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)first * SESS_ROW_H) } } }) {}
         float row_w = fmaxf(0.0f, w - 10.0f);
         for (size_t i = first; i < end; i++) {
-            const fly_session_record_t *sr = &app->sessions[order[i]];
-            bool active = active_id[0] != '\0' && strcmp(sr->id, active_id) == 0;
+            const fly_session_record_t *sr = &s_src[order[i]];
+            bool active = s_act_id[0] != '\0' && strcmp(sr->id, s_act_id) == 0;
             const char *title = sr->name[0] ? sr->name : "Untitled session";
             char meta[160];
             format_session_short_meta(app, sr, meta, sizeof(meta));
@@ -10595,6 +10857,17 @@ static bool sessions_sidebar_click(gui_app_t *app) {
         return true;
     }
     if (!Clay_PointerOver(CLAY_ID("SessionsList"))) return false;
+    if (app->remote_conn != nullptr) {
+        size_t total = app->remote_session_count < 512 ? app->remote_session_count : 512;
+        for (size_t i = app->sessions_first; i < app->sessions_end && i < total; i++) {
+            if (!Clay_PointerOver(CLAY_IDI("SessionRow", (uint32_t)i))) continue;
+            start_remote_op(app, 6, nullptr, app->remote_sessions[i].id, false);
+            app->show_favorites = false;
+            app->drawer_max = false;
+            return true;
+        }
+        return false;
+    }
     size_t order[512];
     size_t total = sessions_sorted_order(app, order, 512);
     for (size_t i = app->sessions_first; i < app->sessions_end && i < total; i++) {
@@ -15129,6 +15402,11 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                                  (app.rt->cwd[0] && strcmp(app.rt->cwd, "/") != 0) ? app.rt->cwd : nullptr,
                                                  false);
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("NewSessionBtn")))) {
+                        if (app.remote_conn != nullptr) {
+                            start_remote_op(&app, 5, nullptr, nullptr, false);
+                            dirty = true;
+                            break;
+                        }
                         bg_detach_current(&app);
                         if (fly_runtime_new_session(app.rt, nullptr, nullptr) == FLY_OK) {
                             clear_blocks_with_textures(&app);
@@ -15860,6 +16138,11 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     }
                     /* Cmd+N starts a new SQLite session (Ctrl+N stays next line / history). */
                     if (cmd && !ctrl && !shift && key == SDLK_N) {
+                        if (app.remote_conn != nullptr) {
+                            start_remote_op(&app, 5, nullptr, nullptr, false);
+                            dirty = true;
+                            break;
+                        }
                         bg_detach_current(&app);
                         if (fly_runtime_new_session(app.rt, nullptr, nullptr) == FLY_OK) {
                             app.show_palette = false;

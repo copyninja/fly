@@ -10,7 +10,7 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
   - **`vendor/sqlite/sqlite3.h` stays strictly inside `src/session/store_sqlite.c`.** Never include `sqlite3.h` from other files; expose typed helpers in `include/fly/store.h` (or `include/fly/docs.h` for the in-memory FTS5 doc index).
 - **Compile-time extensions:** Modules are registered in `fly.modules` (`<c_symbol> <relative_source_path>`), processed by `tools/gen_manifest.c` into `build/fly_module_sources.list`. Runtime escape hatch: JSONL-over-stdio subprocess tools in `src/modules/ext/stdio_tools.c`.
 - **Embedded docs:** Keep docs cross-platform using `tools/gen_docs.c` → `build/fly_docs_gen.h` (raw hex byte arrays, chunked on `#`/`##` headings outside code fences — avoids C23 `#embed` / linker blob portability issues and works with `ftlc`).
-  - Docs embedded: `docs/commands.md`, `docs/config.md`, `SPEC.md`, `GUI_SPEC.md`, `bench/README.md`, `include/fly/api.h` (`DOCS_FILES` in `Makefile`).
+  - Docs embedded: `docs/commands.md`, `docs/config.md`, `docs/remote.md`, `SPEC.md`, `GUI_SPEC.md`, `bench/README.md`, `include/fly/api.h` (`DOCS_FILES` in `Makefile`).
   - Update `docs/commands.md` / `docs/config.md` whenever adding slash commands, flags, config keys, or tools.
 
 ## Vendored Dependencies (`vendor/`)
@@ -113,7 +113,7 @@ make tsan                 # TSan
 - **macOS Finder launch cwd:** Double-clicking `fly.app` launches with `cwd = "/"`. Guard against `"/"` when defaulting user directories (see `fly_export_resolve_dir()`).
 - **SDL3 callbacks:** `SDL_ShowOpenFolderDialog` and `SDL_ShowSaveFileDialog` may invoke callbacks off the main thread — always push results through `ui_ev_queue_t` (`UI_EV_EXPORT_DIR`, `UI_EV_WORKSPACE_DIR`, `UI_EV_SAVE_DONE`) instead of mutating `gui_app_t` directly.
 - **Config persistence:** `persist_config_toml()` rewrites `~/.fly/config.toml` atomically — always call both `fly_runtime_profiles_write_toml()` and `fly_runtime_mcp_write_toml()` so saved profiles and `[mcp]` servers are preserved.
-- **Counts:** `fly.modules` registers **15** default modules (12 core + 3 from `ext/`); `collect_slash_items()` returns **68** built-in slash items.
+- **Counts:** `fly.modules` registers **15** default modules (12 core + 3 from `ext/`); `collect_slash_items()` returns **70** built-in slash items.
 - **NanoSVG:** Does not render `<text>` inside SVGs; malformed SVGs fall back to syntax-highlighted source.
 - **macOS `clang`/`python3` sandbox:** On this environment, `clang`, `python3`, network calls, and paths outside the workspace need elevated access outside the sandbox. Keep `make` invocations clean and single-purpose.
 - **Test hygiene:** `fly_gui_self_test()` asserts zero missing glyphs across all 9 Indic scripts, Kannada conjunct clustering (`ಕ್ಷ`), layout pinning under 3200px overflow, `viz`, `widget`, `syntax` (temp-file diff apply/revert), `svg`, `image` (`stb_image` BMP+PNG), `markdown`, `links`, `export`, `editing`, `slash`, `favorites` (`:memory:` SQLite), and `docs` (embedded + FTS5). Keep adding a focused check here whenever adding a GUI module.

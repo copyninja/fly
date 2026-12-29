@@ -132,6 +132,80 @@ static void append_state_cwd_json(const fly_runtime_t *rt, fly_buf_t *d) {
     (void)fly_buf_append_ch(d, '}');
 }
 
+typedef struct rpc_approval_ctx {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            enabled;
+    bool            waiting;
+    bool            shutdown;
+    uint64_t        next_id;
+    char            req_id[32];
+    int             decision;
+} rpc_approval_ctx_t;
+
+static int rpc_approve_tool_fn(const fly_approval_req_t *req, void *ctx) {
+    rpc_approval_ctx_t *a = (rpc_approval_ctx_t *)ctx;
+    if (!a || !req) return FLY_APPROVE_NO;
+    pthread_mutex_lock(&a->mu);
+    if (!a->enabled || a->shutdown) {
+        pthread_mutex_unlock(&a->mu);
+        return FLY_APPROVE_NO;
+    }
+    snprintf(a->req_id, sizeof(a->req_id), "a%llu", (unsigned long long)++a->next_id);
+    a->waiting = true;
+    a->decision = FLY_APPROVE_NO;
+
+    fly_buf_t out;
+    fly_buf_init(&out);
+    (void)fly_buf_append_fmt(&out, "{\"type\":\"approval_request\",\"id\":\"%s\",\"tool\":", a->req_id);
+    (void)fly_json_write_escaped_string(&out, req->tool ? req->tool : "", req->tool ? strlen(req->tool) : 0);
+    (void)fly_buf_append_cstr(&out, ",\"argsJson\":");
+    (void)fly_json_write_escaped_string(&out, req->args_json ? req->args_json : "", req->args_json ? strlen(req->args_json) : 0);
+    (void)fly_buf_append_cstr(&out, ",\"cwd\":");
+    (void)fly_json_write_escaped_string(&out, req->cwd ? req->cwd : "", req->cwd ? strlen(req->cwd) : 0);
+    (void)fly_buf_append_cstr(&out, ",\"prefix\":");
+    (void)fly_json_write_escaped_string(&out, req->prefix ? req->prefix : "", req->prefix ? strlen(req->prefix) : 0);
+    (void)fly_buf_append_fmt(&out, ",\"canExact\":%s,\"canTool\":%s,\"unconfined\":%s}\n",
+                             req->can_exact ? "true" : "false", req->can_tool ? "true" : "false",
+                             req->unconfined ? "true" : "false");
+    pthread_mutex_unlock(&a->mu);
+
+    flockfile(stdout);
+    fwrite(out.data, 1, out.len, stdout);
+    fflush(stdout);
+    funlockfile(stdout);
+    fly_buf_free(&out);
+
+    pthread_mutex_lock(&a->mu);
+    while (a->waiting && !a->shutdown) {
+        pthread_cond_wait(&a->cv, &a->mu);
+    }
+    int dec = a->shutdown ? FLY_APPROVE_NO : a->decision;
+    a->req_id[0] = '\0';
+    pthread_mutex_unlock(&a->mu);
+    return dec;
+}
+
+static void rpc_approval_cancel(rpc_approval_ctx_t *a, bool shutting_down) {
+    pthread_mutex_lock(&a->mu);
+    if (shutting_down) a->shutdown = true;
+    a->waiting = false;
+    a->decision = FLY_APPROVE_NO;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+}
+
+static int parse_approval_decision(const char *s, bool session) {
+    int base = FLY_APPROVE_NO;
+    if (!s) return base;
+    if (strcmp(s, "once") == 0) base = FLY_APPROVE_ONCE;
+    else if (strcmp(s, "exact") == 0) base = FLY_APPROVE_EXACT;
+    else if (strcmp(s, "prefix") == 0) base = FLY_APPROVE_PREFIX;
+    else if (strcmp(s, "tool") == 0) base = FLY_APPROVE_TOOL;
+    if (base >= FLY_APPROVE_EXACT && session) base |= FLY_APPROVE_SESSION;
+    return base;
+}
+
 typedef struct rpc_prompt_ctx {
     fly_runtime_t  *rt;
     char           *message;
@@ -173,6 +247,12 @@ int fly_mode_rpc_run(fly_runtime_t *rt) {
     sigemptyset(&sa.sa_mask);
     (void)sigaction(SIGTERM, &sa, nullptr);
     (void)sigaction(SIGHUP, &sa, nullptr);
+
+    rpc_approval_ctx_t actx = {};
+    pthread_mutex_init(&actx.mu, nullptr);
+    pthread_cond_init(&actx.cv, nullptr);
+    rt->approve_tool_fn = rpc_approve_tool_fn;
+    rt->approve_tool_ctx = &actx;
 
     rpc_prompt_ctx_t pctx = { .rt = rt };
     pthread_mutex_init(&pctx.mu, nullptr);
@@ -301,8 +381,34 @@ int fly_mode_rpc_run(fly_runtime_t *rt) {
             pthread_mutex_lock(&pctx.mu);
             if (pctx.running) pctx.abort_req = true;
             pthread_mutex_unlock(&pctx.mu);
+            rpc_approval_cancel(&actx, false);
             fly_agent_abort(&rt->agent);
             write_rpc_ok(id, type, nullptr);
+        } else if (strcmp(type, "set_approval_mode") == 0) {
+            bool en = get_bool_field(cmd, "enabled", false);
+            pthread_mutex_lock(&actx.mu);
+            actx.enabled = en;
+            if (!en && actx.waiting) {
+                actx.waiting = false;
+                actx.decision = FLY_APPROVE_NO;
+                pthread_cond_broadcast(&actx.cv);
+            }
+            pthread_mutex_unlock(&actx.mu);
+            write_rpc_ok(id, type, en ? "{\"enabled\":true}" : "{\"enabled\":false}");
+        } else if (strcmp(type, "approval_response") == 0) {
+            const char *rid = get_str_field(cmd, "id");
+            const char *dec_str = get_str_field(cmd, "decision");
+            bool sess = get_bool_field(cmd, "session", false);
+            pthread_mutex_lock(&actx.mu);
+            bool matched = (actx.waiting && rid && strcmp(actx.req_id, rid) == 0);
+            if (matched) {
+                actx.decision = parse_approval_decision(dec_str, sess);
+                actx.waiting = false;
+                pthread_cond_broadcast(&actx.cv);
+            }
+            pthread_mutex_unlock(&actx.mu);
+            if (matched) write_rpc_ok(id, type, nullptr);
+            else write_rpc_err(id, type, "No matching pending approval");
         } else if (strcmp(type, "set_model") == 0) {
             const char *prov = get_str_field(cmd, "provider");
             const char *mid = get_str_field(cmd, "modelId");
@@ -586,6 +692,62 @@ int fly_mode_rpc_run(fly_runtime_t *rt) {
             free(tlist);
             write_rpc_ok(id, type, d.data);
             fly_buf_free(&d);
+        } else if (strcmp(type, "trace_get") == 0) {
+            int64_t tid = get_int_field(cmd, "turnId", 0);
+            fly_trace_turn_t *tr = calloc(1, sizeof(*tr));
+            if (tid <= 0 || !rt->store || !tr || fly_store_trace_load(rt->store, tid, tr) != FLY_OK) {
+                free(tr);
+                write_rpc_err(id, type, "Trace turn not found");
+                continue;
+            }
+            fly_buf_t d;
+            fly_buf_init(&d);
+            (void)fly_buf_append_fmt(&d, "{\"id\":%lld,\"sessionId\":", (long long)tr->db_id);
+            (void)fly_json_write_escaped_string(&d, tr->session_id, strlen(tr->session_id));
+            (void)fly_buf_append_cstr(&d, ",\"entryId\":");
+            (void)fly_json_write_escaped_string(&d, tr->entry_id, strlen(tr->entry_id));
+            (void)fly_buf_append_cstr(&d, ",\"provider\":");
+            (void)fly_json_write_escaped_string(&d, tr->provider, strlen(tr->provider));
+            (void)fly_buf_append_cstr(&d, ",\"model\":");
+            (void)fly_json_write_escaped_string(&d, tr->model, strlen(tr->model));
+            (void)fly_buf_append_cstr(&d, ",\"toolMode\":");
+            (void)fly_json_write_escaped_string(&d, tr->tool_mode, strlen(tr->tool_mode));
+            (void)fly_buf_append_cstr(&d, ",\"promptHash\":");
+            (void)fly_json_write_escaped_string(&d, tr->prompt_hash, strlen(tr->prompt_hash));
+            (void)fly_buf_append_cstr(&d, ",\"status\":");
+            (void)fly_json_write_escaped_string(&d, tr->status, strlen(tr->status));
+            (void)fly_buf_append_fmt(&d, ",\"startedMs\":%llu,\"durationUs\":%llu,\"ttftUs\":%llu,\"costTotal\":%.6f,\"droppedSpans\":%u,\"events\":[",
+                                     (unsigned long long)tr->started_ms,
+                                     (unsigned long long)(tr->end_us > tr->start_us ? tr->end_us - tr->start_us : 0u),
+                                     (unsigned long long)tr->ttft_us, tr->cost_total, tr->dropped_spans);
+            for (size_t i = 0; i < tr->span_count; ++i) {
+                const fly_trace_span_t *sp = &tr->spans[i];
+                if (i > 0) (void)fly_buf_append_ch(&d, ',');
+                (void)fly_buf_append_fmt(&d, "{\"cat\":%u,\"status\":%u,\"startUs\":%llu,\"endUs\":%llu,\"title\":",
+                                         (unsigned)sp->cat, (unsigned)sp->status,
+                                         (unsigned long long)sp->start_us, (unsigned long long)sp->end_us);
+                (void)fly_json_write_escaped_string(&d, sp->title, strlen(sp->title));
+                (void)fly_buf_append_cstr(&d, ",\"detail\":");
+                (void)fly_json_write_escaped_string(&d, sp->detail, strlen(sp->detail));
+                (void)fly_buf_append_fmt(&d, ",\"bytesIn\":%llu,\"bytesOut\":%llu,\"inTok\":%llu,\"outTok\":%llu,\"cacheRead\":%llu,\"cacheWrite\":%llu,\"wireSha256\":",
+                                         (unsigned long long)sp->bytes_in, (unsigned long long)sp->bytes_out,
+                                         (unsigned long long)sp->in_tok, (unsigned long long)sp->out_tok,
+                                         (unsigned long long)sp->cache_read, (unsigned long long)sp->cache_write);
+                (void)fly_json_write_escaped_string(&d, sp->wire_sha256, strlen(sp->wire_sha256));
+                (void)fly_buf_append_cstr(&d, ",\"blobSha256\":");
+                (void)fly_json_write_escaped_string(&d, sp->blob_sha256, strlen(sp->blob_sha256));
+                (void)fly_buf_append_fmt(&d, ",\"truncated\":%s", sp->payload_truncated ? "true" : "false");
+                if (sp->payload) {
+                    (void)fly_buf_append_cstr(&d, ",\"payload\":");
+                    (void)fly_json_write_escaped_string(&d, sp->payload, strlen(sp->payload));
+                }
+                (void)fly_buf_append_ch(&d, '}');
+            }
+            (void)fly_buf_append_cstr(&d, "]}");
+            fly_trace_turn_free(tr);
+            free(tr);
+            write_rpc_ok(id, type, d.data);
+            fly_buf_free(&d);
         } else {
             char msg[192];
             snprintf(msg, sizeof(msg), "Unknown command: %s", type);
@@ -593,10 +755,15 @@ int fly_mode_rpc_run(fly_runtime_t *rt) {
         }
     }
 
+    rpc_approval_cancel(&actx, true);
     if (pthread_active) {
         fly_agent_abort(&rt->agent);
         pthread_join(pthread, nullptr);
     }
+    rt->approve_tool_fn = nullptr;
+    rt->approve_tool_ctx = nullptr;
+    pthread_cond_destroy(&actx.cv);
+    pthread_mutex_destroy(&actx.mu);
     pthread_mutex_destroy(&pctx.mu);
     fly_arena_destroy(&arena);
     fly_buf_free(&line);

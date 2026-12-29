@@ -38,8 +38,18 @@ typedef enum : uint8_t {
     FLY_REM_EV_TOOL_UPDATE,
     FLY_REM_EV_TOOL_END,
     FLY_REM_EV_ERROR,
+    FLY_REM_EV_APPROVAL,
     FLY_REM_EV_SETTLED,
 } fly_remote_ev_kind_t;
+
+typedef struct fly_remote_msg {
+    char role[16];     /* user | assistant | toolResult */
+    char tool_name[64];
+    bool is_error;
+    char *text;
+} fly_remote_msg_t;
+
+void fly_remote_msg_array_free(fly_remote_msg_t *items, size_t count);
 
 typedef void (*fly_remote_event_fn)(
     fly_remote_ev_kind_t kind,
@@ -78,8 +88,41 @@ bool fly_remote_prompt(
     size_t             err_cap
 );
 bool fly_remote_abort(fly_remote_conn_t *conn);
+bool fly_remote_set_approval_mode(fly_remote_conn_t *conn, bool enabled);
+bool fly_remote_approve(fly_remote_conn_t *conn, const char *req_id, int decision);
 bool fly_remote_steer(fly_remote_conn_t *conn, const char *message);
 bool fly_remote_follow_up(fly_remote_conn_t *conn, const char *message);
+bool fly_remote_list_sessions(
+    fly_remote_conn_t     *conn,
+    size_t                 limit,
+    fly_session_record_t **out_items,
+    size_t                *out_count,
+    char                  *err,
+    size_t                 err_cap
+);
+bool fly_remote_get_messages(
+    fly_remote_conn_t  *conn,
+    fly_remote_msg_t  **out_items,
+    size_t             *out_count,
+    char               *err,
+    size_t              err_cap
+);
+bool fly_remote_trace_list(
+    fly_remote_conn_t        *conn,
+    const char               *session_id,
+    size_t                    limit,
+    fly_trace_turn_record_t **out_items,
+    size_t                   *out_count,
+    char                     *err,
+    size_t                    err_cap
+);
+bool fly_remote_trace_get(
+    fly_remote_conn_t *conn,
+    int64_t            turn_id,
+    fly_trace_turn_t  *out,
+    char              *err,
+    size_t             err_cap
+);
 bool fly_remote_new_session(
     fly_remote_conn_t  *conn,
     fly_remote_state_t *out_state,

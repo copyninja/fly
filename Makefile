@@ -20,7 +20,7 @@ FLY_BIN     ?= $(BUILD_DIR)/fly
 GEN_BIN     := $(BUILD_DIR)/gen_manifest
 GEN_DOCS_BIN := $(BUILD_DIR)/gen_docs
 DOCS_HDR    := $(BUILD_DIR)/fly_docs_gen.h
-DOCS_FILES  := docs/commands.md docs/config.md SPEC.md GUI_SPEC.md bench/README.md include/fly/api.h
+DOCS_FILES  := docs/commands.md docs/config.md docs/remote.md SPEC.md GUI_SPEC.md bench/README.md include/fly/api.h
 TARGET      := $(shell uname -s | tr '[:upper:]' '[:lower:]')-$(shell uname -m)
 
 MBEDTLS_DIR      := $(SOURCE_ROOT)/vendor/mbedtls

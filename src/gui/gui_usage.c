@@ -95,6 +95,32 @@ bool fly_usage_cost(const char *model, const fly_usage_t *u, double *out) {
     return false;
 }
 
+/* Known single-request long-prompt pricing cliffs (SumiDB non-linear pricing boundaries). */
+bool fly_usage_cliff(const char *model, uint64_t prompt_tokens, uint64_t *out_cliff, double *out_mult, bool *out_crossed) {
+    if (out_cliff) *out_cliff = 0;
+    if (out_mult) *out_mult = 1.0;
+    if (out_crossed) *out_crossed = false;
+    if (!model || !model[0] || prompt_tokens == 0) return false;
+    char m[160];
+    snprintf(m, sizeof(m), "%s", model);
+    for (char *p = m; *p; p++) *p = *p == '.' ? '-' : (char)tolower((unsigned char)*p);
+    uint64_t cliff = 0;
+    double mult = 2.0;
+    if (strstr(m, "gpt-6") != nullptr || strstr(m, "gpt-5-6") != nullptr ||
+        strstr(m, "gpt-5-5") != nullptr || strstr(m, "gpt-5-4") != nullptr) {
+        cliff = 272000u;
+    } else if (strstr(m, "claude-") != nullptr && strstr(m, "haiku") == nullptr) {
+        cliff = 200000u;
+    } else if (strstr(m, "gemini-") != nullptr && strstr(m, "pro") != nullptr) {
+        cliff = 200000u;
+    }
+    if (cliff == 0 || prompt_tokens < (cliff * 85u) / 100u) return false;
+    if (out_cliff) *out_cliff = cliff;
+    if (out_mult) *out_mult = mult;
+    if (out_crossed) *out_crossed = (prompt_tokens > cliff);
+    return true;
+}
+
 static bool stat_cost(const fly_usage_model_stat_t *s, double *out) {
     fly_usage_t u = { .input = s->in_tokens, .output = s->out_tokens, .cache_read = s->cache_read, .cache_write = s->cache_write, .cost.total = s->reported_cost };
     return fly_usage_cost(s->model, &u, out);
@@ -289,5 +315,12 @@ bool fly_usage_self_test(void) {
         chart_ok = chart_ok && fly_store_entry_append(s, &e) == FLY_OK && fabs(cost_today(s) - 4.0) < 0.001;
         fly_store_close(s);
     }
-    return price_ok && dag_ok && chart_ok;
+    uint64_t cliff = 0;
+    double cmult = 1.0;
+    bool crossed = false;
+    bool cliff_ok = !fly_usage_cliff("gpt-5.4", 100000u, &cliff, &cmult, &crossed) &&
+                    fly_usage_cliff("gpt-5.4", 240000u, &cliff, &cmult, &crossed) && cliff == 272000u && !crossed &&
+                    fly_usage_cliff("gpt-5.4", 272001u, &cliff, &cmult, &crossed) && crossed &&
+                    fly_usage_cliff("claude-opus-4-6", 205000u, &cliff, &cmult, &crossed) && cliff == 200000u && crossed;
+    return price_ok && dag_ok && chart_ok && cliff_ok;
 }

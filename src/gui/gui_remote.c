@@ -47,6 +47,12 @@ void fly_remote_dir_list_free(fly_remote_dir_list_t *list) {
     list->count = 0;
 }
 
+void fly_remote_msg_array_free(fly_remote_msg_t *items, size_t count) {
+    if (!items) return;
+    for (size_t i = 0; i < count; ++i) free(items[i].text);
+    free(items);
+}
+
 static bool write_all_fd(int fd, const char *data, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -153,6 +159,8 @@ static void handle_stream_line(fly_remote_conn_t *c, const char *line, size_t le
         emit_ev(c, FLY_REM_EV_TOOL_END, jstr(root, "toolName"), jstr(root, "toolCallId"),
                 tb.data ? tb.data : "", jbool(root, "isError", false));
         fly_buf_free(&tb);
+    } else if (strcmp(type, "approval_request") == 0) {
+        emit_ev(c, FLY_REM_EV_APPROVAL, jstr(root, "tool"), jstr(root, "id"), line, jbool(root, "unconfined", false));
     } else if (strcmp(type, "agent_settled") == 0) {
         bool aborted = jbool(root, "aborted", false);
         emit_ev(c, FLY_REM_EV_SETTLED, nullptr, nullptr, aborted ? "Stopped" : nullptr, false);
@@ -512,6 +520,255 @@ bool fly_remote_abort(fly_remote_conn_t *conn) {
     fly_arena_init(&arena, 2048u);
     bool ok = rpc_call(conn, "abort", nullptr, 5000, &arena, nullptr, nullptr, 0);
     fly_arena_destroy(&arena);
+    return ok;
+}
+
+bool fly_remote_set_approval_mode(fly_remote_conn_t *conn, bool enabled) {
+    if (!conn) return false;
+    fly_arena_t arena;
+    fly_arena_init(&arena, 2048u);
+    bool ok = rpc_call(conn, "set_approval_mode", enabled ? ",\"enabled\":true" : ",\"enabled\":false", 5000, &arena, nullptr, nullptr, 0);
+    fly_arena_destroy(&arena);
+    return ok;
+}
+
+bool fly_remote_approve(fly_remote_conn_t *conn, const char *req_id, int decision) {
+    if (!conn || !req_id || !req_id[0]) return false;
+    int base = decision & 7;
+    bool sess = (decision & FLY_APPROVE_SESSION) != 0;
+    const char *ds = base == FLY_APPROVE_ONCE ? "once"
+                   : base == FLY_APPROVE_EXACT ? "exact"
+                   : base == FLY_APPROVE_PREFIX ? "prefix"
+                   : base == FLY_APPROVE_TOOL ? "tool" : "no";
+    fly_buf_t extra;
+    fly_buf_init(&extra);
+    (void)fly_buf_append_cstr(&extra, ",\"id\":");
+    (void)fly_json_write_escaped_string(&extra, req_id, strlen(req_id));
+    (void)fly_buf_append_fmt(&extra, ",\"decision\":\"%s\",\"session\":%s", ds, sess ? "true" : "false");
+    fly_arena_t arena;
+    fly_arena_init(&arena, 2048u);
+    bool ok = rpc_call(conn, "approval_response", extra.data, 5000, &arena, nullptr, nullptr, 0);
+    fly_arena_destroy(&arena);
+    fly_buf_free(&extra);
+    return ok;
+}
+
+bool fly_remote_list_sessions(
+    fly_remote_conn_t     *conn,
+    size_t                 limit,
+    fly_session_record_t **out_items,
+    size_t                *out_count,
+    char                  *err,
+    size_t                 err_cap
+) {
+    if (!conn || !out_items || !out_count) return false;
+    *out_items = nullptr;
+    *out_count = 0;
+    fly_buf_t extra;
+    fly_buf_init(&extra);
+    (void)fly_buf_append_fmt(&extra, ",\"limit\":%zu", limit > 0 ? limit : 100u);
+    fly_arena_t arena;
+    fly_arena_init(&arena, 32768u);
+    const fly_json_t *data = nullptr;
+    bool ok = rpc_call(conn, "list_sessions", extra.data, 8000, &arena, &data, err, err_cap);
+    if (ok && data && data->kind == FLY_JSON_OBJECT) {
+        const fly_json_t *arr = fly_json_obj_get(data, "sessions");
+        if (arr && arr->kind == FLY_JSON_ARRAY && arr->as.array.len > 0) {
+            fly_session_record_t *list = calloc(arr->as.array.len, sizeof(*list));
+            if (list) {
+                size_t n = 0;
+                for (size_t i = 0; i < arr->as.array.len; ++i) {
+                    const fly_json_t *s = arr->as.array.items[i];
+                    if (!s || s->kind != FLY_JSON_OBJECT) continue;
+                    snprintf(list[n].id, sizeof(list[n].id), "%s", jstr(s, "id"));
+                    snprintf(list[n].name, sizeof(list[n].name), "%s", jstr(s, "name"));
+                    snprintf(list[n].cwd, sizeof(list[n].cwd), "%s", jstr(s, "cwd"));
+                    snprintf(list[n].workspace_id, sizeof(list[n].workspace_id), "%s", jstr(s, "workspaceId"));
+                    const fly_json_t *u = fly_json_obj_get(s, "updatedAtMs");
+                    if (u && u->kind == FLY_JSON_NUMBER) {
+                        list[n].updated_at_ms = (uint64_t)u->as.number;
+                        list[n].created_at_ms = list[n].updated_at_ms;
+                    }
+                    n++;
+                }
+                *out_items = list;
+                *out_count = n;
+            }
+        }
+    }
+    fly_arena_destroy(&arena);
+    fly_buf_free(&extra);
+    return ok;
+}
+
+bool fly_remote_get_messages(
+    fly_remote_conn_t  *conn,
+    fly_remote_msg_t  **out_items,
+    size_t             *out_count,
+    char               *err,
+    size_t              err_cap
+) {
+    if (!conn || !out_items || !out_count) return false;
+    *out_items = nullptr;
+    *out_count = 0;
+    fly_arena_t arena;
+    fly_arena_init(&arena, 65536u);
+    const fly_json_t *data = nullptr;
+    bool ok = rpc_call(conn, "get_messages", nullptr, 10000, &arena, &data, err, err_cap);
+    if (ok && data && data->kind == FLY_JSON_OBJECT) {
+        const fly_json_t *arr = fly_json_obj_get(data, "messages");
+        if (arr && arr->kind == FLY_JSON_ARRAY && arr->as.array.len > 0) {
+            fly_remote_msg_t *list = calloc(arr->as.array.len, sizeof(*list));
+            if (list) {
+                size_t n = 0;
+                for (size_t i = 0; i < arr->as.array.len; ++i) {
+                    const fly_json_t *m = arr->as.array.items[i];
+                    if (!m || m->kind != FLY_JSON_OBJECT) continue;
+                    const char *role = jstr(m, "role");
+                    if (strcmp(role, "system") == 0) continue;
+                    snprintf(list[n].role, sizeof(list[n].role), "%s", role);
+                    snprintf(list[n].tool_name, sizeof(list[n].tool_name), "%s", jstr(m, "toolName"));
+                    list[n].is_error = jbool(m, "isError", false);
+                    fly_buf_t tb;
+                    fly_buf_init(&tb);
+                    const fly_json_t *content = fly_json_obj_get(m, "content");
+                    if (content && content->kind == FLY_JSON_ARRAY) {
+                        for (size_t j = 0; j < content->as.array.len; ++j) {
+                            const fly_json_t *b = content->as.array.items[j];
+                            if (!b || b->kind != FLY_JSON_OBJECT) continue;
+                            if (strcmp(jstr(b, "type"), "text") == 0) {
+                                const char *t = jstr(b, "text");
+                                if (t[0]) (void)fly_buf_append_cstr(&tb, t);
+                            }
+                        }
+                    }
+                    list[n].text = tb.data ? fly_buf_detach(&tb) : strdup("");
+                    n++;
+                }
+                *out_items = list;
+                *out_count = n;
+            }
+        }
+    }
+    fly_arena_destroy(&arena);
+    return ok;
+}
+
+bool fly_remote_trace_list(
+    fly_remote_conn_t        *conn,
+    const char               *session_id,
+    size_t                    limit,
+    fly_trace_turn_record_t **out_items,
+    size_t                   *out_count,
+    char                     *err,
+    size_t                    err_cap
+) {
+    if (!conn || !out_items || !out_count) return false;
+    *out_items = nullptr;
+    *out_count = 0;
+    fly_buf_t extra;
+    fly_buf_init(&extra);
+    if (session_id && session_id[0]) {
+        (void)fly_buf_append_cstr(&extra, ",\"sessionId\":");
+        (void)fly_json_write_escaped_string(&extra, session_id, strlen(session_id));
+    }
+    (void)fly_buf_append_fmt(&extra, ",\"limit\":%zu", limit > 0 ? limit : 40u);
+    fly_arena_t arena;
+    fly_arena_init(&arena, 32768u);
+    const fly_json_t *data = nullptr;
+    bool ok = rpc_call(conn, "trace_list", extra.data, 8000, &arena, &data, err, err_cap);
+    if (ok && data && data->kind == FLY_JSON_OBJECT) {
+        const fly_json_t *arr = fly_json_obj_get(data, "turns");
+        if (arr && arr->kind == FLY_JSON_ARRAY && arr->as.array.len > 0) {
+            fly_trace_turn_record_t *list = calloc(arr->as.array.len, sizeof(*list));
+            if (list) {
+                size_t n = 0;
+                for (size_t i = 0; i < arr->as.array.len; ++i) {
+                    const fly_json_t *t = arr->as.array.items[i];
+                    if (!t || t->kind != FLY_JSON_OBJECT) continue;
+                    const fly_json_t *v;
+                    if ((v = fly_json_obj_get(t, "id")) && v->kind == FLY_JSON_NUMBER) list[n].id = (int64_t)v->as.number;
+                    snprintf(list[n].session_id, sizeof(list[n].session_id), "%s", jstr(t, "sessionId"));
+                    snprintf(list[n].model, sizeof(list[n].model), "%s", jstr(t, "model"));
+                    snprintf(list[n].status, sizeof(list[n].status), "%s", jstr(t, "status"));
+                    snprintf(list[n].prompt_hash, sizeof(list[n].prompt_hash), "%s", jstr(t, "promptHash"));
+                    if ((v = fly_json_obj_get(t, "startedMs")) && v->kind == FLY_JSON_NUMBER) list[n].started_ms = (uint64_t)v->as.number;
+                    if ((v = fly_json_obj_get(t, "durationUs")) && v->kind == FLY_JSON_NUMBER) list[n].duration_us = (uint64_t)v->as.number;
+                    if ((v = fly_json_obj_get(t, "ttftUs")) && v->kind == FLY_JSON_NUMBER) list[n].ttft_us = (uint64_t)v->as.number;
+                    if ((v = fly_json_obj_get(t, "inTokens")) && v->kind == FLY_JSON_NUMBER) list[n].in_tokens = (uint64_t)v->as.number;
+                    if ((v = fly_json_obj_get(t, "outTokens")) && v->kind == FLY_JSON_NUMBER) list[n].out_tokens = (uint64_t)v->as.number;
+                    if ((v = fly_json_obj_get(t, "cacheRead")) && v->kind == FLY_JSON_NUMBER) list[n].cache_read = (uint64_t)v->as.number;
+                    if ((v = fly_json_obj_get(t, "droppedSpans")) && v->kind == FLY_JSON_NUMBER) list[n].dropped_spans = (uint32_t)v->as.number;
+                    n++;
+                }
+                *out_items = list;
+                *out_count = n;
+            }
+        }
+    }
+    fly_arena_destroy(&arena);
+    fly_buf_free(&extra);
+    return ok;
+}
+
+bool fly_remote_trace_get(fly_remote_conn_t *conn, int64_t turn_id, fly_trace_turn_t *out, char *err, size_t err_cap) {
+    if (!conn || turn_id <= 0 || !out) return false;
+    memset(out, 0, sizeof(*out));
+    fly_buf_t extra;
+    fly_buf_init(&extra);
+    (void)fly_buf_append_fmt(&extra, ",\"turnId\":%lld", (long long)turn_id);
+    fly_arena_t arena;
+    fly_arena_init(&arena, 65536u);
+    const fly_json_t *data = nullptr;
+    bool ok = rpc_call(conn, "trace_get", extra.data, 10000, &arena, &data, err, err_cap);
+    if (ok && data && data->kind == FLY_JSON_OBJECT) {
+        const fly_json_t *v;
+        out->db_id = turn_id;
+        out->seq = (uint64_t)turn_id;
+        snprintf(out->session_id, sizeof(out->session_id), "%s", jstr(data, "sessionId"));
+        snprintf(out->entry_id, sizeof(out->entry_id), "%s", jstr(data, "entryId"));
+        snprintf(out->provider, sizeof(out->provider), "%s", jstr(data, "provider"));
+        snprintf(out->model, sizeof(out->model), "%s", jstr(data, "model"));
+        snprintf(out->tool_mode, sizeof(out->tool_mode), "%s", jstr(data, "toolMode"));
+        snprintf(out->prompt_hash, sizeof(out->prompt_hash), "%s", jstr(data, "promptHash"));
+        snprintf(out->status, sizeof(out->status), "%s", jstr(data, "status"));
+        if ((v = fly_json_obj_get(data, "startedMs")) && v->kind == FLY_JSON_NUMBER) out->started_ms = (uint64_t)v->as.number;
+        if ((v = fly_json_obj_get(data, "durationUs")) && v->kind == FLY_JSON_NUMBER) out->end_us = (uint64_t)v->as.number;
+        if ((v = fly_json_obj_get(data, "ttftUs")) && v->kind == FLY_JSON_NUMBER) out->ttft_us = (uint64_t)v->as.number;
+        if ((v = fly_json_obj_get(data, "costTotal")) && v->kind == FLY_JSON_NUMBER) out->cost_total = v->as.number;
+        if ((v = fly_json_obj_get(data, "droppedSpans")) && v->kind == FLY_JSON_NUMBER) out->dropped_spans = (uint32_t)v->as.number;
+        const fly_json_t *arr = fly_json_obj_get(data, "events");
+        if (arr && arr->kind == FLY_JSON_ARRAY) {
+            for (size_t i = 0; i < arr->as.array.len && out->span_count < FLY_TRACE_SPAN_CAP; ++i) {
+                const fly_json_t *e = arr->as.array.items[i];
+                if (!e || e->kind != FLY_JSON_OBJECT) continue;
+                fly_trace_span_t *sp = &out->spans[out->span_count++];
+                memset(sp, 0, sizeof(*sp));
+                if ((v = fly_json_obj_get(e, "cat")) && v->kind == FLY_JSON_NUMBER) sp->cat = (fly_trace_cat_t)(uint8_t)v->as.number;
+                if ((v = fly_json_obj_get(e, "status")) && v->kind == FLY_JSON_NUMBER) sp->status = (fly_trace_status_t)(uint8_t)v->as.number;
+                if ((v = fly_json_obj_get(e, "startUs")) && v->kind == FLY_JSON_NUMBER) sp->start_us = (uint64_t)v->as.number;
+                if ((v = fly_json_obj_get(e, "endUs")) && v->kind == FLY_JSON_NUMBER) sp->end_us = (uint64_t)v->as.number;
+                snprintf(sp->title, sizeof(sp->title), "%s", jstr(e, "title"));
+                snprintf(sp->detail, sizeof(sp->detail), "%s", jstr(e, "detail"));
+                if ((v = fly_json_obj_get(e, "bytesIn")) && v->kind == FLY_JSON_NUMBER) sp->bytes_in = (uint64_t)v->as.number;
+                if ((v = fly_json_obj_get(e, "bytesOut")) && v->kind == FLY_JSON_NUMBER) sp->bytes_out = (uint64_t)v->as.number;
+                if ((v = fly_json_obj_get(e, "inTok")) && v->kind == FLY_JSON_NUMBER) sp->in_tok = (uint64_t)v->as.number;
+                if ((v = fly_json_obj_get(e, "outTok")) && v->kind == FLY_JSON_NUMBER) sp->out_tok = (uint64_t)v->as.number;
+                if ((v = fly_json_obj_get(e, "cacheRead")) && v->kind == FLY_JSON_NUMBER) sp->cache_read = (uint64_t)v->as.number;
+                if ((v = fly_json_obj_get(e, "cacheWrite")) && v->kind == FLY_JSON_NUMBER) sp->cache_write = (uint64_t)v->as.number;
+                snprintf(sp->wire_sha256, sizeof(sp->wire_sha256), "%s", jstr(e, "wireSha256"));
+                snprintf(sp->blob_sha256, sizeof(sp->blob_sha256), "%s", jstr(e, "blobSha256"));
+                sp->payload_truncated = jbool(e, "truncated", false);
+                const char *pl = jstr(e, "payload");
+                if (pl[0]) {
+                    sp->payload = strdup(pl);
+                    out->wire_captured = true;
+                }
+            }
+        }
+    }
+    fly_arena_destroy(&arena);
+    fly_buf_free(&extra);
     return ok;
 }
 

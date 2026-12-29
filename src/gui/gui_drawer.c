@@ -12,6 +12,43 @@ bool gui_xray_load_turn(gui_app_t *app, size_t rev_idx, fly_trace_turn_t *out, s
     if (out_from_db) *out_from_db = false;
     if (!app) return false;
 
+    if (app->remote_conn != nullptr) {
+        if (app->rem_xray_cache == nullptr ||
+            strcmp(app->rem_xray_sid, app->remote_state.session_id) != 0 ||
+            app->rem_xray_idx != app->xray_turn_idx) {
+            fly_trace_turn_record_t *recs = nullptr;
+            size_t rcnt = 0;
+            if (fly_remote_trace_list(app->remote_conn, app->remote_state.session_id, 40u, &recs, &rcnt, nullptr, 0)) {
+                app->rem_xray_total = rcnt;
+                size_t want = (rcnt > 0 && app->xray_turn_idx >= rcnt) ? (rcnt - 1u) : app->xray_turn_idx;
+                if (!app->rem_xray_cache) app->rem_xray_cache = calloc(1, sizeof(*app->rem_xray_cache));
+                if (app->rem_xray_cache) {
+                    fly_trace_turn_free(app->rem_xray_cache);
+                    memset(app->rem_xray_cache, 0, sizeof(*app->rem_xray_cache));
+                    if (rcnt > 0 && !fly_remote_trace_get(app->remote_conn, recs[want].id, app->rem_xray_cache, nullptr, 0)) {
+                        app->rem_xray_total = 0;
+                    }
+                }
+                snprintf(app->rem_xray_sid, sizeof(app->rem_xray_sid), "%s", app->remote_state.session_id);
+                app->rem_xray_idx = want;
+            }
+            free(recs);
+        }
+        if (out_total) *out_total = app->rem_xray_total;
+        if (out && app->rem_xray_cache && app->rem_xray_cache->db_id > 0 &&
+            app->rem_xray_total > 0 && rev_idx < app->rem_xray_total) {
+            *out = *app->rem_xray_cache;
+            for (size_t i = 0; i < out->span_count; i++) {
+                if (app->rem_xray_cache->spans[i].payload) {
+                    out->spans[i].payload = strdup(app->rem_xray_cache->spans[i].payload);
+                }
+            }
+            if (out_from_db) *out_from_db = true;
+            return true;
+        }
+        return false;
+    }
+
     if (app->rt && app->rt->store && !app->rt->opts.no_session && app->rt->session.id[0]) {
         bool has_active = false;
         fly_trace_turn_t *active = calloc(1, sizeof(*active));
@@ -277,15 +314,35 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                     }
                                 }
                                 if (sec == 2) {
-                                    char psum[160];
+                                    uint64_t max_prompt = 0;
+                                    for (size_t i = 0; i < tr->span_count; i++) {
+                                        const fly_trace_span_t *sp = &tr->spans[i];
+                                        if (sp->cat != FLY_TRACE_CAT_PERF) continue;
+                                        uint64_t pt = sp->in_tok + sp->cache_read + sp->cache_write;
+                                        if (pt > max_prompt) max_prompt = pt;
+                                    }
+                                    uint64_t cliff = 0;
+                                    double cmult = 1.0;
+                                    bool crossed = false;
+                                    bool show_cliff = fly_usage_cliff(tr->model, max_prompt, &cliff, &cmult, &crossed);
+                                    char psum[192];
                                     snprintf(psum, sizeof(psum), "Total: in=%llu · cache_read=%llu · cache_write=%llu · out=%llu%s",
                                              (unsigned long long)tot_u.input, (unsigned long long)tot_u.cache_read,
                                              (unsigned long long)tot_u.cache_write, (unsigned long long)tot_u.output,
                                              has_cost ? "" : " (no price known)");
                                     CLAY({
-                                        .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 8, 8, 4, 4 } },
+                                        .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 8, 8, 4, 4 }, .childGap = 3 },
                                     }) {
                                         emit_wrapped_text(app, str_arena_cstr(&app->sarena, psum).chars, strlen(psum), FLY_FONT_MONO, 11, d_inner_w - 16.0f, text_hi);
+                                        if (show_cliff) {
+                                            char cmsg[128];
+                                            snprintf(cmsg, sizeof(cmsg), crossed
+                                                     ? "Pricing cliff crossed: %llu > %llu tok (~%.0fx tier)"
+                                                     : "Approaching pricing cliff: %llu / %llu tok (~%.0fx above)",
+                                                     (unsigned long long)max_prompt, (unsigned long long)cliff, cmult);
+                                            CLAY_TEXT(str_arena_cstr(&app->sarena, cmsg),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = crossed ? red : amber }));
+                                        }
                                     }
                                 }
                                 for (size_t i = 0; i < tr->span_count; i++) {

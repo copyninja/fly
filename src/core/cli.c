@@ -75,6 +75,7 @@ static void print_usage(FILE *fp) {
         "  fly [options] [prompt...]\n"
         "  fly search <fts5-query> [--db <path>]\n"
         "  fly export <session-id> [--format jsonl|md|html|json|docx] [--out <path>] [--db <path>]\n"
+        "  fly trace [summary|export] [--session <id>] [--limit <n>] [--out <path>] [--db <path>]\n"
         "  fly script <file.c> [args...]\n"
         "  fly --docs [search <query> | <name>]\n"
         "  fly rebuild [--source-dir <dir>] [--manifest <file>] [--cc <cc>] [--out <path>] [--dry-run]\n"
@@ -568,6 +569,86 @@ int fly_cli_run(const fly_registry_t *reg, int argc, char **argv) {
         fly_buf_free(&out);
         fly_store_close(store);
         return st == FLY_OK ? 0 : 1;
+    }
+
+    if (strcmp(argv[1], "trace") == 0) {
+        const char *sub = (argc > 2 && argv[2][0] != '-') ? argv[2] : "summary";
+        int start = (argc > 2 && argv[2][0] != '-') ? 3 : 2;
+        const char *db_override = nullptr;
+        const char *sid = nullptr;
+        const char *out_path = nullptr;
+        size_t limit = 100u;
+        for (int i = start; i < argc; ++i) {
+            if (strcmp(argv[i], "--db") == 0 && i + 1 < argc) db_override = argv[++i];
+            else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) sid = argv[++i];
+            else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
+            else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
+                long v = strtol(argv[++i], nullptr, 10);
+                if (v > 0) limit = (size_t)v;
+            } else {
+                fprintf(stderr, "fly trace: unexpected argument '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        char db_path[1024];
+        fly_store_t *store = nullptr;
+        if (fly_store_open(resolve_db_path(db_override, db_path), &store) != FLY_OK) {
+            fprintf(stderr, "fly trace: failed to open %s\n", db_path);
+            return 1;
+        }
+        if (strcmp(sub, "export") == 0) {
+            fly_buf_t out;
+            fly_buf_init(&out);
+            fly_status_t st = fly_store_trace_export_jsonl(store, sid, limit, &out);
+            if (st == FLY_OK) {
+                if (out_path && out_path[0]) {
+                    FILE *fp = fopen(out_path, "wb");
+                    if (!fp) { fprintf(stderr, "fly trace export: cannot write %s\n", out_path); st = FLY_ERR_IO; }
+                    else {
+                        if (out.len > 0) fwrite(out.data, 1, out.len, fp);
+                        fclose(fp);
+                        fprintf(stderr, "Exported traces to %s (%zu bytes)\n", out_path, out.len);
+                    }
+                } else if (out.len > 0) {
+                    fwrite(out.data, 1, out.len, stdout);
+                }
+            }
+            fly_buf_free(&out);
+            fly_store_close(store);
+            return st == FLY_OK ? 0 : 1;
+        }
+        fly_trace_turn_record_t *items = nullptr;
+        size_t n = 0;
+        if (fly_store_trace_list(store, sid, limit, &items, &n) != FLY_OK) {
+            fly_store_close(store);
+            fprintf(stderr, "fly trace: query failed\n");
+            return 1;
+        }
+        uint64_t sum_ttft = 0, sum_in = 0, sum_cr = 0, sum_out = 0;
+        uint32_t errs = 0, drops = 0, ph_changes = 0;
+        char last_ph[65] = "";
+        for (size_t i = n; i > 0; --i) {
+            const fly_trace_turn_record_t *r = &items[i - 1u];
+            sum_ttft += r->ttft_us;
+            sum_in += r->in_tokens;
+            sum_cr += r->cache_read;
+            sum_out += r->out_tokens;
+            errs += r->error_count;
+            drops += r->dropped_spans;
+            if (r->prompt_hash[0]) {
+                if (last_ph[0] && strcmp(last_ph, r->prompt_hash) != 0) ph_changes++;
+                snprintf(last_ph, sizeof(last_ph), "%s", r->prompt_hash);
+            }
+        }
+        uint64_t denom = sum_in + sum_cr;
+        double cache_pct = denom > 0 ? (100.0 * (double)sum_cr / (double)denom) : 0.0;
+        double avg_ttft_ms = n > 0 ? ((double)sum_ttft / (double)n / 1000.0) : 0.0;
+        printf("Traces: %zu turn(s)\nAvg TTFT: %.0f ms\nTokens: in=%llu cache_read=%llu (%.1f%%) out=%llu\nPrompt changes: %u\nErrors/blocked: %u  Dropped spans: %u\n",
+               n, avg_ttft_ms, (unsigned long long)sum_in, (unsigned long long)sum_cr, cache_pct,
+               (unsigned long long)sum_out, ph_changes, errs, drops);
+        free(items);
+        fly_store_close(store);
+        return 0;
     }
 
     bool list_modules = false;
