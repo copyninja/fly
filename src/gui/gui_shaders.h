@@ -168,6 +168,10 @@ static const char FLY_MSL_IMAGE[] =
     "    return img.sample(samp, in.uv) * in.tint;\n"
     "}\n";
 
+#else /* !__APPLE__ */
+
+#include "gui_shaders_spirv.h"
+
 #endif /* __APPLE__ */
 
 #endif /* FLY_GUI_SHADERS_H */
