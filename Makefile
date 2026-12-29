@@ -190,7 +190,7 @@ bench-bin: | $(BUILD_DIR)
 		src/modules/tools/read.c src/modules/tools/bash.c src/modules/tools/edit.c src/modules/tools/write.c src/modules/tools/guardrails.c \
 		$(STORE_SRC) $(SQLITE_SRC) bench/bench_m3.c $(FLY_LDFLAGS) -o "$(BUILD_DIR)/bench_m3"
 else
-build-only: manifest mbedtls sqlite $(MINIZ_OBJ) $(SCRIPT_LIB)
+build-only: manifest mbedtls sqlite script-lib
 	$(FLY_CC) $(FLY_CFLAGS) -DFLY_HAVE_MINIZ=1 -DFLY_HAVE_SCRIPT_LIBS=1 -I"$(SOURCE_ROOT)/include" -I"$(BUILD_DIR)" -I"$(SOURCE_ROOT)/vendor/miniz" -I"$(SOURCE_ROOT)/vendor/pcre2/src" -I"$(SOURCE_ROOT)/vendor/lexbor/source" -I"$(SOURCE_ROOT)/vendor/yxml" -I"$(SOURCE_ROOT)/vendor/tree-sitter/include" \
 		$(CORE_SRCS) $$(cat "$(BUILD_DIR)/fly_module_sources.list") \
 		"$(TLS_OBJ)" "$(MBEDTLS_LIB)" "$(STORE_OBJ)" "$(SQLITE_OBJ)" "$(SCRIPT_LIB)" $(FLY_LDFLAGS) -o "$(FLY_BIN)"
