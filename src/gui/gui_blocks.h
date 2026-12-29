@@ -46,6 +46,7 @@ typedef struct fly_ui_block {
     char             output_id[16];  /* bash: the saved full output, when the model got a shorter one */
     char            *other_text;     /* bash: whichever of the two is not shown now */
     size_t           other_len;
+    size_t           other_cap;
     bool             output_full;    /* text is the full output */
     uint64_t         start_ms;     /* tools: when it started, 0 for reloaded sessions */
     char            *args;         /* tools: heap-owned readable input */

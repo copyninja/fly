@@ -133,7 +133,7 @@ The model reads a shorter version of what these commands print, when run on thei
 
 Lines over 500 bytes are cut. Output under 1 KB, piped commands, and your own `!` commands are never shortened.
 
-The tool row shows the size before and after, and **Show full output** shows the original (up to 2,000 lines). The model can read all of it with `read` and the path `output:<id>`. fly saves it first, with known secret formats masked, in `~/.fly/fly.db`: the newest 300 outputs, up to 30 days and 4 MB each. Deleting a session does not delete them earlier. Output over the 50 KB or 2,000 line limit is saved the same way, for any command. `/stats` shows how much was saved.
+The tool row shows the size before and after, and **Show full output** shows the original (up to 2,000 lines or 256 KB). The model can read all of it with `read` and the path `output:<id>`. fly saves it first, with known secret formats masked, in `~/.fly/fly.db`: the newest 300 outputs, up to 30 days and 4 MB each. Deleting a session does not delete them earlier. Output over the 50 KB or 2,000 line limit is saved the same way, for any command. `/stats` shows how much was saved.
 
 `/short-output off` turns this off from the next command on, in every pane, and saves `short_output = false`. Without the GUI, set that yourself. You can also add filters for other commands. Yours win over the built-in ones:
 

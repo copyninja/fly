@@ -79,7 +79,8 @@ static bool price_match(const char *model, const char *id) {
     const char *at = strstr(m, id);
     if (!at || (at > m && isalnum((unsigned char)at[-1]))) return false;
     const char *rest = at + strlen(id);
-    return *rest == '\0' || *rest == '@' || strcmp(rest, "-latest") == 0 || (*rest == '-' && strspn(rest + 1, "0123456789") >= 4);
+    size_t d = *rest == '-' ? strspn(rest + 1, "0123456789") : 0;
+    return *rest == '\0' || *rest == '@' || strcmp(rest, "-latest") == 0 || (d >= 4 && rest[1 + d] == '\0');
 }
 
 bool fly_usage_cost(const char *model, const fly_usage_t *u, double *out) {
@@ -257,7 +258,8 @@ bool fly_usage_self_test(void) {
     bool price_ok = fly_usage_cost("claude-sonnet-4-5-20250929", &mu, &c1) && fabs(c1 - 22.05) < 0.001 &&
                     fly_usage_cost("anthropic/claude-opus-5.6", &mu, &c2) && fabs(c2 - 29.2) < 0.001 &&
                     fly_usage_cost("gpt-5.4-mini", &mu, &c3) && fabs(c3 - 6.075) < 0.001 &&
-                    !fly_usage_cost("claude-opus-5-7", &mu, &c3) && !fly_usage_cost("gpt-6-sol-pro", &mu, &c3) && !fly_usage_cost("llama3.2", &mu, &c3);
+                    !fly_usage_cost("claude-opus-5-7", &mu, &c3) && !fly_usage_cost("claude-sonnet-4-5-2025foo", &mu, &c3) &&
+                    !fly_usage_cost("gpt-6-sol-pro", &mu, &c3) && !fly_usage_cost("llama3.2", &mu, &c3);
     bool chart_ok = false, dag_ok = false;
     fly_store_t *s = nullptr;
     if (fly_store_open(":memory:", &s) == FLY_OK) {

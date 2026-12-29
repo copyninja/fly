@@ -1541,6 +1541,7 @@ static void *compact_worker_main(void *arg) {
 
 /* Swap between what the model got and the saved full output. */
 static void toggle_full_output(gui_app_t *app, fly_ui_block_t *blk) {
+    if (blk->is_running) return;
     if (!blk->other_text) {
         char *full = nullptr;
         size_t len = 0;
@@ -1557,17 +1558,19 @@ static void toggle_full_output(gui_app_t *app, fly_ui_block_t *blk) {
         if (st == FLY_OK && tr.truncated) st = fly_buf_append_fmt(&b, "\n\n[First %zu of %zu lines]", tr.output_lines, tr.total_lines);
         fly_trunc_result_free(&tr);
         free(full);
-        blk->other_len = b.len;
         if (st != FLY_OK || !b.data) { fly_buf_free(&b); return; }
+        blk->other_len = b.len;
+        blk->other_cap = b.cap;
         blk->other_text = fly_buf_detach(&b);
     }
     char *t = blk->text;
-    size_t n = blk->len;
+    size_t n = blk->len, c = blk->cap;
     blk->text = blk->other_text;
     blk->len = blk->other_len;
-    blk->cap = blk->len + 1;
+    blk->cap = blk->other_cap;
     blk->other_text = t;
     blk->other_len = n;
+    blk->other_cap = c;
     blk->output_full = !blk->output_full;
     app->sel_active = false; /* its positions belong to the other text */
 }
@@ -13416,7 +13419,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 block_ui_hit = true;
                                 continue;
                             }
-                            if (blk->output_id[0] && !blk->collapsed && !blk->folded && Clay_PointerOver(CLAY_IDI("FullOutBtn", blk->id))) {
+                            if (blk->output_id[0] && !blk->is_running && !blk->collapsed && !blk->folded && Clay_PointerOver(CLAY_IDI("FullOutBtn", blk->id))) {
                                 toggle_full_output(&app, blk);
                                 block_ui_hit = true;
                                 continue;

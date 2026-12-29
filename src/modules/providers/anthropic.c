@@ -178,13 +178,18 @@ static fly_status_t build_anthropic_body(
     /* Cache the conversation too. The mark on the newest message saves it for the next request; the one before finds what the last request saved. */
     size_t marks = cache ? 2 : 0;
     for (size_t i = msgs->as.array.len; i-- > 0 && marks > 0;) {
-        const fly_json_t *role = fly_json_obj_get(msgs->as.array.items[i], "role"), *blocks = fly_json_obj_get(msgs->as.array.items[i], "content");
-        if (role->as.string.ptr[0] != 'u' || blocks->as.array.len == 0) continue;
+        const fly_json_t *role = fly_json_obj_get(msgs->as.array.items[i], "role");
+        const fly_json_t *blocks = fly_json_obj_get(msgs->as.array.items[i], "content");
+        if (role == nullptr || role->kind != FLY_JSON_STRING || role->as.string.len == 0 || role->as.string.ptr[0] != 'u' ||
+            blocks == nullptr || blocks->kind != FLY_JSON_ARRAY || blocks->as.array.len == 0) continue;
         /* Results of tools that ran together form one step, so mark only the last of them. */
-        if (marks == 1 && i + 1 < msgs->as.array.len && fly_json_obj_get(msgs->as.array.items[i + 1], "role")->as.string.ptr[0] == 'u') continue;
+        if (marks == 1 && i + 1 < msgs->as.array.len) {
+            const fly_json_t *next_role = fly_json_obj_get(msgs->as.array.items[i + 1], "role");
+            if (next_role != nullptr && next_role->kind == FLY_JSON_STRING && next_role->as.string.len > 0 && next_role->as.string.ptr[0] == 'u') continue;
+        }
         fly_json_t *last = blocks->as.array.items[blocks->as.array.len - 1];
         const fly_json_t *text = fly_json_obj_get(last, "text");
-        if (text != nullptr && text->as.string.len == 0) continue; /* the API refuses a mark on empty text */
+        if (text != nullptr && text->kind == FLY_JSON_STRING && text->as.string.len == 0) continue; /* the API refuses a mark on empty text */
         fly_json_t *cc = fly_json_new_object(arena);
         (void)fly_json_obj_set(arena, cc, "type", fly_json_new_string(arena, "ephemeral", 9));
         (void)fly_json_obj_set(arena, last, "cache_control", cc);
