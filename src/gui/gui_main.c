@@ -5102,8 +5102,8 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         app->auto_scroll = true;
         return;
     }
-    if (strncmp(raw, "/template ", 10) == 0) {
-        const char *arg = raw + 10;
+    if (strncmp(raw, "/template ", 10) == 0 || strncmp(raw, "/t ", 3) == 0) {
+        const char *arg = raw + (raw[2] == ' ' ? 3 : 10);
         while (*arg == ' ') arg++;
         if (app->rt->store == nullptr) {
             snprintf(app->status_msg, sizeof(app->status_msg), "Templates need the history database, which is not open");
@@ -8134,7 +8134,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/lsp",             "/lsp",                           "Show connected LSP servers & status",        "code",    false },
         { "/guardrails",      "/guardrails",                    "Show active bash/path/secret guardrails",    "safety",  false },
         { "/allow",           "/allow [remove <id>|clear]",     "Commands that may run without asking",       "safety",  false },
-        { "/templates",       "/templates [save <name> <text>|del <name>]", "Saved prompt templates",         "chat",    false },
+        { "/templates",       "/templates [save <name> <text>|del <name>]", "Saved prompt templates (/t <name>)", "chat",    false },
         { "/logs",            "/logs",                          "Open live slide-out Debug Logs drawer",      "debug",   false },
         { "/reload",          "/reload",                        "Rebuild, self-test & hot-restart fly",       "dev",     false },
         { "/hot",             "/hot [ext/mod.c]",               "Flicker-free .dylib module hot reload",      "dev",     false },
