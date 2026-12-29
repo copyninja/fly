@@ -30,6 +30,8 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/help` — show the categorized Markdown quick-reference guide (commands, models, git, visuals & shortcuts)
 - `/tour [reset]` — open the five-step tour in the side drawer: ask, approve, review the diff, rewind, commit. A step is ticked when you really do it. `reset` clears progress and brings the setup cards back
 - `/extend-demo` — show the step-by-step walkthrough for adding a pure-C23 module to `fly.modules` and recompiling with `fly rebuild`
+- `/reload` — rebuild from `fly.modules`, run the self-tests, and hot-restart `fly` in place (also in the `...` top-bar menu); session state is preserved across the restart
+- `/hot [ext/mod.c]` — flicker-free hot reload of a single extension module (e.g. `ext/mini_*.c`) without a full rebuild; `/app` mini-apps reload automatically
 - `/config` (or `/settings`) — open Settings modal (saved provider profiles, live searchable `/v1/models` pickers for Model ID & Aux Model with `Up`/`Down`/`Enter`, MCP servers, theme, vibe, high-contrast syntax theme, and SQLite API keys)
 - `/docs [search <query> | <name>]` — browse or search embedded documentation offline
 - `/export [markdown|html|json|docx] [path]` — open the Export dialog (format pills, folder picker, rename) or write directly when `[path]` is given (`~` is your home folder; a relative path starts in the workspace)

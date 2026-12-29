@@ -7,6 +7,8 @@ All persistent user data lives under `~/.fly/`:
 - `~/.fly/last_export_dir` — remembered folder for `/export` (defaults to launch directory, then `$HOME`)
 - `~/.fly/tour_loop` — finished tour steps
 - `~/.fly/last_cwd` — remembered workspace folder when `fly.app` is launched from Finder (`cwd = "/"`)
+- `~/.fly/pane_sizes.toml` — remembered GUI pane/divider sizes
+- `~/.fly/backups/<time>/` — database and `config.toml` copies made by the Control tab's **Backup** button
 
 ## Example `~/.fly/config.toml`
 
@@ -25,7 +27,7 @@ tool_mode        = "auto"               # auto | ask | readonly (saved by /mode 
 tool_allow       = ""                   # optional CSV: a tool ("mcp__github__*"), "bash:make test" or "write:docs/"
 sandbox_allowed  = true                 # macOS: limit commands that run without asking in ask and readonly mode (see below)
 sandbox_auto     = false                # macOS: the same limits for every bash command in auto mode
-short_output     = true                 # shorten long command output before the model reads it (saved by /short-output; see below)
+short_output     = true                 # shorten long command output before the model reads it (saved by /short-output; see below; the key is omitted when true, since true is the default)
 prompt_cache     = true                 # Claude only: reuse the earlier conversation at a lower price (writing the cache costs 1.25x input; restart to apply)
 xray             = "meta"               # meta | full (opt-in redacted wire JSON capture for /xray; metadata spans are always on in memory)
 tool_deny        = ""                   # optional CSV globs always blocked (e.g. "bash:rm -rf")

@@ -55,6 +55,11 @@
 
 ## Build
 
+### Prerequisites
+
+- macOS (or Linux for the headless core) with Xcode Command Line Tools (`clang`)
+- [`ftlc`](https://rysana.com/ftlc) is optional — only for the whole-program `FLY_CC=ftlc` build
+
 ### Headless CLI (`clang`)
 ```sh
 make build-only           # outputs build/fly
@@ -187,7 +192,13 @@ make tsan                         # TSan
 
 - [`docs/commands.md`](docs/commands.md) — CLI flags, slash commands, and keyboard shortcuts
 - [`docs/config.md`](docs/config.md) — `config.toml`, storage layout, built-in tools, and API key resolution
-- [`SPEC.md`](SPEC.md) — Headless C23 core specification & compile-time module architecture
-- [`GUI_SPEC.md`](GUI_SPEC.md) — Clay + `SDL_GPU` + HarfBuzz/FreeType GUI specification
+- [`SPEC.md`](SPEC.md) — Headless C23 core specification & compile-time module architecture *(historical design doc)*
+- [`GUI_SPEC.md`](GUI_SPEC.md) — Clay + `SDL_GPU` + HarfBuzz/FreeType GUI specification *(historical design doc)*
 - [`AGENTS.md`](AGENTS.md) — Developer guide & critical gotchas for coding sessions
 - [`bench/README.md`](bench/README.md) — Benchmark methodology and usage
+
+---
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

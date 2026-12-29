@@ -1,5 +1,13 @@
 # `fly` Specification — Pi Core in C23 (FTLC)
 
+> **Note (historical document):** This spec describes the v1.1 design. Several details
+> have since moved on: sessions/state/config live in SQLite + `~/.fly/config.toml`
+> (not `auth.json` / `settings.json` / `models.json`), the built-in tool set has grown
+> well past the original four defaults, and the interactive interface is now the
+> compiled-in GUI (`GUI_SPEC.md`) rather than a parked TUI. For current behavior see
+> [`README.md`](README.md), [`docs/commands.md`](docs/commands.md),
+> [`docs/config.md`](docs/config.md), and [`AGENTS.md`](AGENTS.md).
+
 Status: v1.1 (Storage switched to SQLite; JSON at external boundaries only)  
 Target Compiler: [FTLC](https://rysana.com/ftlc) (`C23`), first-class portable build on `macOS` and `Linux` (`ftlc` and `clang`/`gcc -std=c23`)  
 Reference Implementation: `../pi` (`@earendil-works/pi-ai`, `pi-agent-core`, `pi-coding-agent`, `pi-tui`)
@@ -96,7 +104,7 @@ Every built-in tool (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), eve
   2. `provider_openai_compat` (`openai-completions`, covers OpenAI/OpenRouter/Groq/DeepSeek/local servers)
   3. `provider_openai_responses` (`openai-responses`)
   4. Optional later: `provider_google` (`google-generative-ai`), `provider_bedrock`, `provider_mistral`.
-- **Auth resolution:** Env vars + `~/.fly/auth.json`. CLI `--api-key` override.
+- **Auth resolution:** Env vars + SQLite `auth` table (later moved out of the planned `auth.json`). CLI `--api-key` override.
 
 ### 4.3 `fly_agent` (mirrors `packages/agent`)
 Faithfully matches `packages/agent/src/agent.ts` and `agent-loop.ts`:
@@ -133,7 +141,7 @@ Faithfully matches `packages/agent/src/agent.ts` and `agent-loop.ts`:
     1. `build_context_entries()`: walk `leaf_id -> parent_id`; anchor at latest `compaction` entry (`first_kept_entry_id`), skipping older entries and non-compaction system messages inside the kept range.
     2. `build_session_projection()`: apply latest `context_edit` per target entry on the active branch (`replacement: null` omits; non-null replaces content only).
     3. `build_session_context()`: convert entries to `fly_message_t[]` and extract latest model/thinking level from full path.
-  - Explicit JSONL export (`fly session export --format jsonl`) remains available for human inspection / interoperability.
+  - Explicit JSONL export (`fly export <session-id> --format jsonl`) remains available for human inspection / interoperability.
 - **System prompt sections:**
   - Ordered named sections: `preamble`, `tools`, `rules`, `docs` (optional), `addendum`, `project_context` (`AGENTS.md` / `CLAUDE.md` discovery), `skills`, `model`, `cwd`, plus module-contributed sections matching `/^[a-z][a-z0-9_-]*$/`.
   - `diff_system_prompt_sections()` emits minimal `sections` patches (with `null` to delete removed sections).
@@ -151,16 +159,16 @@ Faithfully matches `packages/agent/src/agent.ts` and `agent-loop.ts`:
   - `write`: atomic temp+rename where feasible, creates parent directories.
   - Per-path file mutation serialization queue (`with_file_mutation_queue` equivalent) so parallel `edit`/`write` calls on the same file cannot race.
 - **Declarative runtime resources:**
-  - Settings JSON (`~/.fly/settings.json` + `.fly/settings.json` after project trust)
+  - Config (`~/.fly/config.toml`, TOML; project-local declarative resources such as `AGENTS.md`, `SKILL.md` skills, and prompt templates)
   - Project trust decision before loading project-local settings/context/skills
   - Skills (`SKILL.md` frontmatter + on-demand body read)
-  - Prompt templates (slash expansion)
-  - Custom model configs (`models.json`)
+  - Prompt templates (slash expansion; stored in SQLite `prompt_templates`)
+  - Custom model configs (named `[providers.<name>]` profiles in `config.toml`, keys in SQLite `auth`)
 
 ### 4.5 Interfaces (`fly_modes`)
 - **`-p` / `--print`:** One-shot execution, final assistant text on stdout, diagnostics on stderr.
-- **`--mode json`:** Emits session header followed by strict LF-framed JSONL events matching `docs/json.md`. `message_update` records are **delta-only** (no cumulative `message` or `partial` snapshot). Emits `agent_settled` when no retries/compaction/queues remain.
-- **`--mode rpc`:** Bidirectional strict LF-framed JSONL protocol matching `docs/rpc.md` (`prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `new_session`, `get_state`, `get_messages`, `set_model`, `cycle_model`, `set_thinking_level`, `compact`, `bash`, `abort_bash`, `get_entries`, `get_tree`, `switch_session`, `fork`, `set_session_name`, `get_commands`, plus `extension_ui_request`/`extension_ui_response` when applicable). Stdout strictly reserved for protocol records.
+- **`--mode json`:** Emits session header followed by strict LF-framed JSONL events (delta-only `message_update`, no cumulative snapshot; `agent_settled` when nothing is running).
+- **`--mode rpc`:** Bidirectional strict LF-framed JSONL protocol (`prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `new_session`, `get_state`, `get_messages`, `set_model`, `cycle_model`, `set_thinking_level`, `compact`, `bash`, `abort_bash`, `get_entries`, `get_tree`, `switch_session`, `fork`, `set_session_name`, `get_commands`, plus `extension_ui_request`/`extension_ui_response` when applicable). Stdout strictly reserved for protocol records.
 - **Future UI boundary:** Interactive TUI is parked for v1. Keep `fly_ui_vtable_t` optional and decoupled so a future UI (custom renderer, web/native shell, or rich terminal client) can drive `fly` via `--mode rpc` or a compiled-in UI module without changing core layers.
 - **Inspection flags:** `--list-modules`, `--build-info`, `--list-models`, `--tools`, `--exclude-tools`, `--no-builtin-tools`, `--no-tools`, `--continue`, `--resume`, `--session`, `--session-id`, `--fork`, `--session-dir`, `--agent-dir`, `--no-session`, `--name`.
 
@@ -303,14 +311,14 @@ Rebuild workflow:
 - OS process isolation for untrusted, experimental, or non-C tools (Python, shell, existing MCP servers)
 - No rebuild required to try a quick tool script or project-local helper
 
-Scope boundary: `ext_stdio_tools` is configured via `~/.fly/settings.json` (and project `.fly/settings.json` only after project trust), supports tool discovery handshake + tool call execution + abort via `SIGTERM` -> `SIGKILL`, and registers discovered tools through the same `fly_api_t` interface as built-in tools.
+Scope boundary: `ext_stdio_tools` is configured via `~/.fly/config.toml` (`[stdio_tools]`), supports tool discovery handshake + tool call execution + abort via `SIGTERM` -> `SIGKILL`, and registers discovered tools through the same `fly_api_t` interface as built-in tools.
 
 ### 5.7 Per-Project Scope (v1 = Global Only)
-v1 ships a **single global `fly` binary** with one global `fly.modules` manifest. Per-project compiled binaries (`.fly/bin/fly`) are deferred post-v1. Project-specific runtime behavior uses declarative resources (`.fly/settings.json`, skills, prompt templates, `AGENTS.md`) and `ext_stdio_tools`.
+v1 ships a **single global `fly` binary** with one global `fly.modules` manifest. Per-project compiled binaries (`.fly/bin/fly`) are deferred post-v1. Project-specific runtime behavior uses declarative resources (skills, prompt templates, `AGENTS.md`) and `ext_stdio_tools`.
 
 ## 6. Security & Trust Model
 - Compile-time inclusion makes the trust boundary explicit and inspectable: `fly --list-modules` prints every compiled module name, version, kind, and a SHA-256 hash of the build manifest.
-- Project-local `.fly/settings.json` and `AGENTS.md`/`CLAUDE.md` still respect project trust (`ask` default).
+- Project-local declarative resources (`AGENTS.md`/`CLAUDE.md`, skills, prompt templates) still respect project trust (`ask` default).
 - A project cannot inject executable code into an already-built `fly` binary. If per-project C extensions are ever supported, they must build a separate project-scoped binary after explicit user confirmation.
 - Built-in tools inherit the OS permissions of `fly`, matching Pi (recommend containerization/sandboxing when stronger boundaries are needed).
 
@@ -363,7 +371,7 @@ fly/
 - Dual-compiler CI: compile and test with both `ftlc` and `clang -std=c23 -fsanitize=address,undefined` (and TSan for parallel tool batches).
 - Faux provider harness mirroring Pi's `packages/coding-agent/test/suite/harness.ts`: zero network, deterministic streamed SSE frames, tool calls, error/abort/truncation cases.
 - Interoperability tests: load a Pi-generated v3 `.jsonl` session in `fly`, append a turn, confirm Pi can still parse the resulting `.jsonl` cleanly.
-- JSON/RPC contract tests: verify strict LF framing (including embedded `U+2028`/`U+2029` inside strings) and schema conformance against `docs/json.md` / `docs/rpc.md`.
+- JSON/RPC contract tests: verify strict LF framing (including embedded `U+2028`/`U+2029` inside strings) and schema conformance for the `--mode json` / `--mode rpc` event streams.
 
 ## 10. Locked Decisions (v1.0)
 
