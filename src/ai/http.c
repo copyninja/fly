@@ -364,10 +364,14 @@ static fly_status_t chunk_feed(chunk_decoder_t *d, const char *data, size_t len)
                 char c = data[i++];
                 if (c == '\r') continue;
                 if (c == '\n') {
-                    const char *s = d->size_line.data != nullptr ? d->size_line.data : "";
-                    char *semi = strchr(s, ';');
-                    if (semi != nullptr) *semi = '\0';
-                    d->remaining = (size_t)strtoull(s, nullptr, 16);
+                    char *s = d->size_line.data;
+                    if (s != nullptr) {
+                        char *semi = strchr(s, ';');
+                        if (semi != nullptr) *semi = '\0';
+                        d->remaining = (size_t)strtoull(s, nullptr, 16);
+                    } else {
+                        d->remaining = 0;
+                    }
                     fly_buf_reset(&d->size_line);
                     d->state = (d->remaining == 0) ? CHK_DONE : CHK_DATA;
                     break;
@@ -636,10 +640,14 @@ fly_status_t fly_http_request_stream(
                                 char c = src[i++];
                                 if (c == '\r') continue;
                                 if (c == '\n') {
-                                    const char *s = dec.size_line.data ? dec.size_line.data : "";
-                                    char *semi = strchr(s, ';');
-                                    if (semi) *semi = '\0';
-                                    dec.remaining = (size_t)strtoull(s, nullptr, 16);
+                                    char *s = dec.size_line.data;
+                                    if (s != nullptr) {
+                                        char *semi = strchr(s, ';');
+                                        if (semi) *semi = '\0';
+                                        dec.remaining = (size_t)strtoull(s, nullptr, 16);
+                                    } else {
+                                        dec.remaining = 0;
+                                    }
                                     fly_buf_reset(&dec.size_line);
                                     dec.state = (dec.remaining == 0) ? CHK_DONE : CHK_DATA;
                                     break;
