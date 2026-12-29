@@ -11,6 +11,9 @@ FLY_CFLAGS  ?= -std=c23 -O3
 else
 BUILD_DIR   ?= $(SOURCE_ROOT)/build
 FLY_CFLAGS  ?= -std=c23 -O2 -Wall -Wextra -Wpedantic -Werror -DFLY_HAVE_HOT_RELOAD=1
+ifeq ($(shell uname -s),Linux)
+FLY_CFLAGS  += -D_DEFAULT_SOURCE
+endif
 endif
 
 FLY_BIN     ?= $(BUILD_DIR)/fly
@@ -273,6 +276,7 @@ GUI_LDFLAGS   := -lc++ -lm -pthread \
                  -framework GameController -framework CoreHaptics -framework UniformTypeIdentifiers
 else
 GUI_MACOS_MENU_OBJ :=
+GUI_CFLAGS    += -D_DEFAULT_SOURCE
 GUI_LDFLAGS   := -lstdc++ -lm -pthread -ldl -lrt
 endif
 
@@ -305,7 +309,7 @@ $(MINIZ_OBJ): $(SOURCE_ROOT)/vendor/miniz/miniz.c $(SOURCE_ROOT)/vendor/miniz/mi
 SCRIPT_LIB      := $(SOURCE_ROOT)/build/libfly_script.a
 SCRIPT_OBJ_DIR  := $(SOURCE_ROOT)/build/script_obj
 SCRIPT_CC       := clang
-SCRIPT_CFLAGS   := -std=c11 -O2 -w
+SCRIPT_CFLAGS   := -std=c11 -O2 -w -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L
 
 SCRIPT_PCRE2_SRCS := $(wildcard $(SOURCE_ROOT)/vendor/pcre2/src/pcre2_*.c)
 SCRIPT_PCRE2_OBJS := $(patsubst $(SOURCE_ROOT)/vendor/pcre2/src/%.c,$(SCRIPT_OBJ_DIR)/pcre2_%.o,$(SCRIPT_PCRE2_SRCS))
