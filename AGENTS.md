@@ -68,13 +68,13 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 
 ```sh
 # Headless core (clang) + tests
-make build-only
+make build-only           # uses ftlc when on PATH, else clang
 make test                 # M0–M5
 make test-m3              # SQLite + core tools (does NOT link http.c/web.c/docs.c)
 python3 tests/test_web.py build/fly
 
 # Headless core (FTLC single-process whole-program build)
-FLY_CC=ftlc make build-only
+FLY_CC=ftlc make build-only   # or just `make build-only` when ftlc is on PATH
 ./build/ftlc/fly --docs search favorites
 
 # GUI + self-tests + macOS .app bundle

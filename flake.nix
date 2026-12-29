@@ -7,13 +7,40 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      ftlcRelease = {
+        x86_64-linux = { file = "ftlc-x64-linux"; hash = "sha256-LRDzA+49V8TVZbAsMT0tWFxZ7BYCuD2SvVT8Mpg+arc="; };
+        aarch64-linux = { file = "ftlc-a64-linux"; hash = "sha256-yyWKpvDxstEDCf8QQDNmoZVlKnC9lETU6kT6V0IBsps="; };
+        aarch64-darwin = { file = "ftlc-a64-macos"; hash = "sha256-lt2UAWoFu47N0DX/KLE4PMPHsmnP+0No90pvpnmWX7k="; };
+      };
+      mkFtlc = pkgs:
+        let spec = ftlcRelease.${pkgs.stdenv.hostPlatform.system} or null;
+        in if spec == null then null else pkgs.stdenv.mkDerivation {
+          pname = "ftlc";
+          version = "0.5.5";
+          src = pkgs.fetchurl {
+            url = "https://github.com/rysana-os/ftlc/releases/download/0.5.5/${spec.file}";
+            inherit (spec) hash;
+          };
+          dontUnpack = true;
+          dontBuild = true;
+          installPhase = ''
+            install -Dm755 "$src" "$out/bin/ftlc"
+          '';
+          meta = {
+            description = "C23 and C++23 compiler";
+            homepage = "https://rysana.com/ftlc";
+            mainProgram = "ftlc";
+            platforms = builtins.attrNames ftlcRelease;
+          };
+        };
     in {
       packages = forAllSystems (pkgs: rec {
+        ftlc = mkFtlc pkgs;
         fly = pkgs.stdenv.mkDerivation {
           pname = "fly";
           version = "0.1.0";
           src = self;
-          nativeBuildInputs = [ pkgs.clang pkgs.gnumake ];
+          nativeBuildInputs = [ pkgs.clang pkgs.gnumake ] ++ pkgs.lib.optional (ftlc != null) ftlc;
           enableParallelBuilding = false;
           buildPhase = ''
             runHook preBuild
@@ -22,7 +49,11 @@
           '';
           installPhase = ''
             runHook preInstall
-            install -Dm755 build/fly "$out/bin/fly"
+            if [ -x build/ftlc/fly ]; then
+              install -Dm755 build/ftlc/fly "$out/bin/fly"
+            else
+              install -Dm755 build/fly "$out/bin/fly"
+            fi
             runHook postInstall
           '';
           meta = {
@@ -83,6 +114,7 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [ pkgs.clang pkgs.cmake pkgs.gnumake pkgs.pkg-config ]
+            ++ pkgs.lib.optional (mkFtlc pkgs != null) (mkFtlc pkgs)
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
               libx11 libxext libxrandr libxcursor libxi libxfixes libxscrnsaver
               wayland libxkbcommon libGL libgbm libdrm vulkan-loader

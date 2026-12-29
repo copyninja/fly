@@ -2,7 +2,8 @@ SHELL := /bin/sh
 
 SOURCE_ROOT := $(CURDIR)
 MANIFEST    ?= $(SOURCE_ROOT)/fly.modules
-FLY_CC      ?= clang
+# Prefer ftlc when it is on PATH. Force clang with: FLY_CC=clang make
+FLY_CC      ?= $(shell command -v ftlc >/dev/null 2>&1 && echo ftlc || echo clang)
 IS_FTLC     := $(findstring ftlc,$(notdir $(FLY_CC)))
 
 ifeq ($(IS_FTLC),ftlc)

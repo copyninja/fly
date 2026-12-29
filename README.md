@@ -58,16 +58,12 @@
 ### Prerequisites
 
 - macOS (Xcode Command Line Tools / `clang`) or Linux (`clang`, `make`; plus `cmake`, `pkg-config`, and X11/Wayland/EGL dev headers for `fly-gui`)
-- [`ftlc`](https://rysana.com/ftlc) is optional — only for the whole-program `FLY_CC=ftlc` build
+- [`ftlc`](https://rysana.com/ftlc) is used automatically for the headless build when it is on `PATH`
 
-### Headless CLI (`clang`)
+### Headless CLI
 ```sh
-make build-only           # outputs build/fly
-```
-
-### Headless CLI (`ftlc` whole-program C23 build)
-```sh
-FLY_CC=ftlc make build-only   # outputs build/ftlc/fly
+make build-only           # ftlc → build/ftlc/fly when available; otherwise clang → build/fly
+FLY_CC=clang make build-only
 ```
 
 ### GUI Binary & macOS App Bundle
@@ -80,11 +76,12 @@ GitHub Actions (`.github/workflows/build.yml`) builds `fly` + `fly-gui` on Linux
 
 ### Nix
 ```sh
-nix build                 # headless build/fly → ./result/bin/fly
+nix build                 # headless fly (uses ftlc when a release binary exists)
 nix profile install       # install fly onto PATH
 nix run                   # run headless fly
-nix build .#fly-gui       # GUI binary + bundled fonts
-nix develop               # clang/cmake/make shell
+nix build .#fly-gui       # GUI binary + bundled fonts (clang)
+nix build .#ftlc          # packaged FTLC 0.5.5 compiler
+nix develop               # clang/cmake/make/ftlc shell
 ```
 
 ### Linux GUI via `sbuild` / Rootless `unshare` (Debian)
