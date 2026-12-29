@@ -27,6 +27,7 @@ sandbox_allowed  = true                 # macOS: limit commands that run without
 sandbox_auto     = false                # macOS: the same limits for every bash command in auto mode
 short_output     = true                 # shorten long command output before the model reads it (saved by /short-output; see below)
 prompt_cache     = true                 # Claude only: reuse the earlier conversation at a lower price (writing the cache costs 1.25x input; restart to apply)
+xray             = "meta"               # meta | full (opt-in redacted wire JSON capture for /xray; metadata spans are always on in memory)
 tool_deny        = ""                   # optional CSV globs always blocked (e.g. "bash:rm -rf")
 # Optional fast/cheap auxiliary model for auto session titling & /compact
 # aux_provider   = "openai-completions"

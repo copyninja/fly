@@ -4,6 +4,7 @@
 #include "fly/log.h"
 #include "fly/runtime.h"
 #include "fly/store.h"
+#include "fly/trace.h"
 
 #include "gui_blocks.h"
 #include "gui_clay.h"
@@ -283,11 +284,13 @@ typedef struct gui_app {
     size_t                outline_first, outline_end; /* rows on screen */
     size_t                outline_seen;               /* row count at the last frame, 0 = just opened */
     bool                  outline_follow;
-    /* Sessions and text search hits, shown in the palette */
-    fly_session_record_t *sessions;
-    size_t                session_count;
-    fly_fts_hit_t        *fts_hits;
-    size_t                fts_count;
+    /* Sessions, workspaces and text search hits, shown in the palette */
+    fly_session_record_t   *sessions;
+    size_t                  session_count;
+    fly_workspace_record_t *workspaces;
+    size_t                  workspace_count;
+    fly_fts_hit_t          *fts_hits;
+    size_t                  fts_count;
 
     /* Composer (Indic-safe grapheme cluster caret + IME) */
     char                  input_buf[FLY_COMPOSER_MAX];
@@ -396,6 +399,10 @@ typedef struct gui_app {
     int                   cfg_tab;         /* 0=Models, 1=Visuals, 2=Tools & Safety, 3=MCP */
     int                   log_filter;      /* 0=All, 1=Warn+, 2=Error */
     uint64_t              last_log_seq;
+    size_t                xray_turn_idx;   /* 0 = newest captured turn */
+    uint8_t               xray_sections;   /* bit 0=Decisions(B), bit 1=Wire(C), bit 2=Perf(A) */
+    int                   xray_open_span;  /* -1 = none, else span index with expanded wire payload */
+    uint64_t              last_xray_seq;
     pthread_t             model_test_worker;
     bool                  model_test_active;
     bool                  model_test_running;
@@ -640,6 +647,7 @@ typedef struct palette_item {
     char label[96];
     char hint[64];
     char cmd[128];
+    char sub[128];
 } palette_item_t;
 
 typedef struct model_pick_item {

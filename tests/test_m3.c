@@ -1,10 +1,12 @@
 #define _XOPEN_SOURCE 700
 
 #include "fly/allow.h"
+#include "fly/guardrails.h"
 #include "fly/prompt.h"
 #include "fly/store.h"
 #include "fly/toml.h"
 #include "fly/tools.h"
+#include "fly/trace.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -749,6 +751,100 @@ static void test_history_suggest(void) {
     (void)system(sh);
 }
 
+static void test_workspaces(void) {
+    fly_store_t *store = nullptr;
+    CHECK(fly_store_open(":memory:", &store) == FLY_OK);
+    fly_workspace_record_t ws = {}, ws2 = {}, got = {};
+    CHECK(fly_store_workspace_create(store, nullptr, "/tmp/my-proj", &ws) == FLY_OK);
+    CHECK(strcmp(ws.name, "my-proj") == 0 && strcmp(ws.root_path, "/tmp/my-proj") == 0);
+    CHECK(fly_store_workspace_create(store, "dup", "/tmp/my-proj", &ws2) == FLY_ERR_ALREADY_EXISTS);
+    snprintf(ws.model_provider, sizeof(ws.model_provider), "anthropic");
+    snprintf(ws.model_id, sizeof(ws.model_id), "claude-opus-4-6");
+    snprintf(ws.thinking_level, sizeof(ws.thinking_level), "high");
+    snprintf(ws.tool_mode, sizeof(ws.tool_mode), "ask");
+    snprintf(ws.verify_cmd, sizeof(ws.verify_cmd), "make test");
+    snprintf(ws.notes, sizeof(ws.notes), "C23 codebase");
+    CHECK(fly_store_workspace_update(store, &ws) == FLY_OK);
+    CHECK(fly_store_workspace_find(store, "MY-PROJ", &got) == FLY_OK && strcmp(got.id, ws.id) == 0 &&
+          strcmp(got.model_id, "claude-opus-4-6") == 0 && strcmp(got.tool_mode, "ask") == 0 &&
+          strcmp(got.verify_cmd, "make test") == 0 && strcmp(got.notes, "C23 codebase") == 0);
+    CHECK(fly_store_workspace_get_by_path(store, "/tmp/my-proj", &got) == FLY_OK && strcmp(got.id, ws.id) == 0);
+
+    fly_workspace_record_t *list = nullptr;
+    size_t n = 0;
+    CHECK(fly_store_workspace_list(store, &list, &n) == FLY_OK && n == 1 && strcmp(list[0].id, ws.id) == 0);
+    free(list);
+
+    /* Attach, lookup latest, detach, re-attach, and verify ON DELETE SET NULL. */
+    fly_session_record_t s1 = {}, s2 = {}, out = {};
+    CHECK(fly_store_session_create(store, "/tmp/my-proj", "ws-s1", nullptr, &s1) == FLY_OK);
+    CHECK(fly_store_session_set_workspace(store, s1.id, ws.id) == FLY_OK);
+    CHECK(fly_store_session_get(store, s1.id, &out) == FLY_OK && strcmp(out.workspace_id, ws.id) == 0);
+    CHECK(fly_store_session_latest_for_workspace(store, ws.id, &out) == FLY_OK && strcmp(out.id, s1.id) == 0);
+    CHECK(fly_store_session_set_workspace(store, s1.id, nullptr) == FLY_OK);
+    CHECK(fly_store_session_get(store, s1.id, &out) == FLY_OK && out.workspace_id[0] == '\0');
+    CHECK(fly_store_session_set_workspace(store, s1.id, ws.id) == FLY_OK);
+    CHECK(fly_store_session_create(store, "/tmp/my-proj", "ws-s2", nullptr, &s2) == FLY_OK);
+    CHECK(fly_store_session_set_workspace(store, s2.id, ws.id) == FLY_OK);
+    CHECK(fly_store_workspace_delete(store, ws.id) == FLY_OK);
+    CHECK(fly_store_workspace_delete(store, ws.id) == FLY_ERR_NOT_FOUND);
+    CHECK(fly_store_session_get(store, s1.id, &out) == FLY_OK && out.workspace_id[0] == '\0');
+    CHECK(fly_store_session_get(store, s2.id, &out) == FLY_OK && out.workspace_id[0] == '\0');
+
+    /* Workspace-scoped memory stays isolated from another scope and global. */
+    CHECK(fly_store_memory_set(store, "ws:abc", "build", "make") == FLY_OK);
+    fly_memory_record_t *mems = nullptr;
+    size_t mcnt = 0;
+    CHECK(fly_store_memory_list(store, "ws:abc", 10, &mems, &mcnt) == FLY_OK && mcnt == 1);
+    fly_memory_record_array_free(mems, mcnt);
+    CHECK(fly_store_memory_list(store, "ws:other", 10, &mems, &mcnt) == FLY_OK && mcnt == 0);
+    fly_memory_record_array_free(mems, mcnt);
+    fly_store_close(store);
+}
+
+static void redact_cb(char *buf, size_t len) {
+    (void)fly_guardrails_redact_secrets(buf, len);
+}
+
+static void test_trace(void) {
+    fly_trace_clear();
+    fly_trace_set_redactor(redact_cb);
+    fly_trace_set_capture_wire(false);
+    (void)fly_trace_turn_begin("s1", "claude-opus-4-6", "hello sk-abcdefghijklmnopqrstuvwxyz");
+    fly_trace_turn_mark_ttft();
+    fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_OK, "guardrails", "ok");
+    static const char wire[] = "{\"prompt\":\"sk-abcdefghijklmnopqrstuvwxyz\"}";
+    fly_trace_span_t ws = { .cat = FLY_TRACE_CAT_WIRE, .status = FLY_TRACE_OK, .bytes_out = sizeof(wire) - 1u };
+    snprintf(ws.title, sizeof(ws.title), "anthropic");
+    fly_trace_span_add(&ws, wire, sizeof(wire) - 1u);
+    fly_trace_turn_end();
+
+    fly_trace_turn_t tr = {};
+    CHECK(fly_trace_turn_count() == 1 && fly_trace_snapshot_turn(0, &tr));
+    CHECK(!tr.active && tr.ttft_us > 0 && tr.span_count == 2);
+    CHECK(strstr(tr.prompt, "sk-abcd") == nullptr && !tr.wire_captured && tr.spans[1].payload == nullptr);
+    fly_trace_turn_free(&tr);
+
+    /* Opt-in full wire mode captures and redacts payload. */
+    fly_trace_set_capture_wire(true);
+    (void)fly_trace_turn_begin("s2", "gpt-4o", "ping");
+    fly_trace_span_add(&ws, wire, sizeof(wire) - 1u);
+    fly_trace_turn_end();
+    CHECK(fly_trace_snapshot_turn(0, &tr) && tr.wire_captured && tr.spans[0].payload != nullptr);
+    CHECK(strstr(tr.spans[0].payload, "sk-abcd") == nullptr);
+    fly_trace_turn_free(&tr);
+
+    /* Ring caps at FLY_TRACE_TURN_CAP. */
+    for (size_t i = 0; i < FLY_TRACE_TURN_CAP + 3u; i++) {
+        (void)fly_trace_turn_begin("ring", "m", "x");
+        fly_trace_turn_end();
+    }
+    CHECK(fly_trace_turn_count() == FLY_TRACE_TURN_CAP);
+    fly_trace_set_capture_wire(false);
+    fly_trace_clear();
+    CHECK(fly_trace_turn_count() == 0);
+}
+
 int main(void) {
     test_allow();
     test_history_suggest();
@@ -758,6 +854,8 @@ int main(void) {
     test_truncation_prompt_and_compaction();
     test_builtin_tools();
     test_compact_output();
+    test_workspaces();
+    test_trace();
 
     if (g_failures > 0) {
         fprintf(stderr, "[M3] FAILED (%d failures)\n", g_failures);

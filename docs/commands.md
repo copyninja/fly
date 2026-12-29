@@ -36,6 +36,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/favorites` (or `/favs`) — reverse-chronological summary page of starred blocks with `Jump`, `Copy`, and `Remove`
 - `/new` — start a new SQLite session
 - `/cwd [folder]` — switch active workspace folder (opens folder picker if omitted), update session `cwd`, and load `AGENTS.md`/`CLAUDE.md`
+- `/workspace [add [name] [path]|list|open <name>|attach [name]|detach|edit <field> <value>|delete <name>]` — manage first-class workspaces stored in SQLite (`workspaces` table, `/workspaces` lists them). Workspace sessions inherit `model`, `thinking`, and `mode` defaults, share `ws:<id>` memories and canonical-root trust, and survive workspace deletion as **Independent** sessions (`ON DELETE SET NULL`). `edit` accepts `name`, `model`, `thinking`, `mode`, `verify`, or `notes`. Switch via `Cmd+K` → `ws:` or click the footer folder pill once a workspace exists
 - `/fork` — fork the current session into a new branch (also available via right-click → **Fork from here**)
 - `/compact [focus notes]` — summarize older conversation turns into a compaction entry (also runs automatically at 80% of context window). It runs in the background: prompts you send meanwhile are queued, and `Esc` or `Stop` cancels it
 - `/stats` — display session token/cost stats (estimated from a built-in price table, including cached tokens; models not in the table show no price), a native model usage bar chart, a 14-day daily token sparkline, how much short output saved, and optional `daily_budget_usd` warning
@@ -49,6 +50,7 @@ Typing `/` at the start of the prompt box opens the live slash-command autocompl
 - `/mode [auto|ask|readonly]` — set tool approval mode (`auto`, prompt before `bash`/`write`/`edit` and MCP tools, or block mutations). It applies to every pane and is saved to `config.toml`; also click the mode in the bottom status bar
 - `!command` — run a shell command in the current folder, without the model. Output appears live, and `Ctrl+C` stops it. The model does not see the command or its output, tool approval and guardrails do not apply, and programs that need a real terminal (`vim`, `top`, password prompts) will not work
 - `/stop` — stop every running agent, including all 2×2 panes. Queued prompts wait until you continue
+- `/xray [full|meta|clear]` — open the right-hand **X-ray** drawer for the turn trace ring (last 20 turns, in memory). Sections appear in order: **Decisions & Safety** (expanded by default), **Wire Payloads** (metadata always on; `full` captures redacted request JSON up to 64 KB for new turns), and **Performance & Cost** (TTFT, tokens, cache, est. cost). Also click **X-ray** on any hovered user prompt
 - `@file` — type `@` in the prompt box to fuzzy-insert a workspace file path
 - `/title [custom name]` — summarize the session into a short title using the active LLM, or set a custom name (unnamed sessions also auto-title after 2 interactions)
 - `/theme [system|dark|light]` — follow OS appearance or lock dark/light mode (persisted in `~/.fly/config.toml`)

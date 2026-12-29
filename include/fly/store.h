@@ -24,10 +24,25 @@ typedef enum : uint8_t {
     FLY_ENTRY_SESSION_INFO,
 } fly_entry_kind_t;
 
+typedef struct fly_workspace_record {
+    char     id[64];
+    char     name[128];
+    char     root_path[1024];
+    char     model_provider[128];
+    char     model_id[256];
+    char     thinking_level[32];
+    char     verify_cmd[512];
+    char     tool_mode[16];
+    char     notes[512];
+    uint64_t last_opened_ms;
+    uint64_t created_at_ms;
+} fly_workspace_record_t;
+
 typedef struct fly_session_record {
     char     id[64];
     char     cwd[1024];
     char     parent_session_id[64];
+    char     workspace_id[64];
     char     name[256];
     char     leaf_id[64];
     char     model_provider[128];
@@ -88,6 +103,27 @@ void fly_favorite_record_array_free(fly_favorite_record_t *items, size_t count);
 /* Lifecycle (db_path = ":memory:" or path to ~/.fly/fly.db). */
 [[nodiscard]] fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store);
 void                       fly_store_close(fly_store_t *store);
+
+/* Workspaces. */
+[[nodiscard]] fly_status_t fly_store_workspace_create(
+    fly_store_t            *store,
+    const char             *name,
+    const char             *root_path,
+    fly_workspace_record_t *out_ws
+);
+[[nodiscard]] fly_status_t fly_store_workspace_get(fly_store_t *store, const char *id, fly_workspace_record_t *out_ws);
+[[nodiscard]] fly_status_t fly_store_workspace_find(fly_store_t *store, const char *id_or_name, fly_workspace_record_t *out_ws);
+[[nodiscard]] fly_status_t fly_store_workspace_get_by_path(fly_store_t *store, const char *root_path, fly_workspace_record_t *out_ws);
+[[nodiscard]] fly_status_t fly_store_workspace_update(fly_store_t *store, const fly_workspace_record_t *ws);
+[[nodiscard]] fly_status_t fly_store_workspace_touch(fly_store_t *store, const char *id);
+[[nodiscard]] fly_status_t fly_store_workspace_list(
+    fly_store_t             *store,
+    fly_workspace_record_t **out_ws,
+    size_t                  *out_count
+);
+[[nodiscard]] fly_status_t fly_store_workspace_delete(fly_store_t *store, const char *id);
+[[nodiscard]] fly_status_t fly_store_session_set_workspace(fly_store_t *store, const char *session_id, const char *workspace_id);
+[[nodiscard]] fly_status_t fly_store_session_latest_for_workspace(fly_store_t *store, const char *workspace_id, fly_session_record_t *out_session);
 
 /* Sessions. */
 [[nodiscard]] fly_status_t fly_store_session_create(

@@ -290,7 +290,39 @@ static const char *TEMPLATE_SCHEMA_SQL =
     "  name TEXT PRIMARY KEY,"
     "  body TEXT NOT NULL,"
     "  updated_at_ms INTEGER NOT NULL"
+    ");"
+    "CREATE TABLE IF NOT EXISTS workspaces ("
+    "  id TEXT PRIMARY KEY,"
+    "  name TEXT NOT NULL,"
+    "  root_path TEXT NOT NULL UNIQUE,"
+    "  model_provider TEXT,"
+    "  model_id TEXT,"
+    "  thinking_level TEXT,"
+    "  verify_cmd TEXT,"
+    "  tool_mode TEXT,"
+    "  notes TEXT,"
+    "  last_opened_ms INTEGER NOT NULL,"
+    "  created_at_ms INTEGER NOT NULL"
     ");";
+
+static void workspace_migrate(sqlite3 *db) {
+    sqlite3_stmt *st = nullptr;
+    bool has_col = false;
+    if (sqlite3_prepare_v2(db, "PRAGMA table_info(sessions);", -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *col = sqlite3_column_text(st, 1);
+            if (col != nullptr && strcmp((const char *)col, "workspace_id") == 0) {
+                has_col = true;
+                break;
+            }
+        }
+        sqlite3_finalize(st);
+    }
+    if (!has_col) {
+        (void)sqlite3_exec(db, "ALTER TABLE sessions ADD COLUMN workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL;", nullptr, nullptr, nullptr);
+    }
+    (void)sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_id, updated_at_ms DESC);", nullptr, nullptr, nullptr);
+}
 
 static bool fts_is_old(sqlite3 *db) {
     sqlite3_stmt *st = nullptr;
@@ -335,6 +367,7 @@ fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store) {
         return FLY_ERR_IO;
     }
     fts_upgrade(db);
+    workspace_migrate(db);
 
     fly_store_t *s = calloc(1, sizeof(fly_store_t));
     if (s == nullptr) {
@@ -352,6 +385,9 @@ void fly_store_close(fly_store_t *store) {
     free(store);
 }
 
+#define SESSION_COLS "id, cwd, parent_session_id, name, leaf_id, model_provider, model_id, thinking_level, created_at_ms, updated_at_ms, workspace_id"
+#define WS_COLS "id, name, root_path, model_provider, model_id, thinking_level, verify_cmd, tool_mode, notes, last_opened_ms, created_at_ms"
+
 static void read_session_row(sqlite3_stmt *st, fly_session_record_t *out) {
     memset(out, 0, sizeof(*out));
     const unsigned char *v;
@@ -365,6 +401,207 @@ static void read_session_row(sqlite3_stmt *st, fly_session_record_t *out) {
     if ((v = sqlite3_column_text(st, 7)) != nullptr) snprintf(out->thinking_level, sizeof(out->thinking_level), "%s", (const char *)v);
     out->created_at_ms = (uint64_t)sqlite3_column_int64(st, 8);
     out->updated_at_ms = (uint64_t)sqlite3_column_int64(st, 9);
+    if ((v = sqlite3_column_text(st, 10)) != nullptr) snprintf(out->workspace_id, sizeof(out->workspace_id), "%s", (const char *)v);
+}
+
+static void read_workspace_row(sqlite3_stmt *st, fly_workspace_record_t *out) {
+    memset(out, 0, sizeof(*out));
+    const unsigned char *v;
+    if ((v = sqlite3_column_text(st, 0)) != nullptr) snprintf(out->id, sizeof(out->id), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 1)) != nullptr) snprintf(out->name, sizeof(out->name), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 2)) != nullptr) snprintf(out->root_path, sizeof(out->root_path), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 3)) != nullptr) snprintf(out->model_provider, sizeof(out->model_provider), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 4)) != nullptr) snprintf(out->model_id, sizeof(out->model_id), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 5)) != nullptr) snprintf(out->thinking_level, sizeof(out->thinking_level), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 6)) != nullptr) snprintf(out->verify_cmd, sizeof(out->verify_cmd), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 7)) != nullptr) snprintf(out->tool_mode, sizeof(out->tool_mode), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 8)) != nullptr) snprintf(out->notes, sizeof(out->notes), "%s", (const char *)v);
+    out->last_opened_ms = (uint64_t)sqlite3_column_int64(st, 9);
+    out->created_at_ms = (uint64_t)sqlite3_column_int64(st, 10);
+}
+
+fly_status_t fly_store_workspace_create(
+    fly_store_t            *store,
+    const char             *name,
+    const char             *root_path,
+    fly_workspace_record_t *out_ws
+) {
+    if (store == nullptr || root_path == nullptr || root_path[0] == '\0') return FLY_ERR_INVALID_ARG;
+    fly_workspace_record_t ws = {};
+    fly_uuidv7(ws.id);
+    snprintf(ws.root_path, sizeof(ws.root_path), "%s", root_path);
+    if (name != nullptr && name[0] != '\0') {
+        snprintf(ws.name, sizeof(ws.name), "%s", name);
+    } else {
+        const char *sl = strrchr(ws.root_path, '/');
+        snprintf(ws.name, sizeof(ws.name), "%s", (sl != nullptr && sl[1] != '\0') ? sl + 1 : ws.root_path);
+    }
+    uint64_t now = fly_now_ms();
+    ws.last_opened_ms = now;
+    ws.created_at_ms = now;
+
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "INSERT INTO workspaces(id, name, root_path, last_opened_ms, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5);";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, ws.id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, ws.name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, ws.root_path, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)now);
+    sqlite3_bind_int64(st, 5, (sqlite3_int64)now);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc == SQLITE_CONSTRAINT) return FLY_ERR_ALREADY_EXISTS;
+    if (rc != SQLITE_DONE) return FLY_ERR_IO;
+    if (out_ws != nullptr) *out_ws = ws;
+    return FLY_OK;
+}
+
+fly_status_t fly_store_workspace_get(fly_store_t *store, const char *id, fly_workspace_record_t *out_ws) {
+    if (store == nullptr || id == nullptr || id[0] == '\0' || out_ws == nullptr) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT " WS_COLS " FROM workspaces WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        read_workspace_row(st, out_ws);
+        sqlite3_finalize(st);
+        return FLY_OK;
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_ERR_NOT_FOUND : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_workspace_find(fly_store_t *store, const char *id_or_name, fly_workspace_record_t *out_ws) {
+    if (store == nullptr || id_or_name == nullptr || id_or_name[0] == '\0' || out_ws == nullptr) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "SELECT " WS_COLS " FROM workspaces WHERE id = ?1 OR lower(name) = lower(?1) ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END, last_opened_ms DESC LIMIT 1;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, id_or_name, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        read_workspace_row(st, out_ws);
+        sqlite3_finalize(st);
+        return FLY_OK;
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_ERR_NOT_FOUND : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_workspace_get_by_path(fly_store_t *store, const char *root_path, fly_workspace_record_t *out_ws) {
+    if (store == nullptr || root_path == nullptr || root_path[0] == '\0' || out_ws == nullptr) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT " WS_COLS " FROM workspaces WHERE root_path = ?1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, root_path, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        read_workspace_row(st, out_ws);
+        sqlite3_finalize(st);
+        return FLY_OK;
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_ERR_NOT_FOUND : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_workspace_update(fly_store_t *store, const fly_workspace_record_t *ws) {
+    if (store == nullptr || ws == nullptr || ws->id[0] == '\0' || ws->name[0] == '\0') return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "UPDATE workspaces SET name = ?1, model_provider = NULLIF(?2, ''), model_id = NULLIF(?3, ''), "
+        "thinking_level = NULLIF(?4, ''), verify_cmd = NULLIF(?5, ''), tool_mode = NULLIF(?6, ''), "
+        "notes = NULLIF(?7, '') WHERE id = ?8;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, ws->name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, ws->model_provider, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, ws->model_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 4, ws->thinking_level, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 5, ws->verify_cmd, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 6, ws->tool_mode, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 7, ws->notes, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 8, ws->id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_workspace_touch(fly_store_t *store, const char *id) {
+    if (store == nullptr || id == nullptr || id[0] == '\0') return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "UPDATE workspaces SET last_opened_ms = ?1 WHERE id = ?2;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)fly_now_ms());
+    sqlite3_bind_text(st, 2, id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_workspace_list(
+    fly_store_t             *store,
+    fly_workspace_record_t **out_ws,
+    size_t                  *out_count
+) {
+    if (store == nullptr || out_ws == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_ws = nullptr;
+    *out_count = 0;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT " WS_COLS " FROM workspaces ORDER BY last_opened_ms DESC;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    size_t cap = 8, count = 0;
+    fly_workspace_record_t *arr = calloc(cap, sizeof(*arr));
+    if (arr == nullptr) { sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (count == cap) {
+            cap *= 2;
+            fly_workspace_record_t *na = realloc(arr, cap * sizeof(*arr));
+            if (na == nullptr) { free(arr); sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+            arr = na;
+        }
+        read_workspace_row(st, &arr[count++]);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) { free(arr); return FLY_ERR_IO; }
+    *out_ws = arr;
+    *out_count = count;
+    return FLY_OK;
+}
+
+fly_status_t fly_store_workspace_delete(fly_store_t *store, const char *id) {
+    if (store == nullptr || id == nullptr || id[0] == '\0') return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM workspaces WHERE id = ?1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    int changes = sqlite3_changes(store->db);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return FLY_ERR_IO;
+    return changes > 0 ? FLY_OK : FLY_ERR_NOT_FOUND;
+}
+
+fly_status_t fly_store_session_set_workspace(fly_store_t *store, const char *session_id, const char *workspace_id) {
+    if (store == nullptr || session_id == nullptr || session_id[0] == '\0') return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    const char *sql = "UPDATE sessions SET workspace_id = NULLIF(?1, ''), updated_at_ms = ?2 WHERE id = ?3;";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, workspace_id != nullptr ? workspace_id : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)fly_now_ms());
+    sqlite3_bind_text(st, 3, session_id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_session_latest_for_workspace(fly_store_t *store, const char *workspace_id, fly_session_record_t *out_session) {
+    if (store == nullptr || workspace_id == nullptr || workspace_id[0] == '\0' || out_session == nullptr) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT " SESSION_COLS " FROM sessions WHERE workspace_id = ?1 ORDER BY updated_at_ms DESC LIMIT 1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, workspace_id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        read_session_row(st, out_session);
+        sqlite3_finalize(st);
+        return FLY_OK;
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_ERR_NOT_FOUND : FLY_ERR_IO;
 }
 
 fly_status_t fly_store_session_create(
@@ -406,8 +643,7 @@ fly_status_t fly_store_session_get(fly_store_t *store, const char *session_id, f
     if (store == nullptr || session_id == nullptr || out_session == nullptr) return FLY_ERR_INVALID_ARG;
     sqlite3_stmt *st = nullptr;
     const char *sql =
-        "SELECT id, cwd, parent_session_id, name, leaf_id, model_provider, model_id, thinking_level, created_at_ms, updated_at_ms "
-        "FROM sessions WHERE id = ?1;";
+        "SELECT " SESSION_COLS " FROM sessions WHERE id = ?1;";
     if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
     sqlite3_bind_text(st, 1, session_id, -1, SQLITE_STATIC);
     int rc = sqlite3_step(st);
@@ -424,8 +660,7 @@ fly_status_t fly_store_session_latest_for_cwd(fly_store_t *store, const char *cw
     if (store == nullptr || cwd == nullptr || out_session == nullptr) return FLY_ERR_INVALID_ARG;
     sqlite3_stmt *st = nullptr;
     const char *sql =
-        "SELECT id, cwd, parent_session_id, name, leaf_id, model_provider, model_id, thinking_level, created_at_ms, updated_at_ms "
-        "FROM sessions WHERE cwd = ?1 ORDER BY updated_at_ms DESC LIMIT 1;";
+        "SELECT " SESSION_COLS " FROM sessions WHERE cwd = ?1 ORDER BY updated_at_ms DESC LIMIT 1;";
     if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
     sqlite3_bind_text(st, 1, cwd, -1, SQLITE_STATIC);
     int rc = sqlite3_step(st);
@@ -470,8 +705,7 @@ fly_status_t fly_store_session_list_page(
 
     sqlite3_stmt *st = nullptr;
     const char *sql =
-        "SELECT id, cwd, parent_session_id, name, leaf_id, model_provider, model_id, thinking_level, created_at_ms, updated_at_ms "
-        "FROM sessions ORDER BY updated_at_ms DESC LIMIT ?1 OFFSET ?2;";
+        "SELECT " SESSION_COLS " FROM sessions ORDER BY updated_at_ms DESC LIMIT ?1 OFFSET ?2;";
     if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
     sqlite3_bind_int64(st, 1, (sqlite3_int64)limit);
     sqlite3_bind_int64(st, 2, (sqlite3_int64)offset);

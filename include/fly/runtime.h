@@ -95,6 +95,7 @@ typedef struct fly_runtime {
     bool                    tls_mu_init;
     fly_tls_ctx_t          *tls_ctx;
     fly_provider_runtime_t  prov_rt;
+    fly_workspace_record_t  workspace;
     fly_session_record_t    session;
     fly_mutation_queue_t   *mutation_queue;
     fly_tool_env_t          tool_env;
@@ -154,6 +155,9 @@ void                       fly_runtime_mcp_write_toml(const fly_runtime_t *rt, F
 [[nodiscard]] fly_status_t fly_runtime_set_tool_mode(fly_runtime_t *rt, const char *mode_str);
 [[nodiscard]] fly_status_t fly_runtime_new_session(fly_runtime_t *rt, const char *custom_id, const char *parent_id);
 [[nodiscard]] fly_status_t fly_runtime_switch_session(fly_runtime_t *rt, const char *session_id);
+const char                *fly_runtime_trust_key(const fly_runtime_t *rt);
+const char                *fly_runtime_memory_scope(const fly_runtime_t *rt, char *out, size_t cap);
+void                       fly_runtime_apply_workspace_defaults(fly_runtime_t *rt, const fly_workspace_record_t *ws);
 [[nodiscard]] fly_status_t fly_runtime_set_cwd(fly_runtime_t *rt, const char *new_cwd);
 void                       fly_runtime_rebuild_system_prompt(fly_runtime_t *rt);
 void                       fly_runtime_refresh_tools(fly_runtime_t *rt);

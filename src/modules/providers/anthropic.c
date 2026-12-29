@@ -1,4 +1,5 @@
 #include "fly/module.h"
+#include "fly/trace.h"
 #include "provider_common.h"
 
 typedef struct {
@@ -427,6 +428,7 @@ fly_status_t fly_provider_anthropic_stream(
         fly_buf_init(&sc.err_body);
 
         char err_buf[256] = {};
+        uint64_t wire_t0 = fly_trace_now_us();
         fly_status_t st = fly_http_request_stream(
             fly_prov_get_tls(rt, url),
             &req,
@@ -437,6 +439,20 @@ fly_status_t fly_provider_anthropic_stream(
             err_buf,
             sizeof(err_buf)
         );
+        {
+            fly_trace_span_t ws = {
+                .start_us = wire_t0,
+                .end_us = fly_trace_now_us(),
+                .bytes_out = body.len,
+                .cat = FLY_TRACE_CAT_WIRE,
+                .status = (st == FLY_OK && sc.http_resp.status >= 200 && sc.http_resp.status < 300) ? FLY_TRACE_OK : FLY_TRACE_WARN,
+            };
+            snprintf(ws.title, sizeof(ws.title), "anthropic");
+            snprintf(ws.detail, sizeof(ws.detail), "POST %s · HTTP %d · %zu B · try %u · cache=%s",
+                     url, sc.http_resp.status, body.len, attempt + 1u,
+                     (rt == nullptr || !rt->no_prompt_cache) ? "on" : "off");
+            fly_trace_span_add(&ws, body.data, body.len);
+        }
         if (st == FLY_OK && sc.http_resp.status < 400) {
             (void)fly_sse_finish(&sc.sse);
         }

@@ -831,7 +831,8 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                 },
             }) {
                 const bool sess_mode = (strncasecmp(app->palette_buf, "session:", 8) == 0);
-                CLAY_TEXT(str_arena_cstr(&app->sarena, sess_mode ? "Sessions" : strncasecmp(app->palette_buf, "history:", 8) == 0 ? "Prompt history" : "Commands and sessions"),
+                const bool ws_mode = (strncasecmp(app->palette_buf, "ws:", 3) == 0);
+                CLAY_TEXT(str_arena_cstr(&app->sarena, sess_mode ? "Sessions" : ws_mode ? "Workspaces" : strncasecmp(app->palette_buf, "history:", 8) == 0 ? "Prompt history" : "Commands and sessions"),
                           CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 13, .textColor = accent }));
                 CLAY({
                     .id = CLAY_ID("PaletteInput"),
@@ -854,22 +855,43 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                 }
                 for (int i = app->palette_top; i < pcount && i < app->palette_top + FLY_PALETTE_ROWS; i++) {
                     bool sel = (i == app->palette_sel);
+                    bool has_sub = (items[i].sub[0] != '\0');
                     CLAY({
                         .id = CLAY_IDI("PaletteRow", (uint32_t)i),
                         .layout = {
-                            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                            .layoutDirection = has_sub ? CLAY_TOP_TO_BOTTOM : CLAY_LEFT_TO_RIGHT,
                             .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
-                            .padding = { 10, 10, 7, 7 },
-                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                            .padding = { 10, 10, has_sub ? 6 : 7, has_sub ? 6 : 7 },
+                            .childGap = has_sub ? 3 : 0,
+                            .childAlignment = { .y = has_sub ? CLAY_ALIGN_Y_TOP : CLAY_ALIGN_Y_CENTER },
                         },
                         .backgroundColor = sel ? accent_bg : (Clay_Hovered() ? card_hi : bg),
                         .cornerRadius = CLAY_CORNER_RADIUS(6),
                     }) {
-                        CLAY_TEXT(str_arena_cstr(&app->sarena, items[i].label),
-                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = sel ? text_hi : text_dim }));
-                        CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
-                        CLAY_TEXT(str_arena_cstr(&app->sarena, items[i].hint),
-                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = sel ? accent : text_dim }));
+                        if (has_sub) {
+                            CLAY({
+                                .layout = {
+                                    .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                    .childGap = 8,
+                                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                },
+                            }) {
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, items[i].label),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = sel ? text_hi : text_dim }));
+                                CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                                CLAY_TEXT(str_arena_cstr(&app->sarena, items[i].hint),
+                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = sel ? accent : text_dim, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                            }
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, items[i].sub),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = text_dim, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                        } else {
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, items[i].label),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = sel ? text_hi : text_dim }));
+                            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+                            CLAY_TEXT(str_arena_cstr(&app->sarena, items[i].hint),
+                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = sel ? accent : text_dim }));
+                        }
                     }
                 }
                 if (sess_mode && pcount > 0) {

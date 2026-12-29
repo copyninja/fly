@@ -1,6 +1,7 @@
 #include "fly/guardrails.h"
 #include "fly/module.h"
 #include "fly/store.h"
+#include "fly/trace.h"
 #include "tool_common.h"
 
 #include <limits.h>
@@ -265,6 +266,8 @@ static fly_status_t bash_run(const fly_tool_exec_ctx_t *ctx, bool sandbox, fly_t
         (void)fly_buf_append_fmt(&final_text, "%sCommand exited with code %d", final_text.len > 0 ? "\n\n" : "", exit_code);
         if (sandbox && denied) {
             *blocked = true;
+            fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_WARN, "sandbox-deny",
+                                  "sandbox blocked part of command (exit %d)", exit_code);
             (void)fly_buf_append_cstr(&final_text, "\n\nfly's sandbox limited this command: it can only write to the project, temp folders and package caches, and "
                                                    "cannot read saved keys. If it needs more, tell the user. The settings are sandbox_allowed and sandbox_auto in "
                                                    "~/.fly/config.toml.");
@@ -272,6 +275,17 @@ static fly_status_t bash_run(const fly_tool_exec_ctx_t *ctx, bool sandbox, fly_t
     }
 
     if (id[0] != '\0') {
+        size_t after_len = tr.content != nullptr ? strlen(tr.content) : 0;
+        fly_trace_span_t os = {
+            .bytes_in = full_len,
+            .bytes_out = after_len,
+            .cat = FLY_TRACE_CAT_DECISION,
+            .status = FLY_TRACE_OK,
+        };
+        snprintf(os.title, sizeof(os.title), "output");
+        snprintf(os.detail, sizeof(os.detail), "%s: %.1f KB -> %.1f KB (saved output:%s)",
+                 filter[0] ? filter : "truncate", (double)full_len / 1024.0, (double)after_len / 1024.0, id);
+        fly_trace_span_add(&os, nullptr, 0);
         /* The GUI reads this line back: see note_shortened(). */
         (void)fly_buf_append_fmt(&final_text, "\n\n[Output shortened from %.1f KB to %.1f KB. For all of it, read output:%s]",
                                  (double)full_len / 1024.0, (double)(tr.content != nullptr ? strlen(tr.content) : 0) / 1024.0, id);

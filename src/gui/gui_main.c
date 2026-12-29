@@ -554,6 +554,8 @@ static bool selftest_allow(void);
 static bool selftest_trust(void);
 static bool selftest_theme(void);
 static bool selftest_flow(void);
+static bool selftest_workspaces(void);
+static bool selftest_xray(void);
 static bool selftest_window(void);
 
 int fly_gui_self_test(void) {
@@ -1148,6 +1150,12 @@ int fly_gui_self_test(void) {
     printf("  theme       text contrast, status colors, setup state %s\n", theme_ok ? "ok" : "FAILED");
     if (!theme_ok) failed++;
     bool flow_ok = selftest_flow();
+    bool ws_ok = selftest_workspaces();
+    printf("  workspaces  CRUD, defaults inheritance, ws: switcher, ON DELETE SET NULL %s\n", ws_ok ? "ok" : "FAILED");
+    if (!ws_ok) failed++;
+    bool xray_ok = selftest_xray();
+    printf("  xray        in-memory trace ring, B/C/A order, drawer layout %s\n", xray_ok ? "ok" : "FAILED");
+    if (!xray_ok) failed++;
     bool window_ok = selftest_window();
     printf("  window      long sessions, steady scrolling, history file %s\n", window_ok ? "ok" : "FAILED");
     flow_ok = flow_ok && window_ok;
@@ -1966,12 +1974,20 @@ static void start_git_op(gui_app_t *app, git_op_kind_t kind, const char *arg) {
     }
 }
 
+static void refresh_workspaces(gui_app_t *app) {
+    free(app->workspaces);
+    app->workspaces = nullptr;
+    app->workspace_count = 0;
+    if (app->rt && app->rt->store) (void)fly_store_workspace_list(app->rt->store, &app->workspaces, &app->workspace_count);
+}
+
 static void refresh_sessions(gui_app_t *app) {
     free(app->sessions);
     app->sessions = nullptr;
     app->session_count = 0;
     /* shortcut: names are searched in the newest 500 sessions, text in all; search names in SQL if that is too few. */
     if (app->rt && app->rt->store) (void)fly_store_session_list_page(app->rt->store, 500, 0, &app->sessions, &app->session_count);
+    refresh_workspaces(app);
     if (app->undo.kind != UNDO_DELETE_SESSION) return;
     for (size_t i = 0; i < app->session_count; i++) {
         if (strcmp(app->sessions[i].id, app->undo.sid) != 0) continue;
@@ -4961,7 +4977,8 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         while (*arg == ' ') arg++;
         fly_buf_t mb;
         fly_buf_init(&mb);
-        const char *scope = (app->rt->cwd[0] && strcmp(app->rt->cwd, "/") != 0) ? app->rt->cwd : "global";
+        char mscope_buf[96];
+        const char *scope = fly_runtime_memory_scope(app->rt, mscope_buf, sizeof(mscope_buf));
         if (strncmp(arg, "set ", 4) == 0 && app->rt->store) {
             const char *rest = arg + 4;
             while (*rest == ' ') rest++;
@@ -5014,7 +5031,8 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
                 for (size_t i = 0; i < count; i++) {
                     (void)fly_buf_append_fmt(&mb, "- **%s** (`%s`): %s\n",
                                              list[i].key,
-                                             strcmp(list[i].scope, "global") == 0 ? "global" : "project",
+                                             strcmp(list[i].scope, "global") == 0 ? "global"
+                                             : strncmp(list[i].scope, "ws:", 3) == 0 ? "workspace" : "project",
                                              list[i].content ? list[i].content : "");
                 }
             }
@@ -5130,18 +5148,240 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
     if (strcmp(raw, "/trust") == 0 || strncmp(raw, "/trust ", 7) == 0) {
         const char *arg = (raw[6] == ' ') ? raw + 7 : "";
         while (*arg == ' ') arg++;
+        const char *tkey = fly_runtime_trust_key(app->rt);
         if (arg[0] && (strcmp(arg, "allow") == 0 || strcmp(arg, "deny") == 0)) {
-            if (app->rt->store) (void)fly_store_trust_set(app->rt->store, app->rt->cwd, arg);
+            if (app->rt->store) (void)fly_store_trust_set(app->rt->store, tkey, arg);
             snprintf(app->status_msg, sizeof(app->status_msg), "Trust: %s", arg);
         }
         char dec[16] = "unset";
-        if (app->rt->store && fly_store_trust_get(app->rt->store, app->rt->cwd, dec) != FLY_OK) {
+        if (app->rt->store && fly_store_trust_get(app->rt->store, tkey, dec) != FLY_OK) {
             snprintf(dec, sizeof(dec), "unset");
         }
         char msg[1200];
-        snprintf(msg, sizeof(msg), "Workspace `%s`\n\nProject trust: **%s**\n\nSet with `/trust allow` or `/trust deny`.",
-                 app->rt->cwd, dec);
+        snprintf(msg, sizeof(msg), "%s `%s`\n\nProject trust: **%s**\n\nSet with `/trust allow` or `/trust deny`.",
+                 app->rt->workspace.id[0] ? "Workspace" : "Folder", tkey, dec);
         fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Trust", msg, false);
+        app->auto_scroll = true;
+        return;
+    }
+    if (strcmp(raw, "/workspaces") == 0 || strcmp(raw, "/workspace") == 0 || strncmp(raw, "/workspace ", 11) == 0) {
+        const char *arg = strncmp(raw, "/workspace ", 11) == 0 ? raw + 11 : "";
+        while (*arg == ' ') arg++;
+        if (!app->rt->store) return;
+        if (!arg[0] || strcmp(arg, "list") == 0) {
+            refresh_workspaces(app);
+            fly_buf_t wb;
+            fly_buf_init(&wb);
+            (void)fly_buf_append_cstr(&wb, "## Workspaces\n\n");
+            if (app->workspace_count == 0) {
+                (void)fly_buf_append_cstr(&wb, "No workspaces yet.\n\nUse `/workspace add [name] [path]` to create one for the current folder.");
+            } else {
+                for (size_t i = 0; i < app->workspace_count; i++) {
+                    const fly_workspace_record_t *ws = &app->workspaces[i];
+                    bool active = strcmp(ws->id, app->rt->workspace.id) == 0;
+                    (void)fly_buf_append_fmt(&wb, "- **%s**%s — `%s`", ws->name, active ? " *(active)*" : "", ws->root_path);
+                    if (ws->model_id[0]) (void)fly_buf_append_fmt(&wb, " · model `%s%s%s`", ws->model_provider, ws->model_provider[0] ? "/" : "", ws->model_id);
+                    if (ws->thinking_level[0]) (void)fly_buf_append_fmt(&wb, " · thinking `%s`", ws->thinking_level);
+                    if (ws->tool_mode[0]) (void)fly_buf_append_fmt(&wb, " · mode `%s`", ws->tool_mode);
+                    if (ws->verify_cmd[0]) (void)fly_buf_append_fmt(&wb, " · verify `%s`", ws->verify_cmd);
+                    (void)fly_buf_append_ch(&wb, '\n');
+                    if (ws->notes[0]) (void)fly_buf_append_fmt(&wb, "  > %s\n", ws->notes);
+                }
+            }
+            (void)fly_buf_append_cstr(&wb, "\nCommands: `/workspace add [name] [path]`, `open <name>`, `attach [name]`, `detach`, `edit <name|model|thinking|mode|verify|notes> <value>`, `delete <name>`");
+            fly_blocks_append_markdown(&app->blocks, wb.data ? wb.data : "");
+            fly_buf_free(&wb);
+            app->auto_scroll = true;
+            return;
+        }
+        if (strncmp(arg, "add", 3) == 0 && (arg[3] == '\0' || arg[3] == ' ')) {
+            const char *rest = arg + 3;
+            while (*rest == ' ') rest++;
+            char name[128] = "", pbuf[1024] = "", rpath[1024] = "";
+            if (rest[0]) {
+                const char *sp = strchr(rest, ' ');
+                if (sp) {
+                    size_t nl = (size_t)(sp - rest);
+                    if (nl >= sizeof(name)) nl = sizeof(name) - 1;
+                    memcpy(name, rest, nl);
+                    name[nl] = '\0';
+                    while (*sp == ' ') sp++;
+                    typed_path(app, sp, pbuf, sizeof(pbuf));
+                } else {
+                    snprintf(name, sizeof(name), "%s", rest);
+                }
+            }
+            if (!pbuf[0]) snprintf(pbuf, sizeof(pbuf), "%s", app->rt->cwd);
+            if (!realpath(pbuf, rpath)) snprintf(rpath, sizeof(rpath), "%s", pbuf);
+            fly_workspace_record_t ws = {};
+            fly_status_t st = fly_store_workspace_create(app->rt->store, name, rpath, &ws);
+            if (st == FLY_ERR_ALREADY_EXISTS) {
+                (void)fly_store_workspace_get_by_path(app->rt->store, rpath, &ws);
+                snprintf(app->status_msg, sizeof(app->status_msg), "Workspace already exists: %s", ws.name);
+            } else if (st != FLY_OK) {
+                snprintf(app->status_msg, sizeof(app->status_msg), "Could not create workspace (%s)", fly_status_str(st));
+                return;
+            } else {
+                snprintf(app->status_msg, sizeof(app->status_msg), "Created workspace %s", ws.name);
+            }
+            if (app->rt->session.id[0]) {
+                (void)fly_store_session_set_workspace(app->rt->store, app->rt->session.id, ws.id);
+                snprintf(app->rt->session.workspace_id, sizeof(app->rt->session.workspace_id), "%s", ws.id);
+            }
+            app->rt->workspace = ws;
+            app->control_key_session[0] = '\0';
+            fly_runtime_rebuild_system_prompt(app->rt);
+            refresh_sessions(app);
+            return;
+        }
+        if (strncmp(arg, "open ", 5) == 0) {
+            if (app->is_streaming) {
+                snprintf(app->status_msg, sizeof(app->status_msg), "Stop the agent before switching workspaces");
+                return;
+            }
+            const char *who = arg + 5;
+            while (*who == ' ') who++;
+            fly_workspace_record_t ws = {};
+            if (fly_store_workspace_find(app->rt->store, who, &ws) != FLY_OK) {
+                snprintf(app->status_msg, sizeof(app->status_msg), "No workspace named \"%s\"", who);
+                return;
+            }
+            (void)fly_store_workspace_touch(app->rt->store, ws.id);
+            fly_session_record_t latest = {};
+            if (fly_store_session_latest_for_workspace(app->rt->store, ws.id, &latest) == FLY_OK) {
+                open_session_in_ui(app, latest.id);
+            } else {
+                app->rt->workspace = ws;
+                (void)fly_runtime_set_cwd(app->rt, ws.root_path);
+                if (fly_runtime_new_session(app->rt, nullptr, nullptr) == FLY_OK) {
+                    clear_blocks_with_textures(app);
+                    update_window_title(app);
+                }
+            }
+            refresh_sessions(app);
+            refresh_workspace_changes(app);
+            app->stream_scroll_y = 0.0f;
+            app->auto_scroll = true;
+            snprintf(app->status_msg, sizeof(app->status_msg), "Workspace: %s", ws.name);
+            return;
+        }
+        if (strcmp(arg, "attach") == 0 || strncmp(arg, "attach ", 7) == 0) {
+            const char *who = arg[6] ? arg + 7 : "";
+            while (*who == ' ') who++;
+            fly_workspace_record_t ws = {};
+            fly_status_t st = who[0] ? fly_store_workspace_find(app->rt->store, who, &ws)
+                                     : fly_store_workspace_get_by_path(app->rt->store, app->rt->cwd, &ws);
+            if (st != FLY_OK) {
+                snprintf(app->status_msg, sizeof(app->status_msg), who[0] ? "No workspace named \"%s\"" : "No workspace for this folder — use /workspace add", who);
+                return;
+            }
+            if (app->rt->session.id[0]) {
+                (void)fly_store_session_set_workspace(app->rt->store, app->rt->session.id, ws.id);
+                snprintf(app->rt->session.workspace_id, sizeof(app->rt->session.workspace_id), "%s", ws.id);
+            }
+            app->rt->workspace = ws;
+            app->control_key_session[0] = '\0';
+            fly_runtime_apply_workspace_defaults(app->rt, &ws);
+            fly_runtime_rebuild_system_prompt(app->rt);
+            refresh_sessions(app);
+            snprintf(app->status_msg, sizeof(app->status_msg), "Attached session to workspace %s", ws.name);
+            return;
+        }
+        if (strcmp(arg, "detach") == 0) {
+            if (app->rt->session.id[0]) {
+                (void)fly_store_session_set_workspace(app->rt->store, app->rt->session.id, nullptr);
+                app->rt->session.workspace_id[0] = '\0';
+            }
+            memset(&app->rt->workspace, 0, sizeof(app->rt->workspace));
+            app->control_key_session[0] = '\0';
+            fly_runtime_rebuild_system_prompt(app->rt);
+            refresh_sessions(app);
+            snprintf(app->status_msg, sizeof(app->status_msg), "Session detached (Independent)");
+            return;
+        }
+        if (strncmp(arg, "edit ", 5) == 0) {
+            if (!app->rt->workspace.id[0]) {
+                snprintf(app->status_msg, sizeof(app->status_msg), "Not in a workspace — use /workspace add or open");
+                return;
+            }
+            const char *rest = arg + 5;
+            while (*rest == ' ') rest++;
+            const char *sp = strchr(rest, ' ');
+            char field[32] = "";
+            const char *val = "";
+            if (sp) {
+                size_t fl = (size_t)(sp - rest);
+                if (fl >= sizeof(field)) fl = sizeof(field) - 1;
+                memcpy(field, rest, fl);
+                field[fl] = '\0';
+                val = sp + 1;
+                while (*val == ' ') val++;
+            } else {
+                snprintf(field, sizeof(field), "%s", rest);
+            }
+            bool clear = !val[0] || strcmp(val, "none") == 0 || strcmp(val, "-") == 0;
+            fly_workspace_record_t ws = app->rt->workspace;
+            if (strcmp(field, "name") == 0 && val[0]) {
+                snprintf(ws.name, sizeof(ws.name), "%s", val);
+            } else if (strcmp(field, "model") == 0) {
+                if (clear) { ws.model_provider[0] = '\0'; ws.model_id[0] = '\0'; }
+                else {
+                    const char *sl = strchr(val, '/');
+                    if (sl && sl > val && sl[1]) {
+                        snprintf(ws.model_provider, sizeof(ws.model_provider), "%.*s", (int)(sl - val), val);
+                        snprintf(ws.model_id, sizeof(ws.model_id), "%s", sl + 1);
+                    } else {
+                        snprintf(ws.model_provider, sizeof(ws.model_provider), "%s", app->rt->provider_buf);
+                        snprintf(ws.model_id, sizeof(ws.model_id), "%s", val);
+                    }
+                }
+            } else if (strcmp(field, "thinking") == 0) {
+                snprintf(ws.thinking_level, sizeof(ws.thinking_level), "%s", clear ? "" : val);
+            } else if (strcmp(field, "mode") == 0) {
+                if (!clear && strcmp(val, "auto") != 0 && strcmp(val, "ask") != 0 && strcmp(val, "readonly") != 0) {
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Mode must be auto, ask, or readonly");
+                    return;
+                }
+                snprintf(ws.tool_mode, sizeof(ws.tool_mode), "%s", clear ? "" : val);
+            } else if (strcmp(field, "verify") == 0) {
+                snprintf(ws.verify_cmd, sizeof(ws.verify_cmd), "%s", clear ? "" : val);
+            } else if (strcmp(field, "notes") == 0) {
+                snprintf(ws.notes, sizeof(ws.notes), "%s", clear ? "" : val);
+            } else {
+                fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Workspace",
+                                "Usage: /workspace edit <name|model|thinking|mode|verify|notes> <value>", false);
+                app->auto_scroll = true;
+                return;
+            }
+            if (fly_store_workspace_update(app->rt->store, &ws) == FLY_OK) {
+                app->rt->workspace = ws;
+                fly_runtime_apply_workspace_defaults(app->rt, &ws);
+                refresh_workspaces(app);
+                snprintf(app->status_msg, sizeof(app->status_msg), "Updated workspace %s (%s)", ws.name, field);
+            }
+            return;
+        }
+        if (strncmp(arg, "delete ", 7) == 0) {
+            const char *who = arg + 7;
+            while (*who == ' ') who++;
+            fly_workspace_record_t ws = {};
+            if (fly_store_workspace_find(app->rt->store, who, &ws) != FLY_OK) {
+                snprintf(app->status_msg, sizeof(app->status_msg), "No workspace named \"%s\"", who);
+                return;
+            }
+            if (fly_store_workspace_delete(app->rt->store, ws.id) == FLY_OK) {
+                if (strcmp(app->rt->workspace.id, ws.id) == 0) {
+                    memset(&app->rt->workspace, 0, sizeof(app->rt->workspace));
+                    app->rt->session.workspace_id[0] = '\0';
+                    fly_runtime_rebuild_system_prompt(app->rt);
+                }
+                refresh_sessions(app);
+                snprintf(app->status_msg, sizeof(app->status_msg), "Deleted workspace %s (sessions kept as Independent)", ws.name);
+            }
+            return;
+        }
+        fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Workspace",
+                        "Usage: /workspace [add [name] [path] | list | open <name> | attach [name] | detach | edit <field> <value> | delete <name>]", false);
         app->auto_scroll = true;
         return;
     }
@@ -5481,6 +5721,35 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             app->drawer_mode = 4;
             if (app->drawer_w < 480.0f) app->drawer_w = 480.0f;
             app->last_log_seq = fly_log_seq();
+        }
+        return;
+    }
+    if (strcmp(raw, "/xray") == 0 || strncmp(raw, "/xray ", 6) == 0) {
+        const char *arg = raw[5] ? raw + 6 : "";
+        while (*arg == ' ') arg++;
+        if (strcmp(arg, "full") == 0) {
+            fly_trace_set_capture_wire(true);
+            snprintf(app->status_msg, sizeof(app->status_msg), "X-ray: capturing redacted wire payloads for new turns");
+        } else if (strcmp(arg, "meta") == 0) {
+            fly_trace_set_capture_wire(false);
+            snprintf(app->status_msg, sizeof(app->status_msg), "X-ray: metadata only (wire bodies off)");
+        } else if (strcmp(arg, "clear") == 0) {
+            fly_trace_clear();
+            app->xray_turn_idx = 0;
+            app->xray_open_span = -1;
+            snprintf(app->status_msg, sizeof(app->status_msg), "X-ray traces cleared");
+            return;
+        }
+        if (!arg[0] && app->show_drawer && app->drawer_mode == 7) {
+            app->show_drawer = false;
+        } else {
+            app->show_drawer = true;
+            app->drawer_mode = 7;
+            if (app->drawer_w < 480.0f) app->drawer_w = 480.0f;
+            if (!app->xray_sections) app->xray_sections = 0x01u; /* Decisions & Safety open first */
+            app->xray_turn_idx = 0;
+            app->xray_open_span = -1;
+            app->last_xray_seq = fly_trace_seq();
         }
         return;
     }
@@ -7872,11 +8141,13 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/changes",        "/changes",                       "Git staging, hunks & commit panel",          "git",     false },
         { "/tree",           "/tree",                          "Visual DAG of session branches & forks",     "session", false },
         { "/sessions",       "/sessions [bar]",                "Switch sessions via Cmd+K (or toggle bar)",  "session", false },
+        { "/workspace",      "/workspace [add|list|open|edit|attach|detach|delete]", "Manage workspaces & shared defaults", "session", false },
         { "/find",           "/find",                          "Find text inside active session (Cmd+Shift+F)", "session", false },
         { "/history",        "/history [import|test|clear]",   "Search, import or erase input history",        "session", false },
         { "/queue",          "/queue <prompt>",                "Queue follow-up turn while streaming",       "chat",    true  },
         { "/mcp",            "/mcp [resources|prompts|reload]","MCP servers, resources, prompts & reload",   "ext",     false },
         { "/trust",           "/trust [allow|deny]",            "View/set project trust in SQLite",           "safety",  false },
+        { "/xray",            "/xray [full|meta|clear]",        "Inspect turn decisions, wire & perf trace",  "dev",     false },
         { "/delete-session",  "/delete-session",                "Delete current session from SQLite",         "session", false },
         { "/split",           "/split",                         "Toggle 2x2 split-session workspace",         "ui",      false },
         { "/thinking",        "/thinking <level>",              "Set thinking (off|low|medium|high|max)",     "model",   true  },
@@ -8035,9 +8306,70 @@ static history_filter_t history_filter_parse(const char *q) {
     return f;
 }
 
+static const fly_session_record_t *find_session_record(const gui_app_t *app, const char *sid) {
+    if (!app || !sid || !sid[0]) return nullptr;
+    for (size_t i = 0; i < app->session_count; i++) {
+        if (strcmp(app->sessions[i].id, sid) == 0) return &app->sessions[i];
+    }
+    if (app->rt && strcmp(app->rt->session.id, sid) == 0) return &app->rt->session;
+    return nullptr;
+}
+
+static void format_session_meta_ws(const gui_app_t *app, const fly_session_record_t *sr, char *out, size_t cap) {
+    if (!sr || cap == 0) { if (cap > 0) out[0] = '\0'; return; }
+    const char *ws_name = nullptr;
+    if (app && sr->workspace_id[0]) {
+        for (size_t i = 0; i < app->workspace_count; i++) {
+            if (strcmp(app->workspaces[i].id, sr->workspace_id) == 0) {
+                ws_name = app->workspaces[i].name;
+                break;
+            }
+        }
+    }
+    char dir[256];
+    const char *cwd = sr->cwd[0] ? sr->cwd : "/";
+    const char *home = getenv("HOME");
+    size_t hlen = home ? strlen(home) : 0;
+    if (hlen > 0 && strncmp(cwd, home, hlen) == 0 && (cwd[hlen] == '/' || cwd[hlen] == '\0')) {
+        snprintf(dir, sizeof(dir), "~%s", cwd[hlen] ? cwd + hlen : "");
+    } else {
+        snprintf(dir, sizeof(dir), "%s", cwd);
+    }
+    size_t max_d = ws_name ? 34u : 48u;
+    size_t dlen = strlen(dir);
+    if (dlen > max_d) {
+        size_t start = dlen - (max_d - 3u);
+        while (start < dlen && ((unsigned char)dir[start] & 0xC0) == 0x80) start++;
+        char trimmed[64];
+        snprintf(trimmed, sizeof(trimmed), "...%s", dir + start);
+        snprintf(dir, sizeof(dir), "%s", trimmed);
+    }
+    uint64_t ts_ms = sr->updated_at_ms > 0 ? sr->updated_at_ms : sr->created_at_ms;
+    char ts[32] = "";
+    if (ts_ms > 0) {
+        time_t sec = (time_t)(ts_ms / 1000u);
+        struct tm ltm;
+        localtime_r(&sec, &ltm);
+        strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M", &ltm);
+    }
+    if (ts[0] && ws_name) snprintf(out, cap, "%s · [%.20s] %s", ts, ws_name, dir);
+    else if (ts[0]) snprintf(out, cap, "%s · %s", ts, dir);
+    else if (ws_name) snprintf(out, cap, "[%.20s] %s", ws_name, dir);
+    else snprintf(out, cap, "%s", dir);
+}
+
+static void format_ws_meta(const fly_workspace_record_t *ws, char *out, size_t cap) {
+    if (!ws || cap == 0) { if (cap > 0) out[0] = '\0'; return; }
+    fly_session_record_t tmp = {};
+    snprintf(tmp.cwd, sizeof(tmp.cwd), "%s", ws->root_path);
+    tmp.updated_at_ms = ws->last_opened_ms > 0 ? ws->last_opened_ms : ws->created_at_ms;
+    format_session_meta_ws(nullptr, &tmp, out, cap);
+}
+
 int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
     static const palette_item_t k_base[] = {
         { "New session",                     FLY_MOD_LABEL "+N", "/new" },
+        { "Switch workspace",                "ws:",    "@ws" },
         { "Review changes",                  "/changes", "/changes" },
         { "Switch model or provider",        "/models",  "/models" },
         { "Change tool approval mode",       "/mode",    "/mode" },
@@ -8106,9 +8438,24 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
     const char *q = app->palette_buf;
     bool only_sessions = (strncasecmp(q, "session:", 8) == 0);
     if (only_sessions) q += 8;
+    bool only_ws = (strncasecmp(q, "ws:", 3) == 0);
+    if (only_ws) q += 3;
     bool only_history = (strncasecmp(q, "history:", 8) == 0);
     if (only_history) q += 8;
     while (*q == ' ') q++;
+    if (only_ws) {
+        for (size_t i = 0; i < app->workspace_count; i++) {
+            const fly_workspace_record_t *ws = &app->workspaces[i];
+            palette_item_t it = {};
+            snprintf(it.label, sizeof(it.label), "%.*s", (int)fly_utf8_clip(ws->name, strlen(ws->name), sizeof(it.label) - 1), ws->name);
+            format_ws_meta(ws, it.sub, sizeof(it.sub));
+            bool active = app->rt && strcmp(ws->id, app->rt->workspace.id) == 0;
+            snprintf(it.hint, sizeof(it.hint), "%s", active ? "active" : "workspace");
+            snprintf(it.cmd, sizeof(it.cmd), "@ws:%s", ws->id);
+            n = palette_add(out, scores, n, max_items, &it, q, active ? 200 : 100 - (int)(i < 99 ? i : 99));
+        }
+        return n;
+    }
     if (only_history) {
         history_filter_t f = history_filter_parse(q);
         q = f.words;
@@ -8149,8 +8496,8 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         palette_item_t it = {};
         if (sr->name[0]) snprintf(it.label, sizeof(it.label), "%.*s", (int)fly_utf8_clip(sr->name, strlen(sr->name), sizeof(it.label) - 1), sr->name);
         else snprintf(it.label, sizeof(it.label), "session %.12s", sr->id);
-        const char *dir = strrchr(sr->cwd, '/');
-        snprintf(it.hint, sizeof(it.hint), "%s%.40s", cur ? "current, " : "session, ", dir && dir[1] ? dir + 1 : "/");
+        format_session_meta_ws(app, sr, it.sub, sizeof(it.sub));
+        snprintf(it.hint, sizeof(it.hint), "%s", cur ? "current" : "session");
         snprintf(it.cmd, sizeof(it.cmd), "@sess:%s", sr->id);
         bool here = only_sessions && strcmp(sr->cwd, app->rt->cwd) == 0; /* this folder first */
         n = palette_add(out, scores, n, max_items, &it, q, (q[0] ? -20 : 200) + (here ? 30 : 0));
@@ -8169,6 +8516,7 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         snprintf(line, sizeof(line), "%s: %s", grid_session_label(app, hit->session_id, name, sizeof(name)), hit->snippet);
         for (char *p = line; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
         snprintf(it.label, sizeof(it.label), "%.*s", (int)fly_utf8_clip(line, strlen(line), 72), line);
+        format_session_meta_ws(app, find_session_record(app, hit->session_id), it.sub, sizeof(it.sub));
         snprintf(it.hint, sizeof(it.hint), "text match");
         out[n++] = it;
     }
@@ -8272,6 +8620,13 @@ static void exec_palette_cmd(gui_app_t *app, const char *cmd) {
         refresh_workspace_changes(app);
         return;
     }
+    if (strncmp(cmd, "@ws:", 4) == 0) {
+        char ocmd[96];
+        snprintf(ocmd, sizeof(ocmd), "/workspace open %s", cmd + 4);
+        submit_prompt(app, ocmd);
+        return;
+    }
+    if (strcmp(cmd, "@ws") == 0) { palette_open(app, "ws: "); return; }
     if (strcmp(cmd, "@history") == 0) { palette_open(app, "history: "); return; }
     if (strcmp(cmd, "@sidebar") == 0) { app->show_sidebar = !app->show_sidebar; return; }
             if (strcmp(cmd, "@drawer") == 0) {
@@ -8386,6 +8741,7 @@ static void update_cursor(gui_app_t *app, float mx, float my) {
             Clay_PointerOver(CLAY_ID("ThinkPill")) ||
             Clay_PointerOver(CLAY_ID("CtxPill")) ||
             Clay_PointerOver(CLAY_ID("NewSessionBtn")) ||
+            Clay_PointerOver(CLAY_ID("SidebarWorkspace")) ||
             Clay_PointerOver(CLAY_ID("SidebarTabOutline")) ||
             Clay_PointerOver(CLAY_ID("SidebarTabControl")) ||
             (app->show_sidebar && app->sidebar_tab == 1 && Clay_PointerOver(CLAY_ID("ControlList"))) ||
@@ -8792,7 +9148,7 @@ static void control_rebuild(gui_app_t *app) {
     app->control_skills_len = 0;
     app->control_allow_project = app->control_allow_session = app->control_memory_project = 0;
     snprintf(app->control_trust, sizeof(app->control_trust), "unset");
-    if (rt->store != nullptr && fly_store_trust_get(rt->store, rt->cwd, app->control_trust) != FLY_OK) {
+    if (rt->store != nullptr && fly_store_trust_get(rt->store, fly_runtime_trust_key(rt), app->control_trust) != FLY_OK) {
         snprintf(app->control_trust, sizeof(app->control_trust), "unset");
     }
     app->control_agents_blocked = strcmp(app->control_trust, "deny") == 0;
@@ -8836,7 +9192,8 @@ static void control_rebuild(gui_app_t *app) {
             }
         }
         fly_allow_rule_array_free(rules, n);
-        const char *scope = (rt->cwd[0] != '\0' && strcmp(rt->cwd, "/") != 0) ? rt->cwd : "global";
+        char mscope_buf[96];
+        const char *scope = fly_runtime_memory_scope(rt, mscope_buf, sizeof(mscope_buf));
         fly_memory_record_t *items = nullptr;
         size_t cnt = 0;
         if (fly_store_memory_list(rt->store, scope, 128, &items, &cnt) == FLY_OK) app->control_memory_project = cnt;
@@ -9045,6 +9402,13 @@ static void emit_control(gui_app_t *app, float w) {
             control_action(app, CACT_SHORT, rt->tool_env.full_output ? "Turn on short output  /short-output" : "Turn off short output  /short-output");
         }
         control_label(app, "THIS PROJECT");
+        if (rt->workspace.id[0]) {
+            char wline[192];
+            snprintf(wline, sizeof(wline), "Workspace: %s", rt->workspace.name);
+            control_line(app, w, wline, false, th->accent);
+        } else {
+            control_line(app, w, "Workspace: Independent", false, th->text_dim);
+        }
         control_line(app, w, rt->cwd[0] ? rt->cwd : "(no folder)", true, th->text_dim);
         control_head(app, 5, CTRL_PROJECT, "Project defaults", app->control_trust);
         if ((app->control_open & CTRL_PROJECT) != 0) {
@@ -9148,6 +9512,56 @@ static void emit_outline(gui_app_t *app, float body_h) {
         },
         .backgroundColor = th->sidebar_bg,
     }) {
+        {
+            const char *ws_title = (app->rt && app->rt->workspace.id[0]) ? app->rt->workspace.name : "Independent";
+            bool has_ws = (app->rt && app->rt->workspace.id[0] != '\0');
+            const char *src_path = has_ws ? app->rt->workspace.root_path : (app->rt && app->rt->cwd[0] ? app->rt->cwd : "/");
+            char pbuf[256];
+            const char *home = getenv("HOME");
+            size_t hlen = home ? strlen(home) : 0;
+            if (hlen > 0 && strncmp(src_path, home, hlen) == 0 && (src_path[hlen] == '/' || src_path[hlen] == '\0')) {
+                snprintf(pbuf, sizeof(pbuf), "~%s", src_path[hlen] ? src_path + hlen : "");
+            } else {
+                snprintf(pbuf, sizeof(pbuf), "%s", src_path);
+            }
+            size_t max_chars = w > 120.0f ? (size_t)((w - 28.0f) / 6.8f) : 18u;
+            if (max_chars < 14u) max_chars = 14u;
+            size_t plen = strlen(pbuf);
+            if (plen > max_chars) {
+                size_t start = plen - (max_chars - 3u);
+                while (start < plen && ((unsigned char)pbuf[start] & 0xC0) == 0x80) start++;
+                char trimmed[256];
+                snprintf(trimmed, sizeof(trimmed), "...%s", pbuf + start);
+                snprintf(pbuf, sizeof(pbuf), "%s", trimmed);
+            }
+            CLAY({
+                .id = CLAY_ID("SidebarWorkspace"),
+                .layout = {
+                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                    .padding = { 8, 8, 6, 6 },
+                    .childGap = 2,
+                },
+                .backgroundColor = Clay_Hovered() ? th->card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                .border = { .color = th->border, .width = { 0, 0, 0, 1, 0 } },
+            }) {
+                CLAY({
+                    .layout = {
+                        .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                        .childGap = 6,
+                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                    },
+                }) {
+                    emit_ui_icon(app, FLY_ICON_FOLDER, 12.0f, has_ws ? th->accent : th->text_dim);
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, ws_title),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 12, .textColor = has_ws ? th->accent : th->text_hi, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                }
+                CLAY_TEXT(str_arena_cstr(&app->sarena, pbuf),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = th->text_dim, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+            }
+        }
         CLAY({
             .layout = {
                 .layoutDirection = CLAY_LEFT_TO_RIGHT,
@@ -9968,6 +10382,15 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                             CLAY_TEXT(CLAY_STRING("Rewind"),
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
                                         }
+                                        CLAY({
+                                            .id = CLAY_IDI("XrayUserBtn", blk->id),
+                                            .layout = { .padding = { 8, 8, 4, 4 } },
+                                            .backgroundColor = Clay_Hovered() ? accent_bg : (Clay_Color){ 0, 0, 0, 0 },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        }) {
+                                            CLAY_TEXT(CLAY_STRING("X-ray"),
+                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
+                                        }
                                     }
                                     if (blk->text && blk->len > 0) {
                                         bool is_fav = (blk->fav_id > 0);
@@ -10527,8 +10950,14 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                     .cornerRadius = CLAY_CORNER_RADIUS(5),
                 }) {
                     emit_ui_icon(app, FLY_ICON_FOLDER, 12.0f, text_dim);
-                    CLAY_TEXT(str_arena_cstr(&app->sarena, cwd_lbl),
-                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
+                    char fcwd[200];
+                    if (app->rt && app->rt->workspace.id[0]) {
+                        snprintf(fcwd, sizeof(fcwd), "%s · %s", app->rt->workspace.name, cwd_lbl);
+                    } else {
+                        snprintf(fcwd, sizeof(fcwd), "%s", cwd_lbl);
+                    }
+                    CLAY_TEXT(str_arena_cstr(&app->sarena, fcwd),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = app->rt && app->rt->workspace.id[0] ? accent : text_dim }));
                 }
             }
             {
@@ -11400,7 +11829,8 @@ static bool selftest_window(void) {
         app->control_open = CTRL_AGENTS | CTRL_SKILLS | CTRL_INHERITED;
         app->control_key_cwd[0] = '\0';
         (void)layout_frame(app, &unsettled);
-        bool ctl_ok = Clay_GetElementData(CLAY_ID("ControlList")).found &&
+        bool ctl_ok = Clay_GetElementData(CLAY_ID("SidebarWorkspace")).found &&
+                      Clay_GetElementData(CLAY_ID("ControlList")).found &&
                       Clay_GetElementData(CLAY_IDI("ControlRow", 0)).found &&
                       Clay_GetElementData(CLAY_IDI("ControlRow", 6)).found &&
                       Clay_GetElementData(CLAY_IDI("ControlRow", 7)).found &&
@@ -11522,6 +11952,116 @@ static bool selftest_outline(gui_app_t *app) {
     app->outline = nullptr;
     app->outline_len = app->outline_cap = 0;
     app->rt->cwd[0] = '\0';
+    return ok;
+}
+
+static bool selftest_xray(void) {
+    fly_trace_clear();
+    fly_trace_set_capture_wire(true);
+    (void)fly_trace_turn_begin("xs1", "claude-sonnet-4-6", "hi");
+    fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_OK, "context", "ws=alpha trust=allow");
+    static const char body[] = "{\"test\":true}";
+    fly_trace_span_t ws = { .cat = FLY_TRACE_CAT_WIRE, .status = FLY_TRACE_OK, .bytes_out = sizeof(body) - 1u };
+    snprintf(ws.title, sizeof(ws.title), "anthropic");
+    snprintf(ws.detail, sizeof(ws.detail), "POST /v1/messages · HTTP 200");
+    fly_trace_span_add(&ws, body, sizeof(body) - 1u);
+    fly_trace_span_t ps = { .cat = FLY_TRACE_CAT_PERF, .status = FLY_TRACE_OK, .in_tok = 100, .out_tok = 20 };
+    snprintf(ps.title, sizeof(ps.title), "llm");
+    fly_trace_span_add(&ps, nullptr, 0);
+    fly_trace_turn_end();
+
+    fly_runtime_t rt = {};
+    fly_runtime_opts_t po = { .mode = FLY_MODE_PRINT, .db_path = ":memory:", .cwd = "/tmp", .no_tools = true, .provider = "anthropic", .model_id = "claude-sonnet-4-6" };
+    if (fly_runtime_init(&rt, &po) != FLY_OK) { fly_trace_set_capture_wire(false); fly_trace_clear(); return false; }
+
+    fly_clay_ctx_t clay;
+    gui_app_t *app = calloc(1, sizeof(*app));
+    bool ok = false;
+    if (app && fly_text_init(&app->te, 1.0f) && fly_clay_init(&clay, &app->te, 1280.0f, 800.0f, nullptr)) {
+        app->rt = &rt;
+        app->th = gui_theme_for(false, false);
+        app->win_w = 1280;
+        app->win_h = 800;
+        app->drawer_w = 500.0f;
+        app->show_drawer = true;
+        app->drawer_mode = 7;
+        app->xray_sections = 0x07u;
+        app->xray_open_span = 1;
+        Clay_BeginLayout();
+        gui_draw_drawer_panel(app, &app->th, 740.0f);
+        (void)Clay_EndLayout();
+        ok = Clay_GetElementData(CLAY_ID("XrayModeBtn")).found &&
+             Clay_GetElementData(CLAY_IDI("XraySec", 0)).found &&
+             Clay_GetElementData(CLAY_IDI("XraySec", 1)).found &&
+             Clay_GetElementData(CLAY_IDI("XraySec", 2)).found;
+        fly_clay_destroy(&clay);
+        fly_text_destroy(&app->te);
+    }
+    if (app) {
+        str_arena_free(&app->sarena);
+        free(app);
+    }
+    fly_runtime_destroy(&rt);
+    fly_trace_set_capture_wire(false);
+    fly_trace_clear();
+    return ok;
+}
+
+static bool selftest_workspaces(void) {
+    fly_runtime_t rt = {};
+    fly_runtime_opts_t po = { .mode = FLY_MODE_PRINT, .db_path = ":memory:", .cwd = "/tmp", .no_tools = true, .provider = "openai-completions", .model_id = "base" };
+    if (fly_runtime_init(&rt, &po) != FLY_OK) return false;
+    bool ok = true;
+
+    fly_workspace_record_t ws = {};
+    ok = ok && fly_store_workspace_create(rt.store, "alpha", "/tmp/ws-test-proj", &ws) == FLY_OK;
+    snprintf(ws.model_provider, sizeof(ws.model_provider), "anthropic");
+    snprintf(ws.model_id, sizeof(ws.model_id), "claude-sonnet-4-6");
+    snprintf(ws.thinking_level, sizeof(ws.thinking_level), "medium");
+    snprintf(ws.tool_mode, sizeof(ws.tool_mode), "ask");
+    ok = ok && fly_store_workspace_update(rt.store, &ws) == FLY_OK;
+    rt.workspace = ws;
+
+    /* Trust key uses canonical workspace root_path; memory scope uses ws:<id>. */
+    char mscope[96];
+    ok = ok && strcmp(fly_runtime_trust_key(&rt), "/tmp/ws-test-proj") == 0;
+    ok = ok && strncmp(fly_runtime_memory_scope(&rt, mscope, sizeof(mscope)), "ws:", 3) == 0 &&
+         strcmp(mscope + 3, ws.id) == 0;
+
+    /* New session inherits workspace_id and defaults. */
+    ok = ok && fly_runtime_new_session(&rt, "ws-s-init", nullptr) == FLY_OK;
+    ok = ok && strcmp(rt.session.workspace_id, ws.id) == 0 &&
+         strcmp(rt.provider_buf, "anthropic") == 0 &&
+         strcmp(rt.model_buf, "claude-sonnet-4-6") == 0 &&
+         rt.tool_mode == 1 &&
+         strcmp(rt.session.thinking_level, "medium") == 0;
+
+    /* Palette ws: filter and session meta display [alpha]. */
+    gui_app_t *app = calloc(1, sizeof(*app));
+    if (!app) { fly_runtime_destroy(&rt); return false; }
+    app->rt = &rt;
+    refresh_sessions(app);
+    snprintf(app->palette_buf, sizeof(app->palette_buf), "ws: alp");
+    palette_item_t *items = calloc(FLY_PALETTE_MAX, sizeof(*items));
+    char expect_cmd[96];
+    snprintf(expect_cmd, sizeof(expect_cmd), "@ws:%s", ws.id);
+    ok = ok && items && collect_palette_items(app, items, FLY_PALETTE_MAX) == 1 &&
+         strcmp(items[0].cmd, expect_cmd) == 0 && strcmp(items[0].hint, "active") == 0 &&
+         strstr(items[0].sub, "ws-test-proj") != nullptr;
+    char meta[128] = "";
+    format_session_meta_ws(app, &rt.session, meta, sizeof(meta));
+    ok = ok && strstr(meta, "[alpha]") != nullptr && strstr(meta, "/tmp") != nullptr;
+
+    /* Deleting workspace detaches session back to Independent (ON DELETE SET NULL). */
+    ok = ok && fly_store_workspace_delete(rt.store, ws.id) == FLY_OK;
+    fly_session_record_t after = {};
+    ok = ok && fly_store_session_get(rt.store, "ws-s-init", &after) == FLY_OK && after.workspace_id[0] == '\0';
+
+    free(items);
+    free(app->sessions);
+    free(app->workspaces);
+    free(app);
+    fly_runtime_destroy(&rt);
     return ok;
 }
 
@@ -11690,12 +12230,18 @@ static bool selftest_flow(void) {
     snprintf(fe.session_id, sizeof(fe.session_id), "s-text");
     ok = ok && fly_store_session_create(rt.store, "/r", "s-text", nullptr, &fs) == FLY_OK && fly_store_entry_append(rt.store, &fe) == FLY_OK;
     fly_entry_record_free(&fe);
+    app->sessions = nullptr;
+    app->session_count = 0;
+    refresh_sessions(app);
     snprintf(app->palette_buf, sizeof(app->palette_buf), "session: zeb");
     run_fts_search(app);
     palette_item_t *found = calloc(FLY_PALETTE_MAX, sizeof(*found));
-    ok = ok && found && collect_palette_items(app, found, FLY_PALETTE_MAX) == 1 && strcmp(found[0].cmd, "@sess:s-text") == 0;
+    ok = ok && found && collect_palette_items(app, found, FLY_PALETTE_MAX) == 1 && strcmp(found[0].cmd, "@sess:s-text") == 0 &&
+         isdigit((unsigned char)found[0].sub[0]) && strstr(found[0].sub, " · /r") != nullptr;
     free(found);
     free(app->fts_hits);
+    free(app->sessions);
+    free(app->workspaces);
     fly_store_close(rt.store);
 
     history_free(&app->history);
@@ -12271,6 +12817,10 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                 app.last_log_seq = fly_log_seq();
                 dirty = true;
             }
+            if (app.show_drawer && app.drawer_mode == 7 && fly_trace_seq() != app.last_xray_seq) {
+                app.last_xray_seq = fly_trace_seq();
+                dirty = true;
+            }
             if (app.window_focused && SDL_GetTicks() - app.caret_last_ms >= 530) {
                 app.caret_visible = !app.caret_visible;
                 app.caret_last_ms = SDL_GetTicks();
@@ -12745,6 +13295,66 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         }
                         dirty = true;
                         break;
+                    } else if (app.show_drawer && app.drawer_mode == 7 &&
+                               Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ArtifactDrawer")))) {
+                        if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("XrayCloseBtn")))) {
+                            app.show_drawer = false;
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("XrayModeBtn")))) {
+                            bool next = !fly_trace_capture_wire();
+                            fly_trace_set_capture_wire(next);
+                            snprintf(app.status_msg, sizeof(app.status_msg),
+                                     next ? "X-ray: Full wire capture on (redacted)" : "X-ray: Metadata only");
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("XrayPrevBtn")))) {
+                            size_t tc = fly_trace_turn_count();
+                            if (tc > 0 && app.xray_turn_idx + 1u < tc) { app.xray_turn_idx++; app.xray_open_span = -1; }
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("XrayNextBtn")))) {
+                            if (app.xray_turn_idx > 0) { app.xray_turn_idx--; app.xray_open_span = -1; }
+                        } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("XrayCopyBtn")))) {
+                            fly_trace_turn_t *tr = calloc(1, sizeof(*tr));
+                            if (tr && fly_trace_snapshot_turn(app.xray_turn_idx, tr)) {
+                                fly_buf_t xb;
+                                fly_buf_init(&xb);
+                                (void)fly_buf_append_fmt(&xb, "Turn #%llu (%s)\n", (unsigned long long)tr->seq, tr->model);
+                                for (size_t i = 0; i < tr->span_count; i++) {
+                                    const fly_trace_span_t *sp = &tr->spans[i];
+                                    (void)fly_buf_append_fmt(&xb, "[%s] %s: %s\n",
+                                                             sp->cat == FLY_TRACE_CAT_DECISION ? "DECISION"
+                                                             : sp->cat == FLY_TRACE_CAT_WIRE ? "WIRE" : "PERF",
+                                                             sp->title, sp->detail);
+                                    if (sp->payload) (void)fly_buf_append_fmt(&xb, "%s\n", sp->payload);
+                                }
+                                if (xb.data) SDL_SetClipboardText(xb.data);
+                                fly_buf_free(&xb);
+                                snprintf(app.status_msg, sizeof(app.status_msg), "Copied X-ray trace");
+                            }
+                            fly_trace_turn_free(tr);
+                            free(tr);
+                        } else {
+                            bool hit = false;
+                            if (!app.xray_sections) app.xray_sections = 0x01u;
+                            for (int sec = 0; sec < 3; sec++) {
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("XraySec"), (uint32_t)sec))) {
+                                    app.xray_sections ^= (uint8_t)(1u << sec);
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                            if (!hit) {
+                                size_t nsp = 0;
+                                fly_trace_turn_t *tr = calloc(1, sizeof(*tr));
+                                if (tr && fly_trace_snapshot_turn(app.xray_turn_idx, tr)) nsp = tr->span_count;
+                                fly_trace_turn_free(tr);
+                                free(tr);
+                                for (size_t i = 0; i < nsp; i++) {
+                                    if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("XraySpan"), (uint32_t)i))) {
+                                        app.xray_open_span = (app.xray_open_span == (int)i) ? -1 : (int)i;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        dirty = true;
+                        break;
                     } else if (app.show_drawer && app.drawer_mode == 5 &&
                                Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ArtifactDrawer")))) {
                         if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("CtxCloseBtn")))) {
@@ -13014,6 +13624,9 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 break;
                             }
                         }
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarWorkspace")))) {
+                        if (app.workspace_count > 0) palette_open(&app, "ws: ");
+                        else submit_prompt(&app, "/cwd");
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarTabOutline")))) {
                         app.sidebar_tab = 0;
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarTabControl")))) {
@@ -13060,7 +13673,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         app.edit_fork_text[0] = '\0';
                         snprintf(app.status_msg, sizeof(app.status_msg), "Branch-edit cancelled");
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("FooterCwd")))) {
-                        submit_prompt(&app, "/cwd");
+                        if (app.workspace_count > 0) palette_open(&app, "ws: ");
+                        else submit_prompt(&app, "/cwd");
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("FooterGit")))) {
                         if (app.show_drawer && app.drawer_mode == 2) {
                             app.show_drawer = false;
@@ -13556,6 +14170,17 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                         (void)prompt_queue_push(&app, blk->text);
                                         snprintf(app.status_msg, sizeof(app.status_msg), "Queued regen (%zu)", app.prompt_queue_len);
                                     }
+                                    block_ui_hit = true;
+                                    continue;
+                                }
+                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("XrayUserBtn"), blk->id))) {
+                                    app.show_drawer = true;
+                                    app.drawer_mode = 7;
+                                    if (app.drawer_w < 480.0f) app.drawer_w = 480.0f;
+                                    if (!app.xray_sections) app.xray_sections = 0x01u;
+                                    app.xray_turn_idx = 0;
+                                    app.xray_open_span = -1;
+                                    app.last_xray_seq = fly_trace_seq();
                                     block_ui_hit = true;
                                     continue;
                                 }
@@ -14228,6 +14853,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     clear_pending_imgs(&app);
     free(app.sel_lines);
     free(app.sessions);
+    free(app.workspaces);
     free(app.fts_hits);
     free(app.outline);
     fly_favorite_record_array_free(app.favorites, app.favorite_count);

@@ -2,6 +2,7 @@
 
 #include "fly/auth.h"
 #include "fly/log.h"
+#include "fly/trace.h"
 #include "fly/prompt.h"
 #include "fly/http.h"
 #include "fly/runtime.h"
@@ -259,6 +260,8 @@ static fly_status_t rt_before_tool_call(
         char gr_reason[256] = { 0 };
         if (!fly_guardrails_check_tool(&rt->config, tc->name, aj, gr_reason, sizeof(gr_reason))) {
             FLY_LOGW("guard", "blocked %s: %s", tc->name, gr_reason[0] ? gr_reason : "rule");
+            fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_BLOCKED, "guardrails",
+                                  "%s blocked: %s", tc->name, gr_reason[0] ? gr_reason : "rule");
             out->block = true;
             out->reason = fly_heap_strdup(gr_reason[0] ? gr_reason : "Blocked by [guardrails].");
             return FLY_OK;
@@ -266,30 +269,51 @@ static fly_status_t rt_before_tool_call(
         char why[160] = "";
         if (rt->tool_mode == 2 && is_mutating_tool(tc->name)) {
             if (!config_allows(rt, tc->name, args, why, sizeof(why))) {
+                fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_BLOCKED, "readonly",
+                                      "%s blocked (readonly mode)", tc->name);
                 out->block = true;
                 out->reason = fly_heap_strdup("Blocked by readonly mode (switch via /mode auto|ask).");
                 return FLY_OK;
             }
             out->sandbox = wants_sandbox(rt, tc->name);
+            fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_OK, "readonly",
+                                  "%s allowed (%s%s)", tc->name, why, out->sandbox ? ", sandbox" : "");
             tell_why(rt, tc->id, why, out->sandbox);
         }
         if (rt->tool_mode == 0 && wants_sandbox(rt, tc->name)) {
             out->sandbox = true;
+            fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_OK, "sandbox",
+                                  "%s confined (auto mode, sandbox_auto=true)", tc->name);
             tell_why(rt, tc->id, "auto mode", true);
         }
         if (rt->tool_mode == 1 && !is_quiet_tool(tc->name)) {
             if (allowed_unasked(rt, tc->name, args, why, sizeof(why))) {
                 FLY_LOGI("guard", "ran %s without asking: %s", tc->name, why);
                 out->sandbox = wants_sandbox(rt, tc->name);
+                fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_OK, "allow",
+                                      "%s unasked (%s%s)", tc->name, why, out->sandbox ? ", sandbox" : "");
                 tell_why(rt, tc->id, why, out->sandbox);
             } else {
                 if (rt->approve_tool_fn == nullptr) {
+                    fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_BLOCKED, "approval",
+                                          "%s blocked (no approval UI in ask mode)", tc->name);
                     out->block = true;
                     out->reason = fly_heap_strdup("Blocked: tool_mode is \"ask\" but nothing here can show an approval prompt "
                                                   "(use tool_allow, or tool_mode = \"auto\").");
                     return FLY_OK;
                 }
-                if (!ask_user(rt, tc, aj, args)) {
+                uint64_t wait_t0 = fly_trace_now_us();
+                bool approved = ask_user(rt, tc, aj, args);
+                fly_trace_span_t as = {
+                    .start_us = wait_t0,
+                    .end_us = fly_trace_now_us(),
+                    .cat = FLY_TRACE_CAT_DECISION,
+                    .status = approved ? FLY_TRACE_OK : FLY_TRACE_BLOCKED,
+                };
+                snprintf(as.title, sizeof(as.title), "approval");
+                snprintf(as.detail, sizeof(as.detail), "%s %s by user", tc->name, approved ? "approved" : "denied");
+                fly_trace_span_add(&as, nullptr, 0);
+                if (!approved) {
                     out->block = true;
                     out->reason = fly_heap_strdup("Denied by user.");
                     return FLY_OK;
@@ -352,6 +376,8 @@ static fly_status_t rt_after_tool_call(
                     out->content = blk;
                     out->content_len = 1;
                     FLY_LOGI("lsp", "attached post-%s diagnostics for %s", tc->name, abs_path);
+                    fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_WARN, "lsp",
+                                          "diagnostics attached after %s %s", tc->name, abs_path);
                 } else {
                     fly_buf_free(&b);
                 }
@@ -455,17 +481,57 @@ static void rt_persist_message(fly_runtime_t *rt, const fly_message_t *msg) {
             if (fly_checkpoint_capture(rt->cwd, tree_sha) == FLY_OK && tree_sha[0]) {
                 (void)fly_store_checkpoint_set(rt->store, rt->session.id, e.id, rt->cwd, tree_sha);
                 FLY_LOGI("ckpt", "captured %.10s for turn %.12s", tree_sha, e.id);
+                fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_OK, "checkpoint",
+                                      "shadow-git %.10s captured for rewind", tree_sha);
             }
         }
     }
     fly_entry_record_free(&e);
 }
 
+static void rt_trace_redact(char *buf, size_t len) {
+    (void)fly_guardrails_redact_secrets(buf, len);
+}
+
 static void rt_event_listener(const fly_agent_event_t *ev, void *ctx) {
     fly_runtime_t *rt = (fly_runtime_t *)ctx;
+    if (ev->kind == FLY_AGENT_EV_START) {
+        char mscope[96], trust_dec[16] = "unset";
+        const char *ms = fly_runtime_memory_scope(rt, mscope, sizeof(mscope));
+        if (rt->store) (void)fly_store_trust_get(rt->store, fly_runtime_trust_key(rt), trust_dec);
+        (void)fly_trace_turn_begin(rt->session.id, rt->model_buf, "");
+        fly_trace_span_simple(FLY_TRACE_CAT_DECISION, strcmp(trust_dec, "deny") == 0 ? FLY_TRACE_BLOCKED : FLY_TRACE_OK,
+                              "context", "ws=%s trust=%s mode=%s mem=%s docs=%zu",
+                              rt->workspace.id[0] ? rt->workspace.name : "independent",
+                              trust_dec,
+                              rt->tool_mode == 1 ? "ask" : rt->tool_mode == 2 ? "readonly" : "auto",
+                              strncmp(ms, "ws:", 3) == 0 ? "workspace" : strcmp(ms, "global") == 0 ? "global" : "folder",
+                              rt->project_doc_count);
+    } else if (ev->kind == FLY_AGENT_EV_MESSAGE_UPDATE) {
+        fly_trace_turn_mark_ttft();
+    } else if (ev->kind == FLY_AGENT_EV_END) {
+        fly_trace_turn_end();
+    }
     if (ev->kind == FLY_AGENT_EV_MESSAGE_END && ev->message != nullptr) {
         rt_persist_message(rt, ev->message);
         if (ev->message->role == FLY_ROLE_ASSISTANT) {
+            fly_trace_span_t ps = {
+                .in_tok = ev->message->usage.input,
+                .out_tok = ev->message->usage.output,
+                .cache_read = ev->message->usage.cache_read,
+                .cache_write = ev->message->usage.cache_write,
+                .cat = FLY_TRACE_CAT_PERF,
+                .status = ev->message->stop_reason == FLY_STOP_ERROR ? FLY_TRACE_BLOCKED : FLY_TRACE_OK,
+            };
+            snprintf(ps.title, sizeof(ps.title), "llm");
+            snprintf(ps.detail, sizeof(ps.detail), "%s · in=%llu cr=%llu cw=%llu out=%llu",
+                     ev->message->stop_reason == FLY_STOP_TOOL_USE ? "tool_use"
+                     : ev->message->stop_reason == FLY_STOP_LENGTH ? "max_tokens"
+                     : ev->message->stop_reason == FLY_STOP_ERROR ? "error"
+                     : ev->message->stop_reason == FLY_STOP_ABORTED ? "aborted" : "stop",
+                     (unsigned long long)ps.in_tok, (unsigned long long)ps.cache_read,
+                     (unsigned long long)ps.cache_write, (unsigned long long)ps.out_tok);
+            fly_trace_span_add(&ps, nullptr, 0);
             rt->session_usage.input       += ev->message->usage.input;
             rt->session_usage.output      += ev->message->usage.output;
             rt->session_usage.cache_read  += ev->message->usage.cache_read;
@@ -703,7 +769,8 @@ static fly_status_t tool_memory_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_re
         memcpy(action, ja->as.string.ptr, n);
         action[n] = '\0';
     }
-    const char *scope = rt->cwd[0] ? rt->cwd : "global";
+    char mscope_buf[96];
+    const char *scope = fly_runtime_memory_scope(rt, mscope_buf, sizeof(mscope_buf));
     if (js && js->kind == FLY_JSON_STRING && js->as.string.len == 6 &&
         memcmp(js->as.string.ptr, "global", 6) == 0) {
         scope = "global";
@@ -1109,6 +1176,9 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
         st = fly_store_session_create(rt->store, rt->cwd, opts->session_id, opts->fork_from_id, &rt->session);
         if (st != FLY_OK) return st;
     }
+    if (rt->session.workspace_id[0] != '\0') {
+        (void)fly_store_workspace_get(rt->store, rt->session.workspace_id, &rt->workspace);
+    }
     if (opts->session_name != nullptr && opts->session_name[0] != '\0') {
         (void)fly_store_session_set_name(rt->store, rt->session.id, opts->session_name);
         snprintf(rt->session.name, sizeof(rt->session.name), "%s", opts->session_name);
@@ -1151,6 +1221,10 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
     };
     st = fly_agent_init(&rt->agent, &acfg);
     if (st != FLY_OK) return st;
+    fly_trace_set_redactor(rt_trace_redact);
+    if (strcmp(fly_toml_get_str(&rt->config, "xray", "meta"), "full") == 0) {
+        fly_trace_set_capture_wire(true);
+    }
     fly_agent_subscribe(&rt->agent, rt_event_listener, rt);
     fly_runtime_rebuild_system_prompt(rt);
     if (rt->session.leaf_id[0] != '\0') {
@@ -1164,8 +1238,9 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
 
     /* Enforce SQLite project_trust before spawning stdio_tools / MCP servers. */
     char trust_dec[16] = "";
-    bool project_denied = (rt->store != nullptr && rt->cwd[0] != '\0' &&
-                           fly_store_trust_get(rt->store, rt->cwd, trust_dec) == FLY_OK &&
+    const char *tkey = fly_runtime_trust_key(rt);
+    bool project_denied = (rt->store != nullptr && tkey[0] != '\0' &&
+                           fly_store_trust_get(rt->store, tkey, trust_dec) == FLY_OK &&
                            strcmp(trust_dec, "deny") == 0);
 
     /* Load configured MCP server commands regardless of trust so /config preserves them. */
@@ -1615,8 +1690,9 @@ fly_status_t fly_runtime_mcp_reload(fly_runtime_t *rt, size_t *out_connected) {
     rt->mcp_servers_len = 0;
 
     char trust_dec[16] = "";
-    bool project_denied = (rt->store != nullptr && rt->cwd[0] != '\0' &&
-                           fly_store_trust_get(rt->store, rt->cwd, trust_dec) == FLY_OK &&
+    const char *tkey = fly_runtime_trust_key(rt);
+    bool project_denied = (rt->store != nullptr && tkey[0] != '\0' &&
+                           fly_store_trust_get(rt->store, tkey, trust_dec) == FLY_OK &&
                            strcmp(trust_dec, "deny") == 0);
     if (project_denied || rt->opts.api == nullptr) {
         return project_denied ? FLY_ERR_ABORTED : FLY_OK;
@@ -1748,8 +1824,9 @@ void fly_runtime_rebuild_system_prompt(fly_runtime_t *rt) {
     /* Walk upward from cwd (stopping at $HOME or /) and collect AGENTS.md / CLAUDE.md root-first. */
     rt->project_doc_count = 0;
     char trust_dec[16] = "";
-    bool project_denied = (rt->store != nullptr && real_cwd &&
-                           fly_store_trust_get(rt->store, rt->cwd, trust_dec) == FLY_OK &&
+    const char *tkey = fly_runtime_trust_key(rt);
+    bool project_denied = (rt->store != nullptr && tkey[0] != '\0' &&
+                           fly_store_trust_get(rt->store, tkey, trust_dec) == FLY_OK &&
                            strcmp(trust_dec, "deny") == 0);
     if (real_cwd && !project_denied) {
         const char *home = getenv("HOME");
@@ -1818,7 +1895,8 @@ void fly_runtime_rebuild_system_prompt(fly_runtime_t *rt) {
     if (rt->store != nullptr) {
         fly_memory_record_t *mlist = nullptr;
         size_t mcnt = 0;
-        const char *mscope = real_cwd ? rt->cwd : "global";
+        char mscope_buf[96];
+        const char *mscope = fly_runtime_memory_scope(rt, mscope_buf, sizeof(mscope_buf));
         if (fly_store_memory_list(rt->store, mscope, 12, &mlist, &mcnt) == FLY_OK && mcnt > 0) {
             (void)fly_buf_append_cstr(&out, "\n\n<memory>\n");
             size_t mbytes = 0;
@@ -2006,14 +2084,67 @@ fly_status_t fly_runtime_replay_session(fly_runtime_t *rt) {
     return st;
 }
 
+const char *fly_runtime_trust_key(const fly_runtime_t *rt) {
+    if (rt == nullptr) return "";
+    if (rt->workspace.id[0] != '\0' && rt->workspace.root_path[0] != '\0') return rt->workspace.root_path;
+    return rt->cwd;
+}
+
+const char *fly_runtime_memory_scope(const fly_runtime_t *rt, char *out, size_t cap) {
+    if (out == nullptr || cap == 0) return "global";
+    if (rt != nullptr && rt->workspace.id[0] != '\0') {
+        snprintf(out, cap, "ws:%s", rt->workspace.id);
+        return out;
+    }
+    if (rt != nullptr && rt->cwd[0] != '\0' && strcmp(rt->cwd, "/") != 0) {
+        snprintf(out, cap, "%s", rt->cwd);
+        return out;
+    }
+    snprintf(out, cap, "global");
+    return out;
+}
+
+void fly_runtime_apply_workspace_defaults(fly_runtime_t *rt, const fly_workspace_record_t *ws) {
+    if (rt == nullptr || ws == nullptr) return;
+    if (ws->model_provider[0] != '\0' || ws->model_id[0] != '\0') {
+        if (ws->model_provider[0] != '\0') snprintf(rt->provider_buf, sizeof(rt->provider_buf), "%s", ws->model_provider);
+        if (ws->model_id[0] != '\0') snprintf(rt->model_buf, sizeof(rt->model_buf), "%s", ws->model_id);
+        const char *api = nullptr;
+        rt->agent.config.stream_fn = select_stream_fn(rt->provider_buf, &api);
+        rt->agent.config.model.provider = rt->provider_buf;
+        rt->agent.config.model.id = rt->model_buf;
+        rt->agent.config.model.name = rt->model_buf;
+        rt->agent.config.model.api = api;
+    }
+    if (ws->thinking_level[0] != '\0') {
+        rt->agent.config.thinking_level = parse_thinking(ws->thinking_level);
+    }
+    if (ws->tool_mode[0] != '\0') {
+        if (strcmp(ws->tool_mode, "ask") == 0) rt->tool_mode = 1;
+        else if (strcmp(ws->tool_mode, "readonly") == 0) rt->tool_mode = 2;
+        else if (strcmp(ws->tool_mode, "auto") == 0) rt->tool_mode = 0;
+    }
+}
+
 fly_status_t fly_runtime_new_session(fly_runtime_t *rt, const char *custom_id, const char *parent_id) {
     fly_session_record_t next = {};
+    if (rt->workspace.id[0] != '\0') {
+        fly_runtime_apply_workspace_defaults(rt, &rt->workspace);
+    }
     fly_status_t st = fly_store_session_create(rt->store, rt->cwd, custom_id, parent_id, &next);
     if (st != FLY_OK) return st;
+    if (rt->workspace.id[0] != '\0') {
+        (void)fly_store_session_set_workspace(rt->store, next.id, rt->workspace.id);
+        snprintf(next.workspace_id, sizeof(next.workspace_id), "%s", rt->workspace.id);
+    }
     if (rt->provider_buf[0] || rt->model_buf[0]) {
         (void)fly_store_session_set_model(rt->store, next.id, rt->provider_buf, rt->model_buf);
         snprintf(next.model_provider, sizeof(next.model_provider), "%s", rt->provider_buf);
         snprintf(next.model_id, sizeof(next.model_id), "%s", rt->model_buf);
+    }
+    if (rt->workspace.id[0] != '\0' && rt->workspace.thinking_level[0] != '\0') {
+        (void)fly_store_session_set_thinking(rt->store, next.id, rt->workspace.thinking_level);
+        snprintf(next.thinking_level, sizeof(next.thinking_level), "%s", rt->workspace.thinking_level);
     }
     rt->session = next;
     rt->last_entry_id[0] = '\0';
@@ -2030,6 +2161,17 @@ fly_status_t fly_runtime_switch_session(fly_runtime_t *rt, const char *session_i
     fly_status_t st = fly_store_session_get(rt->store, session_id, &target);
     if (st != FLY_OK) return st;
     rt->session = target;
+    memset(&rt->workspace, 0, sizeof(rt->workspace));
+    if (target.workspace_id[0] != '\0') {
+        if (fly_store_workspace_get(rt->store, target.workspace_id, &rt->workspace) == FLY_OK) {
+            (void)fly_store_workspace_touch(rt->store, rt->workspace.id);
+            if (rt->workspace.tool_mode[0] != '\0') {
+                if (strcmp(rt->workspace.tool_mode, "ask") == 0) rt->tool_mode = 1;
+                else if (strcmp(rt->workspace.tool_mode, "readonly") == 0) rt->tool_mode = 2;
+                else if (strcmp(rt->workspace.tool_mode, "auto") == 0) rt->tool_mode = 0;
+            }
+        }
+    }
     snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", target.leaf_id);
     if (target.cwd[0] != '\0' && strcmp(target.cwd, "/") != 0) {
         struct stat dst;
@@ -2039,20 +2181,22 @@ fly_status_t fly_runtime_switch_session(fly_runtime_t *rt, const char *session_i
         }
     }
     /* Restore session-pinned model/provider (matching saved profile for base_url & key if present). */
-    if (target.model_provider[0] != '\0' || target.model_id[0] != '\0') {
+    const char *want_prov = target.model_provider[0] ? target.model_provider : rt->workspace.model_provider;
+    const char *want_mod  = target.model_id[0] ? target.model_id : rt->workspace.model_id;
+    if (want_prov[0] != '\0' || want_mod[0] != '\0') {
         bool matched_prof = false;
         for (size_t pi = 0; pi < rt->profile_count; pi++) {
             const fly_provider_profile_t *pp = &rt->profiles[pi];
-            if (target.model_provider[0] && target.model_id[0] &&
-                strcmp(pp->api, target.model_provider) == 0 && strcmp(pp->model, target.model_id) == 0) {
+            if (want_prov[0] && want_mod[0] &&
+                strcmp(pp->api, want_prov) == 0 && strcmp(pp->model, want_mod) == 0) {
                 (void)fly_runtime_profile_use(rt, pp->name);
                 matched_prof = true;
                 break;
             }
         }
         if (!matched_prof) {
-            if (target.model_provider[0]) snprintf(rt->provider_buf, sizeof(rt->provider_buf), "%s", target.model_provider);
-            if (target.model_id[0]) snprintf(rt->model_buf, sizeof(rt->model_buf), "%s", target.model_id);
+            if (want_prov[0]) snprintf(rt->provider_buf, sizeof(rt->provider_buf), "%s", want_prov);
+            if (want_mod[0]) snprintf(rt->model_buf, sizeof(rt->model_buf), "%s", want_mod);
             const char *api = nullptr;
             rt->agent.config.stream_fn = select_stream_fn(rt->provider_buf, &api);
             rt->agent.config.model.provider = rt->provider_buf;
@@ -2061,8 +2205,9 @@ fly_status_t fly_runtime_switch_session(fly_runtime_t *rt, const char *session_i
             rt->agent.config.model.api = api;
         }
     }
-    if (target.thinking_level[0] != '\0') {
-        rt->agent.config.thinking_level = parse_thinking(target.thinking_level);
+    const char *want_think = target.thinking_level[0] ? target.thinking_level : rt->workspace.thinking_level;
+    if (want_think[0] != '\0') {
+        rt->agent.config.thinking_level = parse_thinking(want_think);
     }
     fly_agent_reset(&rt->agent);
     rt->agent.config.session_id = rt->session.id;
@@ -2098,6 +2243,10 @@ fly_status_t fly_runtime_fork_session(
     else snprintf(child_name, sizeof(child_name), "Fork of %.12s", parent_id);
     (void)fly_store_session_set_name(rt->store, child.id, child_name);
     snprintf(child.name, sizeof(child.name), "%s", child_name);
+    if (rt->workspace.id[0] != '\0') {
+        (void)fly_store_session_set_workspace(rt->store, child.id, rt->workspace.id);
+        snprintf(child.workspace_id, sizeof(child.workspace_id), "%s", rt->workspace.id);
+    }
 
     char prev_id[64] = { 0 };
     size_t copied = 0;
