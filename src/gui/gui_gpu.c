@@ -31,9 +31,9 @@ static void record_cmd(fly_gpu_t *g, fly_draw_kind_t kind, uint32_t offset, uint
     g->cmds[g->cmd_count++] = (fly_draw_cmd_t){ .kind = kind, .offset = offset, .count = count };
 }
 
+#if defined(__APPLE__)
 static SDL_GPUShader *compile_msl_shader(SDL_GPUDevice *dev, const char *src, SDL_GPUShaderStage stage,
                                          uint32_t num_samplers, uint32_t num_ubufs) {
-#if defined(__APPLE__)
     SDL_GPUShaderCreateInfo info = {
         .code = (const Uint8 *)src,
         .code_size = strlen(src),
@@ -44,11 +44,8 @@ static SDL_GPUShader *compile_msl_shader(SDL_GPUDevice *dev, const char *src, SD
         .num_uniform_buffers = num_ubufs,
     };
     return SDL_CreateGPUShader(dev, &info);
-#else
-    (void)dev; (void)src; (void)stage; (void)num_samplers; (void)num_ubufs;
-    return nullptr;
-#endif
 }
+#endif
 
 static SDL_GPUColorTargetBlendState alpha_blend_state(void) {
     return (SDL_GPUColorTargetBlendState){
