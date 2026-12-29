@@ -1581,6 +1581,9 @@ static void toggle_full_output(gui_app_t *app, fly_ui_block_t *blk) {
     blk->other_cap = c;
     blk->output_full = !blk->output_full;
     app->sel_active = false; /* its positions belong to the other text */
+    if (app->copy_flash_kind == COPY_FLASH_SEL && app->copy_flash_id == blk->id) {
+        app->copy_flash_kind = COPY_FLASH_NONE;
+    }
 }
 
 static const char *tool_result_text(const fly_tool_result_t *r) {
@@ -3150,6 +3153,7 @@ static void clear_blocks_with_textures(gui_app_t *app) {
     }
     app->pinned_block_id = 0;
     app->selected_block_id = 0;
+    app->copy_flash_kind = COPY_FLASH_NONE;
     app->stream_clear_at = 0;
     fly_blocks_clear(&app->blocks);
 }
@@ -7532,35 +7536,45 @@ static void draw_caret_overlay(gui_app_t *app) {
                      (fly_rgba_t){ 0, 0, 0, 0 }, 0, 0, 0, 0);
 }
 
-static void draw_selection_overlay(gui_app_t *app) {
+#define FLY_COPY_FLASH_MS         450u
+#define FLY_COPY_FLASH_REDUCED_MS 250u
+
+static void copy_flash_start(gui_app_t *app, copy_flash_kind_t kind, uint32_t id, size_t b0, size_t b1) {
+    if (!app || kind == COPY_FLASH_NONE) return;
+    bool reduced = (app->rt != nullptr) && fly_toml_get_bool(&app->rt->config, "reduced_motion", false);
+    uint64_t dur = reduced ? FLY_COPY_FLASH_REDUCED_MS : FLY_COPY_FLASH_MS;
+    app->copy_flash_kind = kind;
+    app->copy_flash_id = id;
+    app->copy_flash_b0 = b0;
+    app->copy_flash_b1 = b1;
+    app->copy_flash_dur_ms = dur;
+    app->copy_flash_until_ms = fly_monotonic_ms() + dur;
+}
+
+static float copy_flash_strength(const gui_app_t *app, uint64_t now_ms) {
+    if (!app || app->copy_flash_kind == COPY_FLASH_NONE || app->copy_flash_dur_ms == 0) return 0.0f;
+    if (now_ms >= app->copy_flash_until_ms) return 0.0f;
+    bool reduced = (app->rt != nullptr) && fly_toml_get_bool(&app->rt->config, "reduced_motion", false);
+    if (reduced) return 0.55f;
+    float rem = (float)(app->copy_flash_until_ms - now_ms) / (float)app->copy_flash_dur_ms;
+    if (rem > 1.0f) rem = 1.0f;
+    return rem * rem;
+}
+
+static void draw_byte_range_overlay(gui_app_t *app, uint32_t block_id, size_t s0, size_t s1,
+                                    fly_rgba_t fill, fly_rgba_t border, float bw) {
     Clay_ElementData sed = Clay_GetElementData(CLAY_ID("Stream"));
     float sy_min = sed.found ? sed.boundingBox.y : 0.0f;
     float sy_max = sed.found ? (sed.boundingBox.y + sed.boundingBox.height) : (float)app->win_h;
-
-    for (size_t i = 0; i < app->sel_line_count; i++) {
-        Clay_ElementData ed = Clay_GetElementData(CLAY_IDI("SelLn", (uint32_t)i));
-        if (ed.found) {
-            app->sel_lines[i].x = ed.boundingBox.x;
-            app->sel_lines[i].y = ed.boundingBox.y;
-            app->sel_lines[i].w = ed.boundingBox.width;
-            app->sel_lines[i].h = ed.boundingBox.height;
-        }
-    }
-
-    if (!app->sel_active || app->sel_start_byte == app->sel_end_byte) return;
-    const fly_ui_block_t *blk = fly_blocks_find(&app->blocks, app->sel_block_id);
+    const fly_ui_block_t *blk = fly_blocks_find(&app->blocks, block_id);
     if (!blk || !blk->text || blk->len == 0) return;
-
-    size_t s0 = app->sel_start_byte < app->sel_end_byte ? app->sel_start_byte : app->sel_end_byte;
-    size_t s1 = app->sel_start_byte > app->sel_end_byte ? app->sel_start_byte : app->sel_end_byte;
+    if (s0 > s1) { size_t tmp = s0; s0 = s1; s1 = tmp; }
     if (s1 > blk->len) s1 = blk->len;
-
-    fly_rgba_t hl = { 0.28f, 0.58f, 0.98f, 0.30f };
-    fly_rgba_t no = { 0, 0, 0, 0 };
+    if (s0 >= s1) return;
 
     for (size_t i = 0; i < app->sel_line_count; i++) {
         const sel_line_rec_t *r = &app->sel_lines[i];
-        if (r->block_id != app->sel_block_id || r->h <= 0.0f) continue;
+        if (r->block_id != block_id || r->h <= 0.0f) continue;
         if (r->line_end < s0 || r->line_start > s1) continue;
         if (r->line_end == s0 && r->line_start != r->line_end) continue;
         if (r->line_start == s1 && r->line_start != r->line_end) continue;
@@ -7584,9 +7598,84 @@ static void draw_selection_overlay(gui_app_t *app) {
             if (x1 - x0 < 3.0f && s0 < r->line_start && s1 > r->line_end) x1 = x0 + 6.0f;
         }
         if (x1 > x0) {
-            fly_gpu_push_box(&app->gpu, x0, ly0, x1 - x0, ly1 - ly0, 2.0f, 2.0f, 2.0f, 2.0f, hl, no, 0, 0, 0, 0);
+            fly_gpu_push_box(&app->gpu, x0, ly0, x1 - x0, ly1 - ly0, 2.0f, 2.0f, 2.0f, 2.0f, fill, border, bw, bw, bw, bw);
         }
     }
+}
+
+static void draw_selection_overlay(gui_app_t *app) {
+    for (size_t i = 0; i < app->sel_line_count; i++) {
+        Clay_ElementData ed = Clay_GetElementData(CLAY_IDI("SelLn", (uint32_t)i));
+        if (ed.found) {
+            app->sel_lines[i].x = ed.boundingBox.x;
+            app->sel_lines[i].y = ed.boundingBox.y;
+            app->sel_lines[i].w = ed.boundingBox.width;
+            app->sel_lines[i].h = ed.boundingBox.height;
+        }
+    }
+
+    if (!app->sel_active || app->sel_start_byte == app->sel_end_byte) return;
+    fly_rgba_t hl = { 0.28f, 0.58f, 0.98f, 0.30f };
+    fly_rgba_t no = { 0, 0, 0, 0 };
+    draw_byte_range_overlay(app, app->sel_block_id, app->sel_start_byte, app->sel_end_byte, hl, no, 0.0f);
+}
+
+static void draw_copy_flash_overlay(gui_app_t *app) {
+    float k = copy_flash_strength(app, fly_monotonic_ms());
+    if (k <= 0.0f) return;
+
+    Clay_Color ac = app->th.accent;
+    float ar = ac.r / 255.0f, ag = ac.g / 255.0f, ab = ac.b / 255.0f;
+    fly_rgba_t fill = { ar, ag, ab, 0.24f * k };
+    fly_rgba_t border = { ar, ag, ab, 0.72f * k };
+
+    if (app->copy_flash_kind == COPY_FLASH_SEL) {
+        draw_byte_range_overlay(app, app->copy_flash_id, app->copy_flash_b0, app->copy_flash_b1, fill, border, 1.0f);
+        return;
+    }
+
+    Clay_BoundingBox bb = { 0 };
+    bool have = false;
+    bool clip_stream = false;
+    float rad = 8.0f;
+
+    if (app->copy_flash_kind == COPY_FLASH_BLOCK) {
+        const fly_ui_block_t *blk = fly_blocks_find(&app->blocks, app->copy_flash_id);
+        if (blk && blk->lay_drawn) {
+            Clay_ElementData ed = Clay_GetElementData(CLAY_IDI("BlockCard", blk->id));
+            if (ed.found) { bb = ed.boundingBox; have = true; clip_stream = true; }
+        }
+    } else if (app->copy_flash_kind == COPY_FLASH_FAV) {
+        if (app->show_favorites && app->copy_flash_id < app->favorite_count) {
+            Clay_ElementData ed = Clay_GetElementData(CLAY_IDI("FavCard", app->copy_flash_id));
+            if (ed.found) { bb = ed.boundingBox; have = true; clip_stream = true; rad = 9.0f; }
+        }
+    } else if (app->copy_flash_kind == COPY_FLASH_DRAWER) {
+        if (app->show_drawer) {
+            Clay_ElementData ed = Clay_GetElementData(CLAY_ID("ArtifactDrawer"));
+            if (ed.found) { bb = ed.boundingBox; have = true; rad = 0.0f; }
+        }
+    } else if (app->copy_flash_kind == COPY_FLASH_COMPOSER) {
+        Clay_ElementData ed = Clay_GetElementData(CLAY_ID("ComposerBox"));
+        if (ed.found) { bb = ed.boundingBox; have = true; rad = 9.0f; }
+    }
+
+    if (!have || bb.width <= 0.0f || bb.height <= 0.0f) return;
+    float x0 = bb.x, y0 = bb.y, x1 = bb.x + bb.width, y1 = bb.y + bb.height;
+    if (clip_stream) {
+        Clay_ElementData sed = Clay_GetElementData(CLAY_ID("Stream"));
+        if (sed.found) {
+            float sx0 = sed.boundingBox.x, sy0 = sed.boundingBox.y;
+            float sx1 = sx0 + sed.boundingBox.width, sy1 = sy0 + sed.boundingBox.height;
+            if (x0 < sx0) x0 = sx0;
+            if (x1 > sx1) x1 = sx1;
+            if (y0 < sy0) y0 = sy0;
+            if (y1 > sy1) y1 = sy1;
+        }
+    }
+    if (x1 <= x0 || y1 <= y0) return;
+    float bw = 1.5f;
+    fly_gpu_push_box(&app->gpu, x0, y0, x1 - x0, y1 - y0, rad, rad, rad, rad, fill, border, bw, bw, bw, bw);
 }
 
 static void draw_links_overlay(gui_app_t *app) {
@@ -11463,6 +11552,7 @@ static bool handle_edit_key(gui_app_t *app, SDL_Keycode key, SDL_Keymod mod) {
                 if (slice) {
                     SDL_SetClipboardText(slice);
                     free(slice);
+                    if (app->focus == FOCUS_COMPOSER) copy_flash_start(app, COPY_FLASH_COMPOSER, 0, 0, 0);
                     snprintf(app->status_msg, sizeof(app->status_msg), "Copied %zu bytes", s1 - s0);
                 }
             }
@@ -11479,6 +11569,7 @@ static bool handle_edit_key(gui_app_t *app, SDL_Keycode key, SDL_Keymod mod) {
                     if (slice) {
                         SDL_SetClipboardText(slice);
                         free(slice);
+                        copy_flash_start(app, COPY_FLASH_SEL, app->sel_block_id, b0, b1);
                         snprintf(app->status_msg, sizeof(app->status_msg), "Copied %zu bytes", b1 - b0);
                     }
                 }
@@ -11487,6 +11578,7 @@ static bool handle_edit_key(gui_app_t *app, SDL_Keycode key, SDL_Keymod mod) {
         }
         if (app->focus == FOCUS_COMPOSER && app->input_len > 0) {
             SDL_SetClipboardText(app->input_buf);
+            copy_flash_start(app, COPY_FLASH_COMPOSER, 0, 0, 0);
             snprintf(app->status_msg, sizeof(app->status_msg), "Copied prompt");
             return true;
         }
@@ -11494,6 +11586,7 @@ static bool handle_edit_key(gui_app_t *app, SDL_Keycode key, SDL_Keymod mod) {
             const fly_ui_block_t *sb = fly_blocks_find(&app->blocks, app->selected_block_id);
             if (sb && sb->text && sb->len > 0) {
                 SDL_SetClipboardText(sb->text);
+                copy_flash_start(app, COPY_FLASH_BLOCK, app->selected_block_id, 0, 0);
                 snprintf(app->status_msg, sizeof(app->status_msg), "Copied block");
             }
         }
@@ -12173,6 +12266,14 @@ static bool selftest_flow(void) {
     ok = ok && app->palette_sel >= FLY_PALETTE_ROWS && app->palette_sel < app->palette_top + FLY_PALETTE_ROWS;
     free(it);
 
+    copy_flash_start(app, COPY_FLASH_BLOCK, 42, 0, 0);
+    uint64_t fnow = app->copy_flash_until_ms - app->copy_flash_dur_ms;
+    ok = ok && copy_flash_strength(app, fnow) > 0.99f &&
+         copy_flash_strength(app, fnow + app->copy_flash_dur_ms / 2u) > 0.1f &&
+         copy_flash_strength(app, fnow + app->copy_flash_dur_ms / 2u) < 0.5f &&
+         copy_flash_strength(app, app->copy_flash_until_ms) == 0.0f;
+    app->copy_flash_kind = COPY_FLASH_NONE;
+
     /* A draft survives browsing history, editing an older prompt, and an oversized paste. */
     snprintf(rt.cwd, sizeof(rt.cwd), "/here");
     history_push(&app->history, "make test", "/here", 1);
@@ -12759,6 +12860,10 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
             undo_commit(&app);
             dirty = true;
         }
+        if (app.copy_flash_kind != COPY_FLASH_NONE && fly_monotonic_ms() >= app.copy_flash_until_ms) {
+            app.copy_flash_kind = COPY_FLASH_NONE;
+            dirty = true;
+        }
         if (dirty) {
             drain_agent_events(&app);
             normalize_focus(&app);
@@ -12854,6 +12959,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                 }
             }
             draw_selection_overlay(&app);
+            draw_copy_flash_overlay(&app);
             draw_links_overlay(&app);
             draw_scrollbars_overlay(&app);
             draw_caret_overlay(&app);
@@ -12885,12 +12991,13 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
             }
             wait_ms = (int)(530 - elapsed);
         }
+        if (app.copy_flash_kind != COPY_FLASH_NONE && (wait_ms < 0 || wait_ms > 16)) wait_ms = 16;
         if ((app.is_streaming || any_quad_running(&app)) && !fly_toml_get_bool(&app.rt->config, "reduced_motion", false) && (wait_ms < 0 || wait_ms > 33)) wait_ms = 33;
         if (fly_hot_reload_supported() && (wait_ms < 0 || wait_ms > 500)) wait_ms = 500;
         if (app.undo.kind != UNDO_NONE && (wait_ms < 0 || wait_ms > 500)) wait_ms = 500;
         bool got_ev = (wait_ms >= 0) ? SDL_WaitEventTimeout(&ev, wait_ms) : SDL_WaitEvent(&ev);
         if (!got_ev) {
-            if (app.is_streaming) dirty = true;
+            if (app.is_streaming || app.copy_flash_kind != COPY_FLASH_NONE) dirty = true;
             if (app.show_drawer && app.drawer_mode == 4 && fly_log_seq() != app.last_log_seq) {
                 app.last_log_seq = fly_log_seq();
                 dirty = true;
@@ -13170,6 +13277,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                         fly_ui_block_t *cb = fly_blocks_find(&app.blocks, app.ctx_block_id);
                         if (cb && Clay_PointerOver(CLAY_ID("CtxCopy")) && cb->text) {
                             SDL_SetClipboardText(cb->text);
+                            copy_flash_start(&app, COPY_FLASH_BLOCK, cb->id, 0, 0);
                             snprintf(app.status_msg, sizeof(app.status_msg), "Copied block");
                         } else if (cb && Clay_PointerOver(CLAY_ID("CtxSaveAs"))) {
                             trigger_block_save_as(&app, cb);
@@ -13448,6 +13556,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 }
                                 if (xb.data) SDL_SetClipboardText(xb.data);
                                 fly_buf_free(&xb);
+                                copy_flash_start(&app, COPY_FLASH_DRAWER, 0, 0, 0);
                                 snprintf(app.status_msg, sizeof(app.status_msg), "Copied X-ray trace");
                             }
                             fly_trace_turn_free(tr);
@@ -13508,6 +13617,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             }
                             if (lb.data) SDL_SetClipboardText(lb.data);
                             fly_buf_free(&lb);
+                            copy_flash_start(&app, COPY_FLASH_DRAWER, 0, 0, 0);
                             snprintf(app.status_msg, sizeof(app.status_msg), "Copied logs");
                         } else {
                             for (int f = 0; f < 3; f++) {
@@ -13881,6 +13991,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("FavCopy"), (uint32_t)fi))) {
                                     if (app.favorites[fi].full_text) {
                                         SDL_SetClipboardText(app.favorites[fi].full_text);
+                                        copy_flash_start(&app, COPY_FLASH_FAV, (uint32_t)fi, 0, 0);
                                         snprintf(app.status_msg, sizeof(app.status_msg), "Copied favorite");
                                     }
                                     break;
@@ -14170,6 +14281,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             if (blk->text && blk->len > 0 &&
                                 Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("CopyBtn"), blk->id))) {
                                 SDL_SetClipboardText(blk->text);
+                                copy_flash_start(&app, COPY_FLASH_BLOCK, blk->id, 0, 0);
                                 snprintf(app.status_msg, sizeof(app.status_msg), (blk->kind == FLY_BLK_SVG) ? "Copied raw SVG!" : "Copied!");
                                 block_ui_hit = true;
                                 continue;

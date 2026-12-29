@@ -222,6 +222,15 @@ typedef enum : uint8_t {
     UNDO_HUNK_REVERT,
 } undo_kind_t;
 
+typedef enum : uint8_t {
+    COPY_FLASH_NONE = 0,
+    COPY_FLASH_BLOCK,
+    COPY_FLASH_SEL,
+    COPY_FLASH_FAV,
+    COPY_FLASH_DRAWER,
+    COPY_FLASH_COMPOSER,
+} copy_flash_kind_t;
+
 #define FLY_APPROVAL_W      640.0f
 #define FLY_APPROVAL_LINE_H 17.0f
 
@@ -621,6 +630,13 @@ typedef struct gui_app {
         size_t             diff_len;
         int                hunk;
     } undo;
+    /* Brief visual flash after copying a section */
+    copy_flash_kind_t      copy_flash_kind;
+    uint32_t               copy_flash_id;
+    size_t                 copy_flash_b0;
+    size_t                 copy_flash_b1;
+    uint64_t               copy_flash_until_ms;
+    uint64_t               copy_flash_dur_ms;
     int                    file_pop_sel;
     bool                   file_pop_dismissed;
     gui_find_state_t       find;
