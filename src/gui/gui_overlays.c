@@ -268,8 +268,20 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                     .zIndex = 130,
                 },
             }) {
-                char who[24] = "";
-                if (app->approval_slot >= 0) snprintf(who, sizeof(who), "Pane %d: ", app->approval_slot + 1);
+                char who[48] = "";
+                if (app->approval_slot >= 4 && app->approval_slot < 4 + FLY_BG_MAX) {
+                    const char *bsid = app->bg[app->approval_slot - 4].session_id;
+                    const char *bname = nullptr;
+                    for (size_t si = 0; si < app->session_count; si++) {
+                        if (strcmp(app->sessions[si].id, bsid) == 0 && app->sessions[si].name[0]) {
+                            bname = app->sessions[si].name;
+                            break;
+                        }
+                    }
+                    snprintf(who, sizeof(who), "%.24s: ", bname ? bname : (bsid[0] ? bsid : "Session"));
+                } else if (app->approval_slot >= 0) {
+                    snprintf(who, sizeof(who), "Pane %d: ", app->approval_slot + 1);
+                }
                 char ahdr[160];
                 if (app->approval_unconfined) snprintf(ahdr, sizeof(ahdr), "%sRun again without the sandbox?", who);
                 else if (strcmp(app->approval_tool, "bash") == 0) snprintf(ahdr, sizeof(ahdr), "%sRun this command?", who);

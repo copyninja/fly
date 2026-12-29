@@ -116,6 +116,7 @@ typedef struct ui_ev {
     bool         is_error;
     char         name[128];
     char         id[64];   /* tool call id */
+    char         sid[64];  /* session id for background single-view streaming */
     char        *text;
 } ui_ev_t;
 
@@ -563,6 +564,34 @@ typedef struct gui_app {
         bool               mu_init;
         fly_runtime_t     *live_rt;
     } qworkers[4];
+#define FLY_BG_MAX 4
+    struct {
+        struct gui_app    *app;
+        int                slot; /* 4..7 (maps into approval_ctx[slot + 1]) */
+        pthread_t          thread;
+        bool               active;
+        bool               running;
+        bool               abort_req;
+        uint8_t            tool_mode;
+        char               session_id[64];
+        char               db_path[1024];
+        char               cwd[1024];
+        char               provider[128];
+        char               model_id[256];
+        char               base_url[1024];
+        char              *api_key;
+        char              *prompt;
+        fly_image_attachment_t imgs[4];
+        size_t             img_count;
+        uint32_t           prose_blk_id;
+        uint32_t           think_blk_id;
+        uint64_t           start_ms;
+        size_t             chars;
+        fly_block_stream_t blocks; /* holds live stream while session is in background */
+        pthread_mutex_t    mu;
+        bool               mu_init;
+        fly_runtime_t     *live_rt;
+    } bg[FLY_BG_MAX];
     SDL_GPUTexture        *ui_icons[FLY_ICON_COUNT];
 
     /* Multimodal vision pending attachments (sent with next prompt) */
@@ -586,10 +615,10 @@ typedef struct gui_app {
     pthread_mutex_t        approval_mu;
     pthread_cond_t         approval_cv;
     bool                   approval_sync_init;
-    /* One request at a time across the main agent (slot -1) and panes 0-3; guarded by approval_mu. */
+    /* One request at a time across main/test (slot -1), panes (0..3), and bg sessions (4..7); guarded by approval_mu. */
     bool                   approval_busy;
     bool                   approval_closing;
-    bool                   approval_abort[5]; /* [slot + 1]: that agent was stopped */
+    bool                   approval_abort[9]; /* [slot + 1]: that agent was stopped */
     bool                   approval_decided;
     int                    approval_answer;    /* fly_approval_t */
     char                   approval_prefix[64]; /* what "always allow" can offer; see fly_approval_req_t */
@@ -600,7 +629,7 @@ typedef struct gui_app {
     char                   approval_tool[64];
     char                   approval_cwd[1024];
     char                  *approval_text;     /* full command / file content / diff */
-    approval_ctx_t         approval_ctx[5];
+    approval_ctx_t         approval_ctx[9];
     /* UI thread only */
     bool                   show_approval;
     bool                   approval_session_only; /* "always" means this session, not this project */

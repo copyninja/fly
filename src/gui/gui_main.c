@@ -119,7 +119,7 @@ static void ui_ev_queue_destroy(ui_ev_queue_t *q) {
     pthread_mutex_destroy(&q->mu);
 }
 
-static void ui_ev_push_id(ui_ev_queue_t *q, ui_ev_kind_t kind, const char *name, const char *id, const char *text, bool is_error) {
+static void ui_ev_push_id_sid(ui_ev_queue_t *q, ui_ev_kind_t kind, const char *name, const char *id, const char *sid, const char *text, bool is_error) {
     pthread_mutex_lock(&q->mu);
     if (q->count == q->cap) {
         size_t ncap = (q->cap == 0) ? 64 : q->cap * 2;
@@ -133,6 +133,7 @@ static void ui_ev_push_id(ui_ev_queue_t *q, ui_ev_kind_t kind, const char *name,
         e->is_error = is_error;
         if (name) snprintf(e->name, sizeof(e->name), "%s", name);
         if (id) snprintf(e->id, sizeof(e->id), "%s", id);
+        if (sid) snprintf(e->sid, sizeof(e->sid), "%s", sid);
         if (text) e->text = strdup(text);
     }
     pthread_mutex_unlock(&q->mu);
@@ -141,6 +142,10 @@ static void ui_ev_push_id(ui_ev_queue_t *q, ui_ev_kind_t kind, const char *name,
     memset(&sev, 0, sizeof(sev));
     sev.type = q->sdl_ev_type;
     SDL_PushEvent(&sev);
+}
+
+static void ui_ev_push_id(ui_ev_queue_t *q, ui_ev_kind_t kind, const char *name, const char *id, const char *text, bool is_error) {
+    ui_ev_push_id_sid(q, kind, name, id, nullptr, text, is_error);
 }
 
 static void ui_ev_push(ui_ev_queue_t *q, ui_ev_kind_t kind, const char *name, const char *text, bool is_error) {
@@ -1352,7 +1357,91 @@ static bool stop_pane(gui_app_t *app, int s) {
     return true;
 }
 
+static int bg_find_slot_by_sid(const gui_app_t *app, const char *sid) {
+    if (!app || !sid || !sid[0]) return -1;
+    for (int i = 0; i < FLY_BG_MAX; i++) {
+        if (app->bg[i].running && strcmp(app->bg[i].session_id, sid) == 0) return i;
+    }
+    return -1;
+}
+
+static bool any_bg_running(const gui_app_t *app) {
+    if (!app) return false;
+    for (int i = 0; i < FLY_BG_MAX; i++) if (app->bg[i].running) return true;
+    return false;
+}
+
+static void bg_detach_current(gui_app_t *app) {
+    if (!app || !app->rt) return;
+    int s = bg_find_slot_by_sid(app, app->rt->session.id);
+    if (s < 0) return;
+    fly_blocks_destroy(&app->bg[s].blocks);
+    app->bg[s].blocks = app->blocks;
+    memset(&app->blocks, 0, sizeof(app->blocks));
+    app->bg[s].prose_blk_id = app->active_prose_id;
+    app->bg[s].think_blk_id = app->active_think_id;
+    app->bg[s].start_ms = app->stream_start_ms;
+    app->bg[s].chars = app->stream_chars;
+    app->active_prose_id = 0;
+    app->active_think_id = 0;
+    app->pinned_block_id = 0;
+    app->selected_block_id = 0;
+    app->copy_flash_kind = COPY_FLASH_NONE;
+    app->stream_clear_at = 0;
+    app->is_streaming = app->shell_running;
+}
+
+static bool bg_reattach_current(gui_app_t *app) {
+    if (!app || !app->rt) return false;
+    int s = bg_find_slot_by_sid(app, app->rt->session.id);
+    if (s < 0) {
+        app->is_streaming = app->shell_running;
+        return false;
+    }
+    fly_blocks_destroy(&app->blocks);
+    app->blocks = app->bg[s].blocks;
+    memset(&app->bg[s].blocks, 0, sizeof(app->bg[s].blocks));
+    app->active_prose_id = app->bg[s].prose_blk_id;
+    app->active_think_id = app->bg[s].think_blk_id;
+    app->stream_start_ms = app->bg[s].start_ms;
+    app->stream_chars = app->bg[s].chars;
+    app->is_streaming = true;
+    return true;
+}
+
+static fly_block_stream_t *bg_target_blocks(gui_app_t *app, const char *sid, uint32_t **out_prose, uint32_t **out_think, bool *out_active) {
+    bool is_active = (!sid || !sid[0] || (app->rt && strcmp(app->rt->session.id, sid) == 0));
+    if (out_active) *out_active = is_active;
+    if (is_active) {
+        if (out_prose) *out_prose = &app->active_prose_id;
+        if (out_think) *out_think = &app->active_think_id;
+        return &app->blocks;
+    }
+    int s = bg_find_slot_by_sid(app, sid);
+    if (s < 0) return nullptr;
+    if (out_prose) *out_prose = &app->bg[s].prose_blk_id;
+    if (out_think) *out_think = &app->bg[s].think_blk_id;
+    return &app->bg[s].blocks;
+}
+
+static bool stop_bg_slot(gui_app_t *app, int i) {
+    if (!app || i < 0 || i >= FLY_BG_MAX || !app->bg[i].running) return false;
+    if (app->bg[i].mu_init) {
+        pthread_mutex_lock(&app->bg[i].mu);
+        app->bg[i].abort_req = true;
+        if (app->bg[i].live_rt) fly_agent_abort(&app->bg[i].live_rt->agent);
+        pthread_mutex_unlock(&app->bg[i].mu);
+    }
+    approval_cancel(app, app->bg[i].slot);
+    snprintf(app->status_msg, sizeof(app->status_msg), "Stopping...");
+    return true;
+}
+
 static bool stop_main(gui_app_t *app) {
+    if (app->rt) {
+        int bs = bg_find_slot_by_sid(app, app->rt->session.id);
+        if (bs >= 0) return stop_bg_slot(app, bs);
+    }
     if (!app->is_streaming) return false;
     app->main_stopped = true;
     fly_agent_abort(&app->rt->agent);
@@ -1367,6 +1456,7 @@ static bool stop_active(gui_app_t *app) {
 
 static int stop_all(gui_app_t *app) {
     int n = stop_main(app) ? 1 : 0;
+    for (int i = 0; i < FLY_BG_MAX; i++) n += stop_bg_slot(app, i) ? 1 : 0;
     for (int s = 0; s < 4; s++) n += stop_pane(app, s) ? 1 : 0;
     return n;
 }
@@ -1505,26 +1595,6 @@ static void apply_at_file(gui_app_t *app, const char *rel_path) {
     app->input_caret = s + rlen + 1;
     app->file_pop_sel = 0;
     app->file_pop_dismissed = false;
-}
-
-static void *worker_thread_main(void *arg) {
-    gui_app_t *app = (gui_app_t *)arg;
-    char *prompt = app->pending_prompt;
-    fly_status_t st = fly_runtime_run_prompt_with_images(
-        app->rt, prompt, app->worker_imgs, app->worker_img_count
-    );
-    for (size_t i = 0; i < app->worker_img_count; i++) {
-        free(app->worker_imgs[i].mime_type);
-        free(app->worker_imgs[i].data_base64);
-        app->worker_imgs[i].mime_type = nullptr;
-        app->worker_imgs[i].data_base64 = nullptr;
-    }
-    app->worker_img_count = 0;
-    const char *err = nullptr;
-    if (st != FLY_OK) err = app->rt->agent.error_message ? app->rt->agent.error_message : fly_status_str(st);
-    ui_ev_push(&app->evq, UI_EV_RUN_DONE, nullptr, err, st != FLY_OK);
-    free(prompt);
-    return nullptr;
 }
 
 static void *compact_worker_main(void *arg) {
@@ -1762,7 +1832,6 @@ static bool maybe_start_title_job(gui_app_t *app, bool force) {
     return false;
 }
 
-static void *worker_thread_main(void *arg);
 static void caret_reset(gui_app_t *app);
 static bool str_contains_ci(const char *hay, const char *needle);
 static bool persist_config_toml(const fly_runtime_t *rt, const char *prov, const char *model, const char *base_url);
@@ -2554,34 +2623,194 @@ static char *prompt_queue_pop(gui_app_t *app) {
     return first;
 }
 
+typedef struct bg_cb_ctx {
+    gui_app_t  *app;
+    const char *sid;
+} bg_cb_ctx_t;
+
+static void bg_agent_event_cb(const fly_agent_event_t *ev, void *ctx) {
+    bg_cb_ctx_t *bc = (bg_cb_ctx_t *)ctx;
+    gui_app_t *app = bc->app;
+    const char *sid = bc->sid;
+    switch (ev->kind) {
+        case FLY_AGENT_EV_MESSAGE_UPDATE:
+            if (ev->assistant_event != nullptr) {
+                const fly_assistant_event_t *ae = ev->assistant_event;
+                if (ae->kind == FLY_AEV_TEXT_DELTA && ae->delta != nullptr) {
+                    ui_ev_push_id_sid(&app->evq, UI_EV_TEXT_DELTA, nullptr, nullptr, sid, ae->delta, false);
+                } else if (ae->kind == FLY_AEV_THINKING_DELTA && ae->delta != nullptr) {
+                    ui_ev_push_id_sid(&app->evq, UI_EV_THINKING_DELTA, nullptr, nullptr, sid, ae->delta, false);
+                } else if (ae->kind == FLY_AEV_ERROR && ae->delta != nullptr) {
+                    ui_ev_push_id_sid(&app->evq, UI_EV_ERROR, "Provider Error", nullptr, sid, ae->delta, true);
+                }
+            }
+            break;
+        case FLY_AGENT_EV_TOOL_EXEC_START:
+            ui_ev_push_id_sid(&app->evq, UI_EV_TOOL_START, ev->tool_name ? ev->tool_name : "tool", ev->tool_call_id, sid, ev->args_json, false);
+            break;
+        case FLY_AGENT_EV_TOOL_EXEC_UPDATE: {
+            const char *body = nullptr;
+            if (ev->result && ev->result->content_len > 0 && ev->result->content[0].kind == FLY_CONTENT_TEXT) {
+                body = ev->result->content[0].as.text.text;
+            }
+            if (body) ui_ev_push_id_sid(&app->evq, UI_EV_TOOL_UPDATE, ev->tool_name ? ev->tool_name : "tool", ev->tool_call_id, sid, body, false);
+            break;
+        }
+        case FLY_AGENT_EV_TOOL_EXEC_END: {
+            const char *body = nullptr;
+            if (ev->result && ev->result->content_len > 0 && ev->result->content[0].kind == FLY_CONTENT_TEXT) {
+                body = ev->result->content[0].as.text.text;
+            }
+            ui_ev_push_id_sid(&app->evq, UI_EV_TOOL_END, ev->tool_name ? ev->tool_name : "tool", ev->tool_call_id, sid, body, ev->is_error);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+typedef struct bg_job_arg {
+    gui_app_t *app;
+    int        idx;
+} bg_job_arg_t;
+
+static void *bg_worker_thread_main(void *arg) {
+    bg_job_arg_t *ja = (bg_job_arg_t *)arg;
+    gui_app_t *app = ja->app;
+    int idx = ja->idx;
+    free(ja);
+
+    char sid[64];
+    snprintf(sid, sizeof(sid), "%s", app->bg[idx].session_id);
+    fly_runtime_t brt;
+    memset(&brt, 0, sizeof(brt));
+    fly_runtime_opts_t opts = {
+        .mode = FLY_MODE_PRINT,
+        .db_path = app->bg[idx].db_path[0] ? app->bg[idx].db_path : nullptr,
+        .cwd = app->bg[idx].cwd[0] ? app->bg[idx].cwd : nullptr,
+        .session_id = sid,
+        .provider = app->bg[idx].provider,
+        .model_id = app->bg[idx].model_id,
+        .base_url = app->bg[idx].base_url,
+        .api_key = app->bg[idx].api_key,
+    };
+    fly_status_t st = fly_runtime_init(&brt, &opts);
+    if (st != FLY_OK) {
+        for (size_t i = 0; i < app->bg[idx].img_count; i++) {
+            free(app->bg[idx].imgs[i].mime_type);
+            free(app->bg[idx].imgs[i].data_base64);
+            app->bg[idx].imgs[i].mime_type = nullptr;
+            app->bg[idx].imgs[i].data_base64 = nullptr;
+        }
+        app->bg[idx].img_count = 0;
+        ui_ev_push_id_sid(&app->evq, UI_EV_RUN_DONE, nullptr, nullptr, sid, "Failed to init session runtime", true);
+        return nullptr;
+    }
+    brt.tool_mode = app->bg[idx].tool_mode;
+    brt.approve_tool_fn = gui_approve_tool_cb;
+    brt.tool_allowed_fn = gui_tool_allowed_cb;
+    brt.approve_tool_ctx = &app->approval_ctx[app->bg[idx].slot + 1];
+    if (app->bg[idx].mu_init) {
+        pthread_mutex_lock(&app->bg[idx].mu);
+        app->bg[idx].live_rt = &brt;
+        if (app->bg[idx].abort_req) fly_agent_abort(&brt.agent);
+        pthread_mutex_unlock(&app->bg[idx].mu);
+    }
+    bg_cb_ctx_t cb_ctx = { .app = app, .sid = sid };
+    fly_runtime_set_event_hook(&brt, bg_agent_event_cb, &cb_ctx);
+    st = fly_runtime_run_prompt_with_images(&brt, app->bg[idx].prompt ? app->bg[idx].prompt : "",
+                                            app->bg[idx].imgs, app->bg[idx].img_count);
+    fly_runtime_set_event_hook(&brt, nullptr, nullptr);
+    if (app->bg[idx].mu_init) {
+        pthread_mutex_lock(&app->bg[idx].mu);
+        app->bg[idx].live_rt = nullptr;
+        pthread_mutex_unlock(&app->bg[idx].mu);
+    }
+    for (size_t i = 0; i < app->bg[idx].img_count; i++) {
+        free(app->bg[idx].imgs[i].mime_type);
+        free(app->bg[idx].imgs[i].data_base64);
+        app->bg[idx].imgs[i].mime_type = nullptr;
+        app->bg[idx].imgs[i].data_base64 = nullptr;
+    }
+    app->bg[idx].img_count = 0;
+    char err_buf[512] = "";
+    if (st != FLY_OK) {
+        snprintf(err_buf, sizeof(err_buf), "%s", brt.agent.error_message ? brt.agent.error_message : fly_status_str(st));
+    }
+    fly_runtime_destroy(&brt);
+    ui_ev_push_id_sid(&app->evq, UI_EV_RUN_DONE, nullptr, nullptr, sid, err_buf[0] ? err_buf : nullptr, st != FLY_OK);
+    return nullptr;
+}
+
 static void launch_single_prompt(gui_app_t *app, const char *raw) {
-    if (!app || !raw || !raw[0]) return;
+    if (!app || !raw || !raw[0] || !app->rt) return;
+    if (bg_find_slot_by_sid(app, app->rt->session.id) >= 0) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "This session is already working");
+        return;
+    }
+    int idx = -1;
+    for (int i = 0; i < FLY_BG_MAX; i++) {
+        if (!app->bg[i].running && !app->bg[i].active) { idx = i; break; }
+    }
+    if (idx < 0) {
+        fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Busy", "All 4 background session slots are running. Stop one first.", false);
+        return;
+    }
+    if (!app->bg[idx].mu_init) {
+        if (pthread_mutex_init(&app->bg[idx].mu, nullptr) != 0) return;
+        app->bg[idx].mu_init = true;
+    }
     undo_drop_file_offer(app);
     app->main_stopped = false;
-    approval_rearm(app, -1);
+    int slot = 4 + idx;
+    approval_rearm(app, slot);
     fly_blocks_push(&app->blocks, FLY_BLK_USER, "You", raw, false);
     app->active_prose_id = 0;
     app->active_think_id = 0;
     app->stream_start_ms = fly_now_ms();
     app->stream_chars = 0;
-    app->pending_prompt = strdup(raw);
-    app->worker_img_count = app->pending_img_count;
+
+    app->bg[idx].app = app;
+    app->bg[idx].slot = slot;
+    app->bg[idx].abort_req = false;
+    app->bg[idx].tool_mode = app->rt->tool_mode;
+    app->bg[idx].prose_blk_id = 0;
+    app->bg[idx].think_blk_id = 0;
+    app->bg[idx].start_ms = app->stream_start_ms;
+    app->bg[idx].chars = 0;
+    fly_blocks_destroy(&app->bg[idx].blocks);
+    snprintf(app->bg[idx].session_id, sizeof(app->bg[idx].session_id), "%s", app->rt->session.id);
+    snprintf(app->bg[idx].db_path, sizeof(app->bg[idx].db_path), "%s", app->rt->db_path);
+    snprintf(app->bg[idx].cwd, sizeof(app->bg[idx].cwd), "%s", app->rt->cwd);
+    snprintf(app->bg[idx].provider, sizeof(app->bg[idx].provider), "%s", app->rt->provider_buf);
+    snprintf(app->bg[idx].model_id, sizeof(app->bg[idx].model_id), "%s", app->rt->model_buf);
+    snprintf(app->bg[idx].base_url, sizeof(app->bg[idx].base_url), "%s", app->rt->base_url_buf);
+    free(app->bg[idx].api_key);
+    app->bg[idx].api_key = (app->rt->api_key && app->rt->api_key[0]) ? strdup(app->rt->api_key) : nullptr;
+    free(app->bg[idx].prompt);
+    app->bg[idx].prompt = strdup(raw);
+    app->bg[idx].img_count = app->pending_img_count;
     for (size_t i = 0; i < app->pending_img_count; i++) {
-        app->worker_imgs[i].mime_type = strdup(app->pending_img_mimes[i]);
-        app->worker_imgs[i].data_base64 = app->pending_img_b64[i];
+        app->bg[idx].imgs[i].mime_type = strdup(app->pending_img_mimes[i]);
+        app->bg[idx].imgs[i].data_base64 = app->pending_img_b64[i];
         app->pending_img_b64[i] = nullptr;
         app->pending_img_names[i][0] = '\0';
         app->pending_img_mimes[i][0] = '\0';
     }
     app->pending_img_count = 0;
+    bg_job_arg_t *ja = calloc(1, sizeof(*ja));
+    if (!ja) return;
+    ja->app = app;
+    ja->idx = idx;
+    app->bg[idx].running = true;
     app->is_streaming = true;
     app->auto_scroll = true;
     snprintf(app->status_msg, sizeof(app->status_msg), "Streaming...");
-    if (pthread_create(&app->worker, nullptr, worker_thread_main, app) == 0) {
-        app->worker_active = true;
+    if (pthread_create(&app->bg[idx].thread, nullptr, bg_worker_thread_main, ja) == 0) {
+        app->bg[idx].active = true;
     } else {
-        free(app->pending_prompt);
-        app->pending_prompt = nullptr;
+        free(ja);
+        app->bg[idx].running = false;
         app->is_streaming = false;
         fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Thread Error", "Failed to spawn agent worker thread", false);
     }
@@ -2952,7 +3181,7 @@ static void undo_offer(gui_app_t *app, undo_kind_t kind, const char *msg) {
 
 static void delete_session_by_id(gui_app_t *app, const char *sid) {
     if (!app || !sid || !sid[0]) return;
-    if (app->is_streaming || session_is_quad_running(app, sid)) {
+    if (bg_find_slot_by_sid(app, sid) >= 0 || session_is_quad_running(app, sid)) {
         snprintf(app->status_msg, sizeof(app->status_msg), "Stop the agent before deleting this session");
         return;
     }
@@ -3175,13 +3404,26 @@ static void load_session_blocks(gui_app_t *app, const char *session_id) {
         app->undo.kind = UNDO_NONE;
         refresh_sessions(app);
     }
+    bg_detach_current(app);
     if (fly_runtime_switch_session(app->rt, sid) != FLY_OK) {
+        (void)bg_reattach_current(app);
         refresh_sessions(app);
         snprintf(app->status_msg, sizeof(app->status_msg), "That session is no longer saved");
         return;
     }
-    /* Refresh immediately so an empty session pruned on switch disappears from the sidebar. */
+    /* Refresh immediately so list reflects the active switch. */
     refresh_sessions(app);
+    if (bg_reattach_current(app)) {
+        if (app->rt->cwd[0] != '\0' && strcmp(app->rt->cwd, "/") != 0) {
+            snprintf(app->launch_cwd, sizeof(app->launch_cwd), "%s", app->rt->cwd);
+        }
+        update_window_title(app);
+        app->show_favorites = false;
+        app->stream_scroll_y = 0.0f;
+        app->auto_scroll = true;
+        snprintf(app->status_msg, sizeof(app->status_msg), "Streaming...");
+        return;
+    }
     clear_blocks_with_textures(app);
     fly_entry_record_t *entries = nullptr;
     size_t count = 0;
@@ -3459,38 +3701,60 @@ static void drain_agent_events(gui_app_t *app) {
         ui_ev_t *e = &items[i];
         switch (e->kind) {
             case UI_EV_THINKING_DELTA: {
-                fly_ui_block_t *blk = fly_blocks_find(&app->blocks, app->active_think_id);
+                uint32_t *p_prose = nullptr, *p_think = nullptr;
+                bool is_act = true;
+                fly_block_stream_t *bs = bg_target_blocks(app, e->sid, &p_prose, &p_think, &is_act);
+                if (!bs) break;
+                fly_ui_block_t *blk = fly_blocks_find(bs, *p_think);
                 if (!blk) {
-                    blk = fly_blocks_push(&app->blocks, FLY_BLK_THINKING, "Thinking", "", true);
-                    if (blk) app->active_think_id = blk->id;
+                    blk = fly_blocks_push(bs, FLY_BLK_THINKING, "Thinking", "", true);
+                    if (blk) *p_think = blk->id;
                 }
                 if (blk && e->text) fly_block_append(blk, e->text, strlen(e->text));
-                app->auto_scroll |= app->stream_follow;
+                if (is_act) app->auto_scroll |= app->stream_follow;
                 break;
             }
             case UI_EV_TEXT_DELTA: {
-                fly_ui_block_t *blk = fly_blocks_find(&app->blocks, app->active_prose_id);
+                uint32_t *p_prose = nullptr, *p_think = nullptr;
+                bool is_act = true;
+                fly_block_stream_t *bs = bg_target_blocks(app, e->sid, &p_prose, &p_think, &is_act);
+                if (!bs) break;
+                fly_ui_block_t *blk = fly_blocks_find(bs, *p_prose);
                 if (!blk) {
-                    blk = fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Assistant", "", false);
-                    if (blk) app->active_prose_id = blk->id;
+                    blk = fly_blocks_push(bs, FLY_BLK_PROSE, "Assistant", "", false);
+                    if (blk) *p_prose = blk->id;
                 }
                 if (blk && e->text) {
                     size_t tl = strlen(e->text);
                     fly_block_append(blk, e->text, tl);
-                    app->stream_chars += tl;
+                    if (is_act) app->stream_chars += tl;
                 }
-                app->auto_scroll |= app->stream_follow;
+                if (is_act) app->auto_scroll |= app->stream_follow;
                 break;
             }
-            case UI_EV_TOOL_START:
-                (void)fly_blocks_tool_start(&app->blocks, e->name, e->id, e->text);
-                app->active_prose_id = 0;
-                app->auto_scroll |= app->stream_follow;
+            case UI_EV_TOOL_START: {
+                uint32_t *p_prose = nullptr, *p_think = nullptr;
+                bool is_act = true;
+                fly_block_stream_t *bs = bg_target_blocks(app, e->sid, &p_prose, &p_think, &is_act);
+                if (!bs) break;
+                (void)fly_blocks_tool_start(bs, e->name, e->id, e->text);
+                *p_prose = 0;
+                if (is_act) app->auto_scroll |= app->stream_follow;
                 break;
+            }
             case UI_EV_TOOL_ALLOWED: {
                 int s = e->name[0] ? e->name[0] - '0' : -1;
-                if (s >= 4 || !e->text) break;
-                fly_ui_block_t *blk = fly_blocks_find_running(s >= 0 ? &app->grid_blocks[s] : &app->blocks, e->id);
+                if (!e->text) break;
+                fly_block_stream_t *bs = nullptr;
+                if (s >= 4 && s < 4 + FLY_BG_MAX) {
+                    const char *bsid = app->bg[s - 4].session_id;
+                    bs = (app->rt && strcmp(app->rt->session.id, bsid) == 0) ? &app->blocks : &app->bg[s - 4].blocks;
+                } else if (s >= 0 && s < 4) {
+                    bs = &app->grid_blocks[s];
+                } else {
+                    bs = &app->blocks;
+                }
+                fly_ui_block_t *blk = fly_blocks_find_running(bs, e->id);
                 if (blk) {
                     size_t n = fly_utf8_clip(e->text, strlen(e->text), sizeof(blk->allowed_by) - 1);
                     snprintf(blk->allowed_by, sizeof(blk->allowed_by), "%.*s", (int)n, e->text);
@@ -3498,18 +3762,24 @@ static void drain_agent_events(gui_app_t *app) {
                 break;
             }
             case UI_EV_TOOL_UPDATE: {
-                fly_ui_block_t *blk = fly_blocks_find_running(&app->blocks, e->id);
+                bool is_act = true;
+                fly_block_stream_t *bs = bg_target_blocks(app, e->sid, nullptr, nullptr, &is_act);
+                if (!bs) break;
+                fly_ui_block_t *blk = fly_blocks_find_running(bs, e->id);
                 if (blk && e->text) {
                     fly_block_set_text(blk, e->text, strlen(e->text));
-                    app->auto_scroll |= app->stream_follow;
+                    if (is_act) app->auto_scroll |= app->stream_follow;
                 }
                 break;
             }
             case UI_EV_TOOL_END: {
-                fly_ui_block_t *blk = fly_blocks_find_running(&app->blocks, e->id);
-                if (!blk) blk = fly_blocks_tool_start(&app->blocks, e->name, e->id, nullptr);
+                bool is_act = true;
+                fly_block_stream_t *bs = bg_target_blocks(app, e->sid, nullptr, nullptr, &is_act);
+                if (!bs) break;
+                fly_ui_block_t *blk = fly_blocks_find_running(bs, e->id);
+                if (!blk) blk = fly_blocks_tool_start(bs, e->name, e->id, nullptr);
                 if (blk) fly_block_tool_end(blk, e->text, e->is_error);
-                if (!e->is_error && app->show_drawer && app->drawer_mode == 2 &&
+                if (is_act && !e->is_error && app->show_drawer && app->drawer_mode == 2 &&
                     (strcmp(e->name, "edit") == 0 || strcmp(e->name, "write") == 0 || strcmp(e->name, "bash") == 0)) {
                     refresh_workspace_changes(app);
                 }
@@ -3518,14 +3788,18 @@ static void drain_agent_events(gui_app_t *app) {
                 } else {
                     FLY_LOGD("tool", "%s ok", e->name);
                 }
-                app->auto_scroll |= app->stream_follow;
+                if (is_act) app->auto_scroll |= app->stream_follow;
                 break;
             }
-            case UI_EV_ERROR:
+            case UI_EV_ERROR: {
+                bool is_act = true;
+                fly_block_stream_t *bs = bg_target_blocks(app, e->sid, nullptr, nullptr, &is_act);
+                if (!bs) break;
                 FLY_LOGE("agent", "%s", e->text ? e->text : "Unknown error");
-                fly_blocks_push(&app->blocks, FLY_BLK_ERROR, e->name[0] ? e->name : "Error", e->text ? e->text : "Unknown error", false);
-                app->auto_scroll |= app->stream_follow;
+                fly_blocks_push(bs, FLY_BLK_ERROR, e->name[0] ? e->name : "Error", e->text ? e->text : "Unknown error", false);
+                if (is_act) app->auto_scroll |= app->stream_follow;
                 break;
+            }
             case UI_EV_WIDGET:
                 if (e->text) {
                     char werr[128] = { 0 };
@@ -3733,7 +4007,7 @@ static void drain_agent_events(gui_app_t *app) {
                                     e->text ? e->text : "Build failed — existing binary untouched", false);
                     snprintf(app->status_msg, sizeof(app->status_msg), "Reload failed — see error block / /logs");
                     app->auto_scroll |= app->stream_follow;
-                } else if (app->is_streaming || any_quad_running(app)) {
+                } else if (app->is_streaming || any_bg_running(app) || any_quad_running(app)) {
                     app->reload_when_idle = true;
                     snprintf(app->status_msg, sizeof(app->status_msg), "Build ready — reloading when turn finishes");
                 } else {
@@ -3811,7 +4085,66 @@ static void drain_agent_events(gui_app_t *app) {
                 }
                 break;
             }
-            case UI_EV_RUN_DONE:
+            case UI_EV_RUN_DONE: {
+                if (e->sid[0] != '\0') {
+                    int bi = bg_find_slot_by_sid(app, e->sid);
+                    bool stopped = false;
+                    bool is_act = (app->rt && strcmp(app->rt->session.id, e->sid) == 0);
+                    fly_block_stream_t *bs = is_act ? &app->blocks : (bi >= 0 ? &app->bg[bi].blocks : nullptr);
+                    uint32_t prose_id = is_act ? app->active_prose_id : (bi >= 0 ? app->bg[bi].prose_blk_id : 0);
+                    if (bi >= 0) {
+                        if (app->bg[bi].active) {
+                            pthread_join(app->bg[bi].thread, nullptr);
+                            app->bg[bi].active = false;
+                        }
+                        stopped = app->bg[bi].abort_req;
+                        app->bg[bi].running = false;
+                    }
+                    if (bs) {
+                        fly_blocks_stop_running(bs);
+                        if (!stopped && e->is_error && e->text && e->text[0]) {
+                            fly_blocks_push(bs, FLY_BLK_ERROR, "Agent Error", e->text, false);
+                        } else if (!stopped && prose_id != 0) {
+                            fly_ui_block_t *pb = fly_blocks_find(bs, prose_id);
+                            if (pb && pb->text && (strstr(pb->text, "```") != nullptr || strstr(pb->text, "<svg") != nullptr || strstr(pb->text, "<SVG") != nullptr)) {
+                                char *full = strdup(pb->text);
+                                if (full) {
+                                    if (bs->count > 0 && bs->items[bs->count - 1].id == pb->id) {
+                                        free(pb->text);
+                                        bs->count--;
+                                    }
+                                    fly_blocks_append_markdown(bs, full);
+                                    free(full);
+                                }
+                            }
+                        }
+                    }
+                    if (bi >= 0 && !is_act) {
+                        fly_blocks_destroy(&app->bg[bi].blocks);
+                    }
+                    if (!e->is_error && !stopped && prose_id != 0) tour_mark(app, FLY_TOUR_ASK);
+                    refresh_sessions(app);
+                    if (is_act) {
+                        app->is_streaming = app->shell_running;
+                        app->active_prose_id = 0;
+                        app->active_think_id = 0;
+                        snprintf(app->status_msg, sizeof(app->status_msg), "%s", stopped ? "Stopped" : (e->is_error ? "Error" : "Ready"));
+                        if (!e->is_error) (void)maybe_start_title_job(app, false);
+                        app->auto_scroll |= app->stream_follow;
+                        run_next_queued(app, e->is_error);
+                    } else {
+                        const char *sn = e->sid;
+                        for (size_t si = 0; si < app->session_count; si++) {
+                            if (strcmp(app->sessions[si].id, e->sid) == 0 && app->sessions[si].name[0]) {
+                                sn = app->sessions[si].name;
+                                break;
+                            }
+                        }
+                        snprintf(app->status_msg, sizeof(app->status_msg), "%s: %.40s",
+                                 stopped ? "Stopped" : (e->is_error ? "Error in" : "Finished"), sn);
+                    }
+                    break;
+                }
                 if (app->worker_active) {
                     pthread_join(app->worker, nullptr);
                     app->worker_active = false;
@@ -3850,6 +4183,7 @@ static void drain_agent_events(gui_app_t *app) {
                 app->auto_scroll |= app->stream_follow;
                 run_next_queued(app, e->is_error);
                 break;
+            }
             case UI_EV_SHELL_DONE: {
                 if (app->worker_active) {
                     pthread_join(app->worker, nullptr);
@@ -4670,15 +5004,14 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         return;
     }
     if (strcmp(raw, "/new") == 0) {
-        if (app->is_streaming) {
-            snprintf(app->status_msg, sizeof(app->status_msg), "Stop the current reply before starting a new session");
-            return;
-        }
+        bg_detach_current(app);
         if (fly_runtime_new_session(app->rt, nullptr, nullptr) == FLY_OK) {
             clear_blocks_with_textures(app);
             update_window_title(app);
             refresh_sessions(app);
             snprintf(app->status_msg, sizeof(app->status_msg), "New session %.12s", app->rt->session.id);
+        } else {
+            (void)bg_reattach_current(app);
         }
         return;
     }
@@ -9878,10 +10211,11 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
                         CLAY_TEXT(CLAY_STRING("fork"),
                                   CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = th->text_dim }));
                     }
-                    if (active) {
+                    if (active || bg_find_slot_by_sid(app, sr->id) >= 0) {
+                        bool bg_run = bg_find_slot_by_sid(app, sr->id) >= 0;
                         CLAY({
                             .layout = { .sizing = { CLAY_SIZING_FIXED(6), CLAY_SIZING_FIXED(6) } },
-                            .backgroundColor = th->accent,
+                            .backgroundColor = bg_run ? th->amber : th->accent,
                             .cornerRadius = CLAY_CORNER_RADIUS(3),
                         }) {}
                     }
@@ -9900,10 +10234,6 @@ static bool sessions_sidebar_click(gui_app_t *app) {
     if (app->workspace_count > 0 && Clay_PointerOver(CLAY_ID("WsList"))) {
         for (size_t wi = 0; wi < app->workspace_count; wi++) {
             if (!Clay_PointerOver(CLAY_IDI("WsRow", (uint32_t)wi))) continue;
-            if (app->is_streaming) {
-                snprintf(app->status_msg, sizeof(app->status_msg), "Stop streaming before switching workspaces");
-                return true;
-            }
             char cmd[160];
             snprintf(cmd, sizeof(cmd), "/workspace open %s", app->workspaces[wi].name);
             submit_prompt(app, cmd);
@@ -9918,10 +10248,6 @@ static bool sessions_sidebar_click(gui_app_t *app) {
     size_t total = sessions_sorted_order(app, order, 512);
     for (size_t i = app->sessions_first; i < app->sessions_end && i < total; i++) {
         if (!Clay_PointerOver(CLAY_IDI("SessionRow", (uint32_t)i))) continue;
-        if (app->is_streaming) {
-            snprintf(app->status_msg, sizeof(app->status_msg), "Stop streaming before switching sessions");
-            return true;
-        }
         open_session_in_ui(app, app->sessions[order[i]].id);
         app->show_favorites = false;
         app->drawer_max = false;
@@ -10868,59 +11194,6 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                         }) {
                                             CLAY_TEXT(CLAY_STRING("X-ray"),
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = accent }));
-                                        }
-                                    }
-                                    if (blk->text && blk->len > 0) {
-                                        bool is_fav = (blk->fav_id > 0);
-                                        if (card_hovered || is_fav) {
-                                            CLAY({
-                                                .id = CLAY_IDI("FavBtn", blk->id),
-                                                .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 8, 8, 4, 4 } },
-                                                .backgroundColor = is_fav ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
-                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                            }) {
-                                                emit_ui_icon(app, is_fav ? FLY_ICON_STAR_FILL : FLY_ICON_STAR, 11.0f, is_fav ? accent : text_dim);
-                                                CLAY_TEXT(CLAY_STRING("Fav"),
-                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = is_fav ? accent : text_dim }));
-                                            }
-                                        }
-                                        if (card_hovered) {
-                                            CLAY({
-                                                .id = CLAY_IDI("CopyBtn", blk->id),
-                                                .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 8, 8, 4, 4 } },
-                                                .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
-                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                            }) {
-                                                emit_ui_icon(app, FLY_ICON_COPY, 11.0f, text_dim);
-                                                CLAY_TEXT(str_arena_cstr(&app->sarena, (blk->kind == FLY_BLK_SVG) ? "Copy SVG" : "Copy"),
-                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
-                                            }
-                                        }
-                                    }
-                                    if (card_hovered && ((blk->text && blk->len > 0) || blk->kind == FLY_BLK_TABLE || blk->kind == FLY_BLK_CHART)) {
-                                        CLAY({
-                                            .id = CLAY_IDI("SaveAsBtn", blk->id),
-                                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 8, 8, 4, 4 } },
-                                            .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
-                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                        }) {
-                                            emit_ui_icon(app, FLY_ICON_EXPORT, 11.0f, text_dim);
-                                            CLAY_TEXT(CLAY_STRING("Save As"),
-                                                      CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim }));
-                                        }
-                                    }
-                                    if (blk->kind != FLY_BLK_USER && blk->kind != FLY_BLK_PROSE) {
-                                        bool is_pin = (app->pinned_block_id == blk->id);
-                                        if (card_hovered || is_pin) {
-                                            CLAY({
-                                                .id = CLAY_IDI("PinBtn", blk->id),
-                                                .layout = { .padding = { 8, 8, 4, 4 } },
-                                                .backgroundColor = is_pin ? accent_bg : (Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 }),
-                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
-                                            }) {
-                                                CLAY_TEXT(str_arena_cstr(&app->sarena, is_pin ? "Pinned" : "Pin"),
-                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = is_pin ? accent : text_dim }));
-                                            }
                                         }
                                     }
                                     }
@@ -13021,7 +13294,7 @@ static bool selftest_trust(void) {
     ui_ev_queue_init(&app->evq, SDL_EVENT_USER);
     ok = ok && pthread_mutex_init(&app->approval_mu, nullptr) == 0 && pthread_cond_init(&app->approval_cv, nullptr) == 0;
     app->approval_sync_init = true;
-    for (int i = 0; i < 5; i++) app->approval_ctx[i] = (approval_ctx_t){ .app = app, .slot = i - 1 };
+    for (int i = 0; i < 9; i++) app->approval_ctx[i] = (approval_ctx_t){ .app = app, .slot = i - 1 };
 
     /* Pane 1 asks first, the main agent waits its turn; stopping pane 1 denies only pane 1. */
     trust_req_t r1 = { .app = app, .slot = 0 }, r2 = { .app = app, .slot = -1 };
@@ -13061,6 +13334,29 @@ static bool selftest_trust(void) {
     app->show_drawer = false;
     normalize_focus(app);
     ok = ok && app->focus == FOCUS_COMPOSER;
+
+    /* Background session detach/reattach keeps live blocks isolated per session. */
+    fly_runtime_t bgrt = {};
+    snprintf(bgrt.session.id, sizeof(bgrt.session.id), "sess-a");
+    app->rt = &bgrt;
+    app->bg[0].running = true;
+    snprintf(app->bg[0].session_id, sizeof(app->bg[0].session_id), "sess-a");
+    fly_blocks_push(&app->blocks, FLY_BLK_PROSE, "Assistant", "live-a", false);
+    app->active_prose_id = app->blocks.items[0].id;
+    bg_detach_current(app);
+    ok = ok && app->blocks.count == 0 && app->bg[0].blocks.count == 1 && !app->is_streaming;
+    snprintf(bgrt.session.id, sizeof(bgrt.session.id), "sess-b");
+    uint32_t *pp = nullptr, *pt = nullptr; bool act = true;
+    fly_block_stream_t *tgt = bg_target_blocks(app, "sess-a", &pp, &pt, &act);
+    ok = ok && tgt == &app->bg[0].blocks && !act && pp == &app->bg[0].prose_blk_id;
+    snprintf(bgrt.session.id, sizeof(bgrt.session.id), "sess-a");
+    ok = ok && bg_reattach_current(app) && app->is_streaming && app->blocks.count == 1 &&
+         strcmp(app->blocks.items[0].text, "live-a") == 0;
+    app->bg[0].running = false;
+    app->is_streaming = false;
+    fly_blocks_destroy(&app->blocks);
+    fly_blocks_destroy(&app->bg[0].blocks);
+    app->rt = nullptr;
 
     /* Deleting a session hides it at once and only removes it when the undo offer ends. */
     fly_runtime_t rt = {};
@@ -13228,7 +13524,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     if (pthread_mutex_init(&app.approval_mu, nullptr) == 0 &&
         pthread_cond_init(&app.approval_cv, nullptr) == 0) {
         app.approval_sync_init = true;
-        for (int ai = 0; ai < 5; ai++) app.approval_ctx[ai] = (approval_ctx_t){ .app = &app, .slot = ai - 1 };
+        for (int ai = 0; ai < 9; ai++) app.approval_ctx[ai] = (approval_ctx_t){ .app = &app, .slot = ai - 1 };
         rt->approve_tool_fn = gui_approve_tool_cb;
         rt->tool_allowed_fn = gui_tool_allowed_cb;
         rt->approve_tool_ctx = &app.approval_ctx[0];
@@ -13278,7 +13574,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
 
     while (running) {
         /* Lightweight 500ms poll for added/edited ext/ C modules in fly.modules (flicker-free .dylib reload). */
-        if (!app.is_streaming && !any_quad_running(&app) && !app.hot_mod_running) {
+        if (!app.is_streaming && !any_bg_running(&app) && !any_quad_running(&app) && !app.hot_mod_running) {
             uint64_t now_ms = fly_monotonic_ms();
             if (now_ms - app.last_hot_poll_ms >= 500u) {
                 app.last_hot_poll_ms = now_ms;
@@ -13380,7 +13676,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     }
                 }
                 bool reduced_motion = fly_toml_get_bool(&app.rt->config, "reduced_motion", false);
-                if ((app.is_streaming || any_quad_running(&app)) && !reduced_motion) {
+                if ((app.is_streaming || any_bg_running(&app) || any_quad_running(&app)) && !reduced_motion) {
                     Clay_ElementData tbd = Clay_GetElementData(CLAY_ID("SessionTitleBtn"));
                     if (tbd.found) {
                         float t = (float)SDL_GetTicks() * 0.0045f;
@@ -13426,7 +13722,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
             wait_ms = (int)(530 - elapsed);
         }
         if (app.copy_flash_kind != COPY_FLASH_NONE && (wait_ms < 0 || wait_ms > 16)) wait_ms = 16;
-        if ((app.is_streaming || any_quad_running(&app)) && !fly_toml_get_bool(&app.rt->config, "reduced_motion", false) && (wait_ms < 0 || wait_ms > 33)) wait_ms = 33;
+        if ((app.is_streaming || any_bg_running(&app) || any_quad_running(&app)) && !fly_toml_get_bool(&app.rt->config, "reduced_motion", false) && (wait_ms < 0 || wait_ms > 33)) wait_ms = 33;
         if (fly_hot_reload_supported() && (wait_ms < 0 || wait_ms > 500)) wait_ms = 500;
         if (app.undo.kind != UNDO_NONE && (wait_ms < 0 || wait_ms > 500)) wait_ms = 500;
         bool got_ev = (wait_ms >= 0) ? SDL_WaitEventTimeout(&ev, wait_ms) : SDL_WaitEvent(&ev);
@@ -14414,7 +14710,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                                  (app.rt->cwd[0] && strcmp(app.rt->cwd, "/") != 0) ? app.rt->cwd : nullptr,
                                                  false);
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("NewSessionBtn")))) {
-                        if (!app.is_streaming && fly_runtime_new_session(app.rt, nullptr, nullptr) == FLY_OK) {
+                        bg_detach_current(&app);
+                        if (fly_runtime_new_session(app.rt, nullptr, nullptr) == FLY_OK) {
                             clear_blocks_with_textures(&app);
                             if (app.grid_2x2 && app.grid_active >= 0 && app.grid_active < 4) {
                                 snprintf(app.grid_sids[app.grid_active], sizeof(app.grid_sids[0]), "%s", app.rt->session.id);
@@ -14422,6 +14719,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             update_window_title(&app);
                             refresh_sessions(&app);
                             snprintf(app.status_msg, sizeof(app.status_msg), "New session");
+                        } else {
+                            (void)bg_reattach_current(&app);
                         }
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("ComposerBox")))) {
                         if (app.focus != FOCUS_COMPOSER) input_sel_clear(&app);
@@ -14739,12 +15038,6 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 block_ui_hit = true;
                                 continue;
                             }
-                            if (((blk->text && blk->len > 0) || blk->kind == FLY_BLK_TABLE || blk->kind == FLY_BLK_CHART) &&
-                                Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("SaveAsBtn"), blk->id))) {
-                                trigger_block_save_as(&app, blk);
-                                block_ui_hit = true;
-                                continue;
-                            }
                             if (blk->kind == FLY_BLK_CODE && !blk->show_all_lines &&
                                 Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("ShowAllBtn"), blk->id))) {
                                 blk->show_all_lines = true;
@@ -14907,19 +15200,6 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                         }
                                     } else {
                                         snprintf(app.status_msg, sizeof(app.status_msg), "Stop streaming before rewinding");
-                                    }
-                                    block_ui_hit = true;
-                                    continue;
-                                }
-                            }
-                            if (blk->kind != FLY_BLK_USER && blk->kind != FLY_BLK_PROSE) {
-                                if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("PinBtn"), blk->id))) {
-                                    if (app.pinned_block_id == blk->id) {
-                                        app.pinned_block_id = 0;
-                                    } else {
-                                        app.pinned_block_id = blk->id;
-                                        app.show_drawer = true;
-                                        app.drawer_mode = 0;
                                     }
                                     block_ui_hit = true;
                                     continue;
@@ -15161,9 +15441,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     }
                     /* Cmd+N starts a new SQLite session (Ctrl+N stays next line / history). */
                     if (cmd && !ctrl && !shift && key == SDLK_N) {
-                        if (app.is_streaming) {
-                            snprintf(app.status_msg, sizeof(app.status_msg), "Wait for response or press Esc before starting a new session");
-                        } else if (fly_runtime_new_session(app.rt, nullptr, nullptr) == FLY_OK) {
+                        bg_detach_current(&app);
+                        if (fly_runtime_new_session(app.rt, nullptr, nullptr) == FLY_OK) {
                             app.show_palette = false;
                             app.show_export = false;
                             app.show_favorites = false;
@@ -15490,6 +15769,29 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
         fly_agent_abort(&app.rt->agent);
         pthread_join(app.worker, nullptr);
         app.worker_active = false;
+    }
+    for (int i = 0; i < FLY_BG_MAX; i++) {
+        if (app.bg[i].mu_init) {
+            pthread_mutex_lock(&app.bg[i].mu);
+            app.bg[i].abort_req = true;
+            if (app.bg[i].live_rt) fly_agent_abort(&app.bg[i].live_rt->agent);
+            pthread_mutex_unlock(&app.bg[i].mu);
+        }
+        if (app.bg[i].active) {
+            pthread_join(app.bg[i].thread, nullptr);
+            app.bg[i].active = false;
+        }
+        free(app.bg[i].api_key);
+        free(app.bg[i].prompt);
+        for (size_t ii = 0; ii < app.bg[i].img_count; ii++) {
+            free(app.bg[i].imgs[ii].mime_type);
+            free(app.bg[i].imgs[ii].data_base64);
+        }
+        fly_blocks_destroy(&app.bg[i].blocks);
+        if (app.bg[i].mu_init) {
+            pthread_mutex_destroy(&app.bg[i].mu);
+            app.bg[i].mu_init = false;
+        }
     }
     for (int s = 0; s < 4; s++) {
         if (app.qworkers[s].mu_init) {
