@@ -325,10 +325,27 @@ static void test_anthropic_provider_retry_and_tool_roundtrip(void) {
 
     CHECK(srv.served == 3);
     CHECK(srv.saw_auth);
+    /* The prompt and the tool result are marked for caching, besides the tool list. */
+    size_t marks = 0;
+    for (const char *c = srv.last_req; (c = strstr(c, "\"cache_control\"")) != nullptr; c++) marks++;
+    CHECK(marks == 3);
+    const char *result = strstr(srv.last_req, "\"tool_result\"");
+    CHECK(result != nullptr && strstr(result, "\"cache_control\"") != nullptr);
     const fly_message_t *last = &agent.messages[agent.messages_len - 1];
     CHECK(last->role == FLY_ROLE_ASSISTANT && last->stop_reason == FLY_STOP_STOP);
     CHECK(last->content_len == 1 && strcmp(last->content[0].as.text.text, "done!") == 0);
     CHECK(last->usage.total_tokens == 24);
+    fly_agent_destroy(&agent);
+
+    /* prompt_cache = false: no marks at all. */
+    CHECK(mock_server_start(&srv, &resps[2], 1, &th));
+    snprintf(base_url, sizeof(base_url), "http://127.0.0.1:%u", srv.port);
+    rt.no_prompt_cache = true;
+    CHECK(fly_agent_init(&agent, &cfg) == FLY_OK);
+    CHECK(fly_agent_set_tools(&agent, tools, 1) == FLY_OK);
+    CHECK(fly_agent_prompt_text(&agent, "ping") == FLY_OK);
+    mock_server_stop(&srv, th);
+    CHECK(strstr(srv.last_req, "\"tools\"") != nullptr && strstr(srv.last_req, "\"cache_control\"") == nullptr);
     fly_agent_destroy(&agent);
 }
 
@@ -394,7 +411,7 @@ static void test_openai_responses_provider(void) {
     static const char *RESP_TURN2 =
         "data: {\"type\":\"response.created\"}\n\n"
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"all good\"}\n\n"
-        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"total_tokens\":11}}}\n\n";
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":4,\"cache_write_tokens\":3},\"output_tokens\":2,\"total_tokens\":11}}}\n\n";
 
     mock_resp_t resps[] = {
         { .status = 200, .body = RESP_TURN1, .chunked = true },
@@ -433,6 +450,7 @@ static void test_openai_responses_provider(void) {
     const fly_message_t *last = &agent.messages[agent.messages_len - 1];
     CHECK(last->role == FLY_ROLE_ASSISTANT && strcmp(last->content[0].as.text.text, "all good") == 0);
     CHECK(last->usage.total_tokens == 11);
+    CHECK(last->usage.input == 2 && last->usage.cache_read == 4 && last->usage.cache_write == 3);
     fly_agent_destroy(&agent);
 }
 

@@ -353,3 +353,17 @@ bool fly_allow_offer(const char *cmd, const char *cwd, char *out_prefix, size_t 
     free(ps);
     return ok;
 }
+
+bool fly_allow_only_command(const char *cmd, char *out, size_t cap) {
+    parsed_t ps;
+    bool ok = parse(cmd, &ps);
+    size_t start = ok && ps.np > 1 && strcmp(ps.w[ps.p[0].first], "cd") == 0 && ps.p[0].sep != '|' && ps.p[0].sep != 'o' ? 1 : 0;
+    ok = ok && ps.np == start + 1;
+    size_t n = 0;
+    out[0] = '\0';
+    for (size_t i = 0; ok && i < ps.p[start].n && n < cap; i++) {
+        n += (size_t)snprintf(out + n, cap - n, "%s%s", i > 0 ? " " : "", ps.w[ps.p[start].first + i]);
+    }
+    free(ps.buf);
+    return ok && n < cap;
+}

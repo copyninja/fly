@@ -271,7 +271,8 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                 char who[24] = "";
                 if (app->approval_slot >= 0) snprintf(who, sizeof(who), "Pane %d: ", app->approval_slot + 1);
                 char ahdr[160];
-                if (strcmp(app->approval_tool, "bash") == 0) snprintf(ahdr, sizeof(ahdr), "%sRun this command?", who);
+                if (app->approval_unconfined) snprintf(ahdr, sizeof(ahdr), "%sRun again without the sandbox?", who);
+                else if (strcmp(app->approval_tool, "bash") == 0) snprintf(ahdr, sizeof(ahdr), "%sRun this command?", who);
                 else if (strcmp(app->approval_tool, "write") == 0) snprintf(ahdr, sizeof(ahdr), "%sWrite this file?", who);
                 else if (strcmp(app->approval_tool, "edit") == 0) snprintf(ahdr, sizeof(ahdr), "%sMake this edit?", who);
                 else snprintf(ahdr, sizeof(ahdr), "%sAllow %s?", who, app->approval_tool);
@@ -280,6 +281,10 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                 char where[1100];
                 snprintf(where, sizeof(where), "in %s", app->approval_cwd);
                 emit_wrapped_text(app, where, strlen(where), FLY_FONT_MONO, 12, ow - 36.0f, text_dim);
+                if (app->approval_unconfined) {
+                    static const char note[] = "The sandbox blocked part of this command. It would start over from the beginning, with full access to your files and saved logins.";
+                    CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM } }) { emit_wrapped_text(app, note, sizeof(note) - 1, FLY_FONT_UI, 13, ow - 36.0f, amber); }
+                }
                 CLAY({
                     .id = CLAY_ID("ApprovalBody"),
                     .layout = {

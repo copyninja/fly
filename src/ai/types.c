@@ -1,4 +1,5 @@
 #include "fly/ai.h"
+#include "fly/json.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -400,4 +401,15 @@ const char *fly_thinking_level_str(fly_thinking_level_t level) {
         case FLY_THINKING_MAX:     return "max";
     }
     return "off";
+}
+
+void fly_usage_split_cached(fly_usage_t *u, const fly_json_t *details) {
+    if (details == nullptr || details->kind != FLY_JSON_OBJECT) return;
+    const fly_json_t *r = fly_json_obj_get(details, "cached_tokens"), *w = fly_json_obj_get(details, "cache_write_tokens");
+    uint64_t cr = r != nullptr && r->kind == FLY_JSON_NUMBER && r->as.number > 0 ? (uint64_t)r->as.number : 0;
+    uint64_t cw = w != nullptr && w->kind == FLY_JSON_NUMBER && w->as.number > 0 ? (uint64_t)w->as.number : 0;
+    if (cr > u->input || cw > u->input - cr) return; /* not a part of the input after all */
+    u->input -= cr + cw;
+    u->cache_read = cr;
+    u->cache_write = cw;
 }

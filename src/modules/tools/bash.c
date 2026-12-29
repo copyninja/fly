@@ -1,4 +1,6 @@
+#include "fly/guardrails.h"
 #include "fly/module.h"
+#include "fly/store.h"
 #include "tool_common.h"
 
 #include <limits.h>
@@ -73,7 +75,7 @@ static void sandbox_dirs(const char *cwd, char root[PATH_MAX], char git[PATH_MAX
 }
 #endif
 
-static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
+static fly_status_t bash_run(const fly_tool_exec_ctx_t *ctx, bool sandbox, fly_tool_result_t *out, bool *blocked) {
     fly_tool_env_t *env = (fly_tool_env_t *)ctx->tool_ctx;
     const fly_json_t *cmd_n = fly_json_obj_get(ctx->args, "command");
     if (cmd_n == nullptr || cmd_n->kind != FLY_JSON_STRING) {
@@ -86,7 +88,7 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
 
 #ifdef __APPLE__
     char root[PATH_MAX], git[PATH_MAX], home[PATH_MAX], d_root[PATH_MAX + 8], d_git[PATH_MAX + 8], d_home[PATH_MAX + 8];
-    if (ctx->sandbox) {
+    if (sandbox) {
         sandbox_dirs(env != nullptr ? env->cwd : nullptr, root, git, home);
         snprintf(d_root, sizeof(d_root), "ROOT=%s", root);
         snprintf(d_git, sizeof(d_git), "GIT=%s", git);
@@ -116,7 +118,7 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
         close(out_pipe[0]);
         close(out_pipe[1]);
 #ifdef __APPLE__
-        if (ctx->sandbox) {
+        if (sandbox) {
             execl("/usr/bin/sandbox-exec", "sandbox-exec", "-D", d_root, "-D", d_git, "-D", d_home, "-p", k_sandbox,
                   "/bin/sh", "-c", cmd_n->as.string.ptr, (char *)nullptr);
             _exit(127); /* never fall back to running it unconfined */
@@ -226,6 +228,31 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
 
     fly_trunc_result_t tr;
     (void)fly_truncate_tail(output.data != nullptr ? output.data : "", output.len, FLY_DEFAULT_MAX_LINES, FLY_DEFAULT_MAX_BYTES, &tr);
+    bool denied = output.data != nullptr && strstr(output.data, "not permitted") != nullptr;
+
+    /* Shorten it only if the whole output is saved first, so nothing is lost. */
+    char id[16] = "", filter[48] = "";
+    size_t full_len = output.len;
+    fly_store_t *store = env != nullptr ? env->store : nullptr;
+    fly_buf_t small;
+    fly_buf_init(&small);
+    bool shorter = store != nullptr && !env->full_output && fly_compact_output(env->config, cmd_n->as.string.ptr, output.data, output.len, &small, filter) && small.len + 200u < output.len;
+    if (shorter || (store != nullptr && tr.truncated)) {
+        if (env->config == nullptr || fly_toml_get_bool(env->config, "guardrails.redact_secrets", true)) (void)fly_guardrails_redact_secrets(output.data, output.len);
+        /* shortcut: only the last 4 MB are saved; store files instead if longer logs matter */
+        size_t from = output.len > 4u * 1024u * 1024u ? output.len - 4u * 1024u * 1024u : 0;
+        if (fly_store_output_put(store, output.data + from, output.len - from, id) != FLY_OK) id[0] = '\0';
+    }
+    if (shorter && id[0] != '\0') {
+        fly_trunc_result_t st;
+        if (fly_truncate_tail(small.data != nullptr ? small.data : "", small.len, FLY_DEFAULT_MAX_LINES, FLY_DEFAULT_MAX_BYTES, &st) == FLY_OK) {
+            size_t before = tr.content != nullptr ? strlen(tr.content) : 0, after = strlen(st.content);
+            (void)fly_store_output_saving_add(store, filter, before > after ? before : after, after);
+            fly_trunc_result_free(&tr);
+            tr = st;
+        }
+    }
+    fly_buf_free(&small);
     fly_buf_free(&output);
 
     fly_buf_t final_text;
@@ -236,16 +263,33 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
     }
     if (exit_code != 0) {
         (void)fly_buf_append_fmt(&final_text, "%sCommand exited with code %d", final_text.len > 0 ? "\n\n" : "", exit_code);
-        if (ctx->sandbox && tr.content != nullptr && strstr(tr.content, "not permitted") != nullptr) {
-            (void)fly_buf_append_cstr(&final_text, "\n\nThis ran without asking, so fly's sandbox limited it: it can only write to the project, temp folders and "
-                                                   "package caches, and cannot read saved keys. If it needs more, tell the user they can set "
-                                                   "sandbox_allowed = false in ~/.fly/config.toml.");
+        if (sandbox && denied) {
+            *blocked = true;
+            (void)fly_buf_append_cstr(&final_text, "\n\nfly's sandbox limited this command: it can only write to the project, temp folders and package caches, and "
+                                                   "cannot read saved keys. If it needs more, tell the user. The settings are sandbox_allowed and sandbox_auto in "
+                                                   "~/.fly/config.toml.");
         }
+    }
+
+    if (id[0] != '\0') {
+        /* The GUI reads this line back: see note_shortened(). */
+        (void)fly_buf_append_fmt(&final_text, "\n\n[Output shortened from %.1f KB to %.1f KB. For all of it, read output:%s]",
+                                 (double)full_len / 1024.0, (double)(tr.content != nullptr ? strlen(tr.content) : 0) / 1024.0, id);
     }
 
     fly_status_t st = fly_tool_result_set_text(out, final_text.data != nullptr ? final_text.data : "", exit_code != 0);
     fly_buf_free(&final_text);
     fly_trunc_result_free(&tr);
+    return st;
+}
+
+static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_result_t *out) {
+    const fly_tool_env_t *env = (const fly_tool_env_t *)ctx->tool_ctx;
+    bool blocked = false;
+    fly_status_t st = bash_run(ctx, ctx->sandbox, out, &blocked);
+    if (blocked && env != nullptr && env->ask_unconfined != nullptr && env->ask_unconfined(env->tls_ctx_owner, ctx->tool_call_id, ctx->args)) {
+        st = bash_run(ctx, false, out, &blocked);
+    }
     return st;
 }
 

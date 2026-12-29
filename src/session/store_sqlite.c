@@ -279,6 +279,13 @@ static const char *SCHEMA_SQL =
     "END;";
 /* Kept out of SCHEMA_SQL: concatenated literals hit the 4095-char limit toolchains enforce. */
 static const char *TEMPLATE_SCHEMA_SQL =
+    "CREATE INDEX IF NOT EXISTS idx_blobs_age ON blobs(mime_type, created_at_ms);"
+    "CREATE TABLE IF NOT EXISTS output_savings ("
+    "  filter TEXT PRIMARY KEY,"
+    "  runs INTEGER NOT NULL,"
+    "  bytes_in INTEGER NOT NULL,"
+    "  bytes_out INTEGER NOT NULL"
+    ");"
     "CREATE TABLE IF NOT EXISTS prompt_templates ("
     "  name TEXT PRIMARY KEY,"
     "  body TEXT NOT NULL,"
@@ -936,6 +943,74 @@ fly_status_t fly_store_blob_get(
     }
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? FLY_ERR_NOT_FOUND : FLY_ERR_IO;
+}
+
+#define OUTPUT_MIME "text/x-fly-output"
+
+fly_status_t fly_store_output_put(fly_store_t *store, const char *text, size_t len, char out_id[16]) {
+    char sha[65];
+    fly_status_t s = fly_store_blob_put(store, OUTPUT_MIME, text, len, sha);
+    if (s != FLY_OK) return s;
+    snprintf(out_id, 16, "%.12s", sha);
+    sqlite3_stmt *st = nullptr;
+    /* The same output again counts as new. */
+    if (sqlite3_prepare_v2(store->db, "UPDATE blobs SET created_at_ms = ?2 WHERE sha256 = ?1 AND mime_type = '" OUTPUT_MIME "';", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, sha, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)fly_now_ms());
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return FLY_ERR_IO;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM blobs WHERE mime_type = '" OUTPUT_MIME "' AND (created_at_ms < ?1 OR rowid IN "
+                                      "(SELECT rowid FROM blobs WHERE mime_type = '" OUTPUT_MIME "' ORDER BY created_at_ms DESC, rowid DESC LIMIT -1 OFFSET 300));",
+                           -1, &st, nullptr) != SQLITE_OK) return FLY_OK; /* it is saved; the cleanup gets another chance */
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)fly_now_ms() - 30ll * 24 * 3600 * 1000);
+    (void)sqlite3_step(st);
+    sqlite3_finalize(st);
+    return FLY_OK;
+}
+
+fly_status_t fly_store_output_get(fly_store_t *store, const char *id, char **out_text, size_t *out_len) {
+    if (store == nullptr || id == nullptr || strlen(id) != 12 || strspn(id, "0123456789abcdef") != 12) return FLY_ERR_NOT_FOUND;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "SELECT data FROM blobs WHERE sha256 >= ?1 AND sha256 < ?1 || 'g' AND mime_type = '" OUTPUT_MIME "' LIMIT 1;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    fly_status_t s = rc == SQLITE_ROW ? FLY_OK : rc == SQLITE_DONE ? FLY_ERR_NOT_FOUND : FLY_ERR_IO;
+    if (s == FLY_OK) {
+        const char *data = sqlite3_column_blob(st, 0);
+        *out_len = (size_t)sqlite3_column_bytes(st, 0);
+        *out_text = fly_heap_strndup(data != nullptr ? data : "", *out_len);
+        if (*out_text == nullptr) s = FLY_ERR_NO_MEMORY;
+    }
+    sqlite3_finalize(st);
+    return s;
+}
+
+fly_status_t fly_store_output_saving_add(fly_store_t *store, const char *filter, size_t bytes_in, size_t bytes_out) {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "INSERT INTO output_savings VALUES (?1, 1, ?2, ?3) ON CONFLICT(filter) DO UPDATE SET "
+                                      "runs = runs + 1, bytes_in = bytes_in + ?2, bytes_out = bytes_out + ?3;", -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, filter, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)bytes_in);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)bytes_out);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+size_t fly_store_output_savings(fly_store_t *store, fly_output_saving_t *out, size_t cap) {
+    sqlite3_stmt *st = nullptr;
+    size_t n = 0;
+    if (store == nullptr || sqlite3_prepare_v2(store->db, "SELECT filter, runs, bytes_in, bytes_out FROM output_savings ORDER BY bytes_in - bytes_out DESC;", -1, &st, nullptr) != SQLITE_OK) return 0;
+    while (n < cap && sqlite3_step(st) == SQLITE_ROW) {
+        snprintf(out[n].filter, sizeof(out[n].filter), "%s", (const char *)sqlite3_column_text(st, 0));
+        out[n].runs = (uint64_t)sqlite3_column_int64(st, 1);
+        out[n].bytes_in = (uint64_t)sqlite3_column_int64(st, 2);
+        out[n].bytes_out = (uint64_t)sqlite3_column_int64(st, 3);
+        n++;
+    }
+    sqlite3_finalize(st);
+    return n;
 }
 
 fly_status_t fly_store_trust_get(fly_store_t *store, const char *cwd, char out_decision[16]) {
@@ -1809,6 +1884,7 @@ fly_status_t fly_store_docs_fts_search(
 
 fly_status_t fly_store_usage_by_model(
     fly_store_t             *store,
+    uint64_t                 since_ms,
     size_t                   limit,
     fly_usage_model_stat_t **out_stats,
     size_t                  *out_count
@@ -1821,13 +1897,15 @@ fly_status_t fly_store_usage_by_model(
     const char *sql =
         "SELECT COALESCE(NULLIF(model,''), 'unknown'), COUNT(*), "
         "       COALESCE(SUM(in_tokens),0), COALESCE(SUM(out_tokens),0), "
-        "       COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_total),0.0) "
-        "FROM entries WHERE total_tokens > 0 OR in_tokens > 0 OR out_tokens > 0 "
+        "       COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_total),0.0), "
+        "       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0) "
+        "FROM entries WHERE (total_tokens > 0 OR in_tokens > 0 OR out_tokens > 0) AND ts_ms >= ?2 "
         "GROUP BY COALESCE(NULLIF(model,''), 'unknown') "
         "ORDER BY SUM(total_tokens) DESC LIMIT ?1;";
     sqlite3_stmt *st = nullptr;
     if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
     sqlite3_bind_int64(st, 1, (sqlite3_int64)limit);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)since_ms);
 
     size_t cap = 8, count = 0;
     fly_usage_model_stat_t *arr = calloc(cap, sizeof(fly_usage_model_stat_t));
@@ -1849,6 +1927,8 @@ fly_status_t fly_store_usage_by_model(
         s->out_tokens = (uint64_t)sqlite3_column_int64(st, 3);
         s->total_tokens = (uint64_t)sqlite3_column_int64(st, 4);
         s->reported_cost = sqlite3_column_double(st, 5);
+        s->cache_read = (uint64_t)sqlite3_column_int64(st, 6);
+        s->cache_write = (uint64_t)sqlite3_column_int64(st, 7);
     }
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) { free(arr); return FLY_ERR_IO; }

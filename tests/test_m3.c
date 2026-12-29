@@ -203,6 +203,14 @@ static fly_status_t run_tool_helper(fly_agent_tool_t *t, const char *args_json, 
     return st;
 }
 
+#ifdef __APPLE__
+static bool say_yes(void *owner, const char *call_id, const fly_json_t *args) {
+    (void)call_id;
+    ++*(int *)owner;
+    return args != nullptr;
+}
+#endif
+
 static void test_builtin_tools(void) {
     char tmp[128];
     snprintf(tmp, sizeof(tmp), "/tmp/fly_tools_%d_%llu", (int)getpid(), (unsigned long long)fly_monotonic_ms());
@@ -298,6 +306,24 @@ static void test_builtin_tools(void) {
         fly_cancel_destroy(&cn);
         fly_arena_destroy(&ar);
     }
+    /* Asked once after a block, then it runs again with full access. */
+    int asked = 0;
+    env.ask_unconfined = say_yes;
+    env.tls_ctx_owner = &asked;
+    snprintf(proj, sizeof(proj), "%s/p/sub", home);
+    fly_arena_t ra;
+    fly_arena_init(&ra, 4096u);
+    fly_cancel_t rc;
+    CHECK(fly_cancel_init(&rc) == FLY_OK);
+    fly_json_t *rj = nullptr;
+    static const char rs[] = "{\"command\":\"cat ../../.ssh/id_x\"}";
+    CHECK(fly_json_parse(&ra, rs, strlen(rs), &rj, nullptr, 0) == FLY_OK);
+    fly_tool_exec_ctx_t rx = { .args = rj, .arena = &ra, .cancel = &rc, .tool_ctx = &env, .sandbox = true };
+    CHECK(tb.execute(&rx, &res) == FLY_OK);
+    CHECK(asked == 1 && !res.is_error && strncmp(res.content[0].as.text.text, "k", 1) == 0);
+    fly_tool_result_free(&res);
+    fly_cancel_destroy(&rc);
+    fly_arena_destroy(&ra);
     CHECK(setenv("HOME", old_home, 1) == 0);
     }
 #endif
@@ -307,6 +333,123 @@ static void test_builtin_tools(void) {
     char rm_cmd[256];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", tmp);
     (void)system(rm_cmd);
+}
+
+/* Runs one filter on made-up output, padded past the size below which nothing is shortened. */
+static char *compacted(const fly_toml_doc_t *cfg, const char *cmd, const char *raw) {
+    fly_buf_t in, out;
+    fly_buf_init(&in);
+    fly_buf_init(&out);
+    char name[48] = "";
+    bool ok = fly_buf_append_cstr(&in, raw) == FLY_OK && fly_compact_output(cfg, cmd, in.data, in.len, &out, name);
+    fly_buf_free(&in);
+    if (!ok) { fly_buf_free(&out); return nullptr; }
+    return out.data != nullptr ? fly_buf_detach(&out) : fly_heap_strdup("");
+}
+
+static void test_compact_output(void) {
+    char pad[1200];
+    memset(pad, 'p', sizeof(pad) - 1);
+    pad[sizeof(pad) - 1] = '\0';
+    char raw[4096];
+
+    /* Line numbers stay right when context goes, and a removed line that looks like a header stays. */
+    snprintf(raw, sizeof(raw), "diff --git a/x.c b/x.c\nindex 1..2 100644\n--- a/x.c\n+++ b/x.c\n@@ -10,12 +10,12 @@ int f(void)\n a\n b\n c\n--- old\n+new\n d\n e\n f\n g\n h\n i\n-z\n+y\n j\n"
+                               "diff --git a/y.c b/y.c\n--- a/y.c\n+++ b/y.c\n@@ -1 +1 @@\n-%s\n+q\n\\ No newline at end of file\n", pad);
+    char *t = compacted(nullptr, "cd /tmp && git diff HEAD", raw);
+    CHECK(t != nullptr);
+    if (t != nullptr) {
+        CHECK(strstr(t, "@@ -12 +12 @@ int f(void)\n c\n--- old\n+new\n d\n@@ -19 +19 @@\n i\n-z\n+y\n j\n") != nullptr);
+        CHECK(strstr(t, "index 1..2") == nullptr && strstr(t, "+++ b/x.c") == nullptr && strstr(t, " e\n") == nullptr);
+        CHECK(strstr(t, "[+700 more bytes]\n+q\n\\ No newline") != nullptr);
+    }
+    free(t);
+    CHECK(compacted(nullptr, "git diff -U10", raw) == nullptr);
+    CHECK(compacted(nullptr, "git diff | cat", raw) == nullptr);
+    CHECK(compacted(nullptr, "git diff && make", raw) == nullptr);
+
+    snprintf(raw, sizeof(raw), "commit 0123456789012345678901234567890123456789 (HEAD -> main)\nAuthor: Ann B <a@b.c>\nDate:   Mon Dec 28 16:20:00 2026 -0500\n\n    Subject\n\n    one\n    two\n    three\n    %s\n", pad);
+    t = compacted(nullptr, "git log -1", raw);
+    CHECK(t != nullptr && strcmp(t, "0123456789 (HEAD -> main) Ann B, Dec 28 16:20:00 2026\n    Subject\n    one\n    two\n    [+2 more lines]\n") == 0);
+    free(t);
+
+    /* Errors stay, whatever the compiler was called with. */
+    snprintf(raw, sizeof(raw), "clang -Werror -c a.c %s \\\n\t-o a.o\nmake[1]: Entering directory 'x'\na.c:1:2: error: bad\nclang: error: linker failed\n=== RUN T\n--- FAIL: T\nsame\nsame\nsame\nmake: *** [a] Error 1\n", pad);
+    t = compacted(nullptr, "make -j8 2>&1", raw);
+    CHECK(t != nullptr && strcmp(t, "a.c:1:2: error: bad\nclang: error: linker failed\n--- FAIL: T\nsame\n[the line above, 2 more times]\nmake: *** [a] Error 1\n"
+                                    "[1 compiler commands hidden]\n[2 routine progress or passed-test lines hidden]\n") == 0);
+    free(t);
+
+    /* Your own filters win over the built-in ones; a broken pattern turns one off. */
+    fly_toml_doc_t cfg;
+    char err[128];
+    static const char k_cfg[] = "[output_filters.tf]\nmatch = \"terraform plan\"\ndrop = [\"Refreshing state\", \"^p+$\"]\nmax_lines = 2\n[output_filters.bad]\nmatch = \"make\"\ndrop = [\"(\"]\n";
+    CHECK(fly_toml_parse(&cfg, k_cfg, strlen(k_cfg), err, sizeof(err)) == FLY_OK);
+    snprintf(raw, sizeof(raw), "a: Refreshing state...\n%s\none\ntwo\nPlan: 1 to add\n", pad);
+    t = compacted(&cfg, "terraform plan -no-color", raw);
+    CHECK(t != nullptr && strcmp(t, "two\nPlan: 1 to add\n[3 lines hidden by the filter \"tf\"]\n") == 0);
+    free(t);
+    CHECK(compacted(&cfg, "make", raw) == nullptr);
+    fly_toml_destroy(&cfg);
+
+    /* Through the bash tool: a shorter output only with the whole one saved, secrets masked, and readable. */
+    fly_store_t *store = nullptr;
+    CHECK(fly_store_open(":memory:", &store) == FLY_OK);
+    fly_tool_env_t env = { .cwd = "/tmp", .store = store };
+    fly_agent_tool_t tb = fly_tool_bash_make(&env), tr = fly_tool_read_make(&env);
+    fly_tool_result_t res = {};
+    CHECK(run_tool_helper(&tb, "{\"command\":\"seq 1 3000; echo sk-abcdefghijklmnopqrstuvwxyz\"}", &res) == FLY_OK);
+    const char *at = strstr(res.content[0].as.text.text, "read output:");
+    CHECK(at != nullptr && strstr(res.content[0].as.text.text, "\n999\n") == nullptr);
+    char args[96];
+    snprintf(args, sizeof(args), "{\"path\":\"%.19s\",\"offset\":999,\"limit\":1}", at != nullptr ? at + 5 : "");
+    fly_tool_result_free(&res);
+    CHECK(run_tool_helper(&tr, args, &res) == FLY_OK);
+    CHECK(!res.is_error && strncmp(res.content[0].as.text.text, "999\n", 4) == 0);
+    fly_tool_result_free(&res);
+    snprintf(strstr(args, "999"), 20, "3001,\"limit\":1}");
+    CHECK(run_tool_helper(&tr, args, &res) == FLY_OK);
+    CHECK(strncmp(res.content[0].as.text.text, "sk-****", 7) == 0);
+    fly_tool_result_free(&res);
+    CHECK(run_tool_helper(&tr, "{\"path\":\"output:000000000000\"}", &res) == FLY_OK);
+    CHECK(res.is_error);
+    fly_tool_result_free(&res);
+
+    fly_output_saving_t sv[4];
+    CHECK(fly_store_output_saving_add(store, "git diff", 100, 40) == FLY_OK && fly_store_output_saving_add(store, "git diff", 100, 60) == FLY_OK);
+    CHECK(fly_store_output_savings(store, sv, 4) == 1 && sv[0].runs == 2 && sv[0].bytes_in == 200 && sv[0].bytes_out == 100);
+    /* /short-output off: the same command then arrives whole. */
+    fly_toml_doc_t seq = {};
+    static const char seq_cfg[] = "[output_filters.seq]\nmatch = \"seq\"\nmax_lines = 5\n";
+    CHECK(fly_toml_parse(&seq, seq_cfg, strlen(seq_cfg), nullptr, 0) == FLY_OK);
+    env.config = &seq;
+    for (int off = 0; off < 2; off++) {
+        env.full_output = off;
+        CHECK(run_tool_helper(&tb, "{\"command\":\"seq 1 500\"}", &res) == FLY_OK);
+        CHECK((strstr(res.content[0].as.text.text, "\n77\n") != nullptr) == (off == 1));
+        CHECK((strstr(res.content[0].as.text.text, "[Output shortened") == nullptr) == (off == 1));
+        fly_tool_result_free(&res);
+    }
+    env.config = nullptr;
+    fly_toml_destroy(&seq);
+    /* Only the newest 300 are kept; pictures in the same table are left alone. */
+    char id[16], first[16] = "", sha[65];
+    CHECK(fly_store_blob_put(store, "image/png", "png", 3, sha) == FLY_OK);
+    for (int i = 0; i < 301; i++) {
+        char b[24];
+        int n = snprintf(b, sizeof(b), "output %d", i);
+        CHECK(fly_store_output_put(store, b, (size_t)n, id) == FLY_OK);
+        if (i == 0) snprintf(first, sizeof(first), "%s", id);
+    }
+    char *got = nullptr;
+    uint8_t *png = nullptr;
+    size_t glen = 0;
+    CHECK(fly_store_output_get(store, first, &got, &glen) == FLY_ERR_NOT_FOUND);
+    CHECK(fly_store_output_get(store, id, &got, &glen) == FLY_OK && strcmp(got, "output 300") == 0);
+    CHECK(fly_store_blob_get(store, sha, nullptr, &png, &glen) == FLY_OK);
+    free(got);
+    free(png);
+    fly_store_close(store);
 }
 
 static void test_input_history(void) {
@@ -614,6 +757,7 @@ int main(void) {
     test_input_history();
     test_truncation_prompt_and_compaction();
     test_builtin_tools();
+    test_compact_output();
 
     if (g_failures > 0) {
         fprintf(stderr, "[M3] FAILED (%d failures)\n", g_failures);

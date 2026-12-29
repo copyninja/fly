@@ -145,14 +145,36 @@ static bool config_allows(const fly_runtime_t *rt, const char *tool, const fly_j
     return ok;
 }
 
-/* A command nobody was asked about runs confined, unless config.toml says sandbox_allowed = false. */
+/* A command nobody was asked about runs confined: by default in ask and readonly mode, on request in auto mode. */
 static bool wants_sandbox(const fly_runtime_t *rt, const char *tool) {
 #ifdef __APPLE__
-    return strcmp(tool, "bash") == 0 && fly_toml_get_bool(&rt->config, "sandbox_allowed", true);
+    return strcmp(tool, "bash") == 0 && fly_toml_get_bool(&rt->config, rt->tool_mode == 0 ? "sandbox_auto" : "sandbox_allowed", rt->tool_mode != 0);
 #else
     (void)rt; (void)tool;
     return false;
 #endif
+}
+
+static void tell_why(const fly_runtime_t *rt, const char *call_id, const char *why, bool sandbox) {
+    char b[200];
+    snprintf(b, sizeof(b), sandbox ? "in sandbox: %s" : "%s", why);
+    if (rt->tool_allowed_fn != nullptr) rt->tool_allowed_fn(call_id, b, rt->approve_tool_ctx);
+}
+
+/* Runs on a tool thread. */
+static bool rt_ask_unconfined(void *owner, const char *call_id, const fly_json_t *args) {
+    const fly_runtime_t *rt = (const fly_runtime_t *)owner;
+    if (rt->approve_tool_fn == nullptr) return false;
+    fly_buf_t aj;
+    fly_buf_init(&aj);
+    bool yes = false;
+    if (fly_json_stringify(args, &aj) == FLY_OK) {
+        fly_approval_req_t req = { .tool = "bash", .args_json = aj.data, .cwd = rt->cwd, .prefix = "", .unconfined = true };
+        yes = rt->approve_tool_fn(&req, rt->approve_tool_ctx) == FLY_APPROVE_ONCE;
+    }
+    fly_buf_free(&aj);
+    if (yes) tell_why(rt, call_id, "by you, without the sandbox", false);
+    return yes;
 }
 
 /* Whether "ask" mode can skip the question. */
@@ -249,12 +271,17 @@ static fly_status_t rt_before_tool_call(
                 return FLY_OK;
             }
             out->sandbox = wants_sandbox(rt, tc->name);
+            tell_why(rt, tc->id, why, out->sandbox);
+        }
+        if (rt->tool_mode == 0 && wants_sandbox(rt, tc->name)) {
+            out->sandbox = true;
+            tell_why(rt, tc->id, "auto mode", true);
         }
         if (rt->tool_mode == 1 && !is_quiet_tool(tc->name)) {
             if (allowed_unasked(rt, tc->name, args, why, sizeof(why))) {
                 FLY_LOGI("guard", "ran %s without asking: %s", tc->name, why);
                 out->sandbox = wants_sandbox(rt, tc->name);
-                if (rt->tool_allowed_fn != nullptr) rt->tool_allowed_fn(tc->id, why, rt->approve_tool_ctx);
+                tell_why(rt, tc->id, why, out->sandbox);
             } else {
                 if (rt->approve_tool_fn == nullptr) {
                     out->block = true;
@@ -1065,6 +1092,7 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
         .max_retries = 3u,
         .base_delay_ms = 2000u,
         .max_delay_ms = 60000u,
+        .no_prompt_cache = !fly_toml_get_bool(&rt->config, "prompt_cache", true),
     };
 
     /* Resolve API key: CLI override -> env -> SQLite auth table -> fallback file. */
@@ -1202,6 +1230,8 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
         .tls_ctx_owner = rt,
         .config = &rt->config,
         .store = rt->store,
+        .full_output = !fly_toml_get_bool(&rt->config, "short_output", true),
+        .ask_unconfined = rt_ask_unconfined,
     };
     const char *tmode = fly_toml_get_str(&rt->config, "tool_mode", "auto");
     if (strcmp(tmode, "ask") == 0) rt->tool_mode = 1;

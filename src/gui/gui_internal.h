@@ -578,6 +578,7 @@ typedef struct gui_app {
     char                   approval_prefix[64]; /* what "always allow" can offer; see fly_approval_req_t */
     bool                   approval_can_exact;
     bool                   approval_can_tool;
+    bool                   approval_unconfined;
     int                    approval_slot;
     char                   approval_tool[64];
     char                   approval_cwd[1024];

@@ -1,4 +1,5 @@
 #include "fly/module.h"
+#include "fly/store.h"
 #include "tool_common.h"
 
 static char *read_file_all(const char *path, size_t *out_len) {
@@ -36,7 +37,14 @@ static fly_status_t tool_read_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
     fly_tool_resolve_path(env != nullptr ? env->cwd : ".", p->as.string.ptr, abs_path, sizeof(abs_path));
 
     size_t total_len = 0;
-    char *raw = read_file_all(abs_path, &total_len);
+    char *raw = nullptr;
+    if (env != nullptr && env->store != nullptr && strncmp(p->as.string.ptr, "output:", 7) == 0) {
+        if (fly_store_output_get(env->store, p->as.string.ptr + 7, &raw, &total_len) != FLY_OK) {
+            return fly_tool_result_set_text(out, "That saved output is gone (fly keeps the newest 300 for 30 days). Run the command again.", true);
+        }
+    } else {
+        raw = read_file_all(abs_path, &total_len);
+    }
     if (raw == nullptr) {
         char msg[4200];
         snprintf(msg, sizeof(msg), "Cannot read file: %s (%s)", p->as.string.ptr, strerror(errno));

@@ -32,7 +32,7 @@ Concise map of `fly` (Pi core in C23 with a single-binary Clay + SDL_GPU + HarfB
 | Path | Responsibility |
 | --- | --- |
 | `include/fly/` | Public C23 headers (`api.h`, `store.h`, `tools.h`, `docs.h`, `http.h`, `runtime.h`, etc.) |
-| `src/modules/tools/` | Built-in tools: `read.c`, `bash.c`, `edit.c`, `write.c`, `search.c` (`glob`/`grep`/`ls`), `web.c` (`web_search`/`web_fetch`), `docs.c` (`fly_docs`). `bash.c` confines calls with `ctx->sandbox` set (commands that ran unasked, macOS only) |
+| `src/modules/tools/` | Built-in tools: `read.c`, `bash.c`, `edit.c`, `write.c`, `search.c` (`glob`/`grep`/`ls`), `web.c` (`web_search`/`web_fetch`), `docs.c` (`fly_docs`), `compact.c` (shortens command output; the full text is saved as `output:<id>`). `bash.c` confines calls with `ctx->sandbox` set (commands that ran unasked, macOS only) |
 | `src/modules/ext/` | `stdio_tools.c` (JSONL-over-stdio), `mcp_client.c` (pure-C23 JSON-RPC 2.0 MCP client) |
 | `src/modules/providers/` | `anthropic.c`, `openai_compat.c`, `openai_responses.c` |
 | `src/core/allow.c` | Which shell commands may run unasked in `ask` mode: strict parser, read-only list, rule matching, and which "starts with" rule to offer. Anything it does not understand must end in "ask" |
@@ -113,7 +113,7 @@ make tsan                 # TSan
 - **macOS Finder launch cwd:** Double-clicking `fly.app` launches with `cwd = "/"`. Guard against `"/"` when defaulting user directories (see `fly_export_resolve_dir()`).
 - **SDL3 callbacks:** `SDL_ShowOpenFolderDialog` and `SDL_ShowSaveFileDialog` may invoke callbacks off the main thread — always push results through `ui_ev_queue_t` (`UI_EV_EXPORT_DIR`, `UI_EV_WORKSPACE_DIR`, `UI_EV_SAVE_DONE`) instead of mutating `gui_app_t` directly.
 - **Config persistence:** `persist_config_toml()` rewrites `~/.fly/config.toml` atomically — always call both `fly_runtime_profiles_write_toml()` and `fly_runtime_mcp_write_toml()` so saved profiles and `[mcp]` servers are preserved.
-- **Counts:** `fly.modules` registers **15** default modules (12 core + 3 from `ext/`); `collect_slash_items()` returns **65** built-in slash items.
+- **Counts:** `fly.modules` registers **15** default modules (12 core + 3 from `ext/`); `collect_slash_items()` returns **66** built-in slash items.
 - **NanoSVG:** Does not render `<text>` inside SVGs; malformed SVGs fall back to syntax-highlighted source.
 - **macOS `clang`/`python3` sandbox:** On this environment, `clang`, `python3`, network calls, and paths outside the workspace need elevated access outside the sandbox. Keep `make` invocations clean and single-purpose.
 - **Test hygiene:** `fly_gui_self_test()` asserts zero missing glyphs across all 9 Indic scripts, Kannada conjunct clustering (`ಕ್ಷ`), layout pinning under 3200px overflow, `viz`, `widget`, `syntax` (temp-file diff apply/revert), `svg`, `image` (`stb_image` BMP+PNG), `markdown`, `links`, `export`, `editing`, `slash`, `favorites` (`:memory:` SQLite), and `docs` (embedded + FTS5). Keep adding a focused check here whenever adding a GUI module.

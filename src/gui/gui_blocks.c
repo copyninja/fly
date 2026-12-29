@@ -18,6 +18,7 @@ void fly_blocks_init(fly_block_stream_t *bs) {
 void fly_blocks_clear(fly_block_stream_t *bs) {
     for (size_t i = 0; i < bs->count; i++) {
         free(bs->items[i].text);
+        free(bs->items[i].other_text);
         free(bs->items[i].args);
         if (bs->items[i].viz_free && bs->items[i].viz_data) {
             bs->items[i].viz_free(bs->items[i].viz_data);
@@ -333,6 +334,19 @@ fly_ui_block_t *fly_blocks_tool_start(fly_block_stream_t *bs, const char *tool, 
     return blk;
 }
 
+/* Reads the line the bash tool adds when it shortened an output. */
+static void note_shortened(fly_ui_block_t *blk) {
+    if (strcmp(blk->title, "bash") != 0 || !blk->text) return;
+    const char *at = nullptr;
+    for (const char *s = blk->text; (s = strstr(s, "\n[Output shortened from ")) != nullptr; s++) at = s;
+    double from = 0.0, to = 0.0;
+    char id[16] = "";
+    if (!at || sscanf(at, "\n[Output shortened from %lf KB to %lf KB. For all of it, read output:%12[0-9a-f]]", &from, &to, id) != 3) return;
+    snprintf(blk->output_id, sizeof(blk->output_id), "%s", id);
+    size_t n = strlen(blk->meta);
+    snprintf(blk->meta + n, sizeof(blk->meta) - n, " · %.1f KB to %.1f KB", from, to);
+}
+
 void fly_block_tool_end(fly_ui_block_t *blk, const char *output, bool is_error) {
     blk->is_running = false;
     blk->is_error = is_error;
@@ -340,6 +354,7 @@ void fly_block_tool_end(fly_ui_block_t *blk, const char *output, bool is_error) 
     blk->dur_ms = (uint32_t)(fly_now_ms() - blk->start_ms);
     double sec = (double)blk->dur_ms / 1000.0;
     snprintf(blk->meta, sizeof(blk->meta), "%s · %.1fs", is_error ? "failed" : "ok", sec);
+    note_shortened(blk);
     /* A finished edit is shown as its diff. */
     const char *body = blk->args ? strstr(blk->args, "\n\n") : nullptr;
     if (!is_error && strcmp(blk->title, "edit") == 0 && blk->file_path[0] && body &&
@@ -418,9 +433,10 @@ bool fly_blocks_tool_self_test(void) {
     es[0].kind = FLY_ENTRY_MESSAGE; es[0].role = FLY_ROLE_ASSISTANT;
     es[0].payload = (char *)"[{\"k\":\"tool_call\",\"id\":\"t9\",\"name\":\"bash\",\"args\":\"{\\\"command\\\":\\\"ls\\\"}\"}]";
     es[1].kind = FLY_ENTRY_MESSAGE; es[1].role = FLY_ROLE_TOOL_RESULT;
-    es[1].tool_call_id = (char *)"t9"; es[1].tool_name = (char *)"bash"; es[1].text_body = (char *)"a.c";
+    es[1].tool_call_id = (char *)"t9"; es[1].tool_name = (char *)"bash"; es[1].text_body = (char *)"a.c\n\n[Output shortened from 48.0 KB to 12.5 KB. For all of it, read output:0123456789ab]";
     fly_blocks_load_entries(&bs, es, 2);
-    ok = ok && bs.count == 1 && strcmp(bs.items[0].summary, "ls") == 0;
+    ok = ok && bs.count == 1 && strcmp(bs.items[0].summary, "ls") == 0 &&
+         strcmp(bs.items[0].output_id, "0123456789ab") == 0 && strstr(bs.items[0].meta, "48.0 KB to 12.5 KB");
     fly_blocks_destroy(&bs);
     return ok;
 }
@@ -459,6 +475,7 @@ void fly_blocks_load_entries(fly_block_stream_t *bs, const fly_entry_record_t *e
             if (!is_diff) load_tool_input(tb, entries, i);
             tb->is_error = e->is_error;
             snprintf(tb->meta, sizeof(tb->meta), "%s", e->is_error ? "failed" : "ok");
+            note_shortened(tb);
         }
     }
 }

@@ -19,6 +19,7 @@ static fly_status_t build_anthropic_body(
     const fly_model_t       *model,
     const fly_transcript_t  *tr,
     const fly_stream_opts_t *opts,
+    bool                     cache,
     fly_buf_t               *out_body
 ) {
     fly_json_t *root = fly_json_new_object(arena);
@@ -60,7 +61,7 @@ static fly_status_t build_anthropic_body(
         (void)fly_json_obj_set(arena, sb, "type", fly_json_new_string(arena, "text", 4));
         (void)fly_json_obj_set(arena, sb, "text", fly_json_new_string(arena, sys_text.data, sys_text.len));
         (void)fly_json_obj_set(arena, cc, "type", fly_json_new_string(arena, "ephemeral", 9));
-        (void)fly_json_obj_set(arena, sb, "cache_control", cc);
+        if (cache) (void)fly_json_obj_set(arena, sb, "cache_control", cc);
         (void)fly_json_arr_push(arena, sarr, sb);
         (void)fly_json_obj_set(arena, root, "system", sarr);
     }
@@ -83,7 +84,7 @@ static fly_status_t build_anthropic_body(
             } else {
                 (void)fly_json_obj_set(arena, to, "input_schema", fly_json_new_object(arena));
             }
-            if (i + 1 == tools_len) {
+            if (cache && i + 1 == tools_len) {
                 fly_json_t *tcc = fly_json_new_object(arena);
                 (void)fly_json_obj_set(arena, tcc, "type", fly_json_new_string(arena, "ephemeral", 9));
                 (void)fly_json_obj_set(arena, to, "cache_control", tcc);
@@ -173,6 +174,21 @@ static fly_status_t build_anthropic_body(
 
         (void)fly_json_obj_set(arena, mo, "content", carr);
         (void)fly_json_arr_push(arena, msgs, mo);
+    }
+    /* Cache the conversation too. The mark on the newest message saves it for the next request; the one before finds what the last request saved. */
+    size_t marks = cache ? 2 : 0;
+    for (size_t i = msgs->as.array.len; i-- > 0 && marks > 0;) {
+        const fly_json_t *role = fly_json_obj_get(msgs->as.array.items[i], "role"), *blocks = fly_json_obj_get(msgs->as.array.items[i], "content");
+        if (role->as.string.ptr[0] != 'u' || blocks->as.array.len == 0) continue;
+        /* Results of tools that ran together form one step, so mark only the last of them. */
+        if (marks == 1 && i + 1 < msgs->as.array.len && fly_json_obj_get(msgs->as.array.items[i + 1], "role")->as.string.ptr[0] == 'u') continue;
+        fly_json_t *last = blocks->as.array.items[blocks->as.array.len - 1];
+        const fly_json_t *text = fly_json_obj_get(last, "text");
+        if (text != nullptr && text->as.string.len == 0) continue; /* the API refuses a mark on empty text */
+        fly_json_t *cc = fly_json_new_object(arena);
+        (void)fly_json_obj_set(arena, cc, "type", fly_json_new_string(arena, "ephemeral", 9));
+        (void)fly_json_obj_set(arena, last, "cache_control", cc);
+        marks--;
     }
     (void)fly_json_obj_set(arena, root, "messages", msgs);
     return fly_json_stringify(root, out_body);
@@ -372,7 +388,7 @@ fly_status_t fly_provider_anthropic_stream(
     fly_arena_init(&arena, 8192u);
     fly_buf_t body;
     fly_buf_init(&body);
-    fly_status_t bst = build_anthropic_body(&arena, model, transcript, opts, &body);
+    fly_status_t bst = build_anthropic_body(&arena, model, transcript, opts, rt == nullptr || !rt->no_prompt_cache, &body);
     fly_arena_destroy(&arena);
     if (bst != FLY_OK) {
         fly_buf_free(&body);

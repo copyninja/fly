@@ -57,6 +57,9 @@ typedef struct fly_usage {
     fly_cost_t cost;
 } fly_usage_t;
 
+/* OpenAI counts cached tokens inside the input. Moves them out, so `input` means the same for every provider. */
+void fly_usage_split_cached(fly_usage_t *u, const fly_json_t *details);
+
 typedef struct fly_tool_call {
     char *id;
     char *name;

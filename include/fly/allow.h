@@ -19,6 +19,9 @@ fly_allow_t fly_allow_check(const char *cmd, const char *cwd, const fly_allow_ru
 /* The "starts with" rule to offer for a command, and the folder it is for. False = only this exact command can be allowed. */
 bool fly_allow_offer(const char *cmd, const char *cwd, char *out_prefix, size_t prefix_cap, char out_dir[1024]);
 
+/* The words of a command that is only one command, after an optional "cd <folder> &&". False = more than that, or not understood. */
+bool fly_allow_only_command(const char *cmd, char *out, size_t cap);
+
 /* The folder a rule is saved under: symlinks resolved, and an isolated pane copy counts as the repo it came from. */
 bool fly_allow_dir(const char *cwd, char out[1024]);
 

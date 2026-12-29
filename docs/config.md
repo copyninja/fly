@@ -20,10 +20,13 @@ style            = "crisp"              # crisp (Linear/Raycast) | warm (Claude/
 syntax_theme     = "auto"               # auto | tokyo-night | github-dark | dracula | gruvbox-dark | catppuccin-mocha | github-light | solarized-light | catppuccin-latte | gruvbox-light
 reduced_motion   = false                # disable pulsing animations
 zoom             = 1.0                  # text size, 0.7 to 2.5 (saved by Cmd+= / Cmd+-)
-daily_budget_usd = 0.0                  # optional soft warning threshold in /stats (>0 enables)
+daily_budget_usd = 0.0                  # warn in /stats when today's estimated cost passes this (>0 enables)
 tool_mode        = "auto"               # auto | ask | readonly (saved by /mode and the footer; see below)
 tool_allow       = ""                   # optional CSV: a tool ("mcp__github__*"), "bash:make test" or "write:docs/"
-sandbox_allowed  = true                 # macOS: limit commands that run without asking (see below)
+sandbox_allowed  = true                 # macOS: limit commands that run without asking in ask and readonly mode (see below)
+sandbox_auto     = false                # macOS: the same limits for every bash command in auto mode
+short_output     = true                 # shorten long command output before the model reads it (saved by /short-output; see below)
+prompt_cache     = true                 # Claude only: reuse the earlier conversation at a lower price (writing the cache costs 1.25x input; restart to apply)
 tool_deny        = ""                   # optional CSV globs always blocked (e.g. "bash:rm -rf")
 # Optional fast/cheap auxiliary model for auto session titling & /compact
 # aux_provider   = "openai-completions"
@@ -109,14 +112,38 @@ A rule trusts whatever the command does: allowing `make test` allows anything th
 
 ### The sandbox for commands that run unasked (macOS)
 
-A `bash` command that runs without asking in `ask` or `readonly` mode is confined with `sandbox-exec`:
+A `bash` command that runs without asking in `ask` or `readonly` mode is confined with `sandbox-exec`. Set `sandbox_auto = true` to do the same for every `bash` command in `auto` mode. Confined commands show `allowed in sandbox:` and the reason.
 
 - **Can write to:** the project (its git repository, or the workspace folder), temp folders, and the caches in `~/Library/Caches`, `~/.cache`, `~/.npm`, `~/.cargo/registry`, `~/.cargo/git` and `~/go/pkg`. If the workspace is your home folder or above it, only the temp folders and caches.
 - **Cannot write to:** the project's `.git/hooks` and `.git/config`.
 - **Cannot read or write:** `~/.fly`, `~/.ssh` (except `config` and `known_hosts`), `~/.aws`, `~/.gnupg`, `~/.config/gh` and `~/.netrc`.
 - **Cannot:** open apps, send Apple events, or use `launchctl`.
 
-Network access and reading other files stay open, so this limits damage but does not stop a command from sending your code somewhere. Commands you approve one at a time, `!` commands, and everything in `auto` mode are not confined. Tools that start their own sandbox (such as `swift build`) fail inside it. Set `sandbox_allowed = false` to turn it off.
+Network access and reading other files stay open, so this limits damage but does not stop a command from sending your code somewhere. Commands you approve one at a time and `!` commands are not confined, and neither is `auto` mode unless you turn it on. Tools that start their own sandbox (such as `swift build`) fail inside it. Set `sandbox_allowed = false` to turn it off.
+
+When the sandbox blocks something and the command fails, the GUI asks whether to run it again without the sandbox. It then starts over from the beginning, so anything it already did happens twice. `--print`, `--mode json` and `--mode rpc` cannot ask, so the command stays failed.
+
+## Short Output
+
+The model reads a shorter version of what these commands print, when run on their own (`cd folder &&` in front is fine):
+
+- `git diff`, `git show`: one line of context around each change instead of three. Changes in lock files and minified files are cut after about 40 lines.
+- `git log`: one line per commit and the first three lines of its message, subject included. `git status`: no hints.
+- `make`, `ninja`, `cmake --build`, `ctest`, `cargo`, `go`, `npm`/`pnpm`/`yarn` builds and tests, `pytest`, `pip install`: compiler commands, progress and passed tests are counted instead of listed. Errors and anything unknown stay.
+
+Lines over 500 bytes are cut. Output under 1 KB, piped commands, and your own `!` commands are never shortened.
+
+The tool row shows the size before and after, and **Show full output** shows the original (up to 2,000 lines). The model can read all of it with `read` and the path `output:<id>`. fly saves it first, with known secret formats masked, in `~/.fly/fly.db`: the newest 300 outputs, up to 30 days and 4 MB each. Deleting a session does not delete them earlier. Output over the 50 KB or 2,000 line limit is saved the same way, for any command. `/stats` shows how much was saved.
+
+`/short-output off` turns this off from the next command on, in every pane, and saves `short_output = false`. Without the GUI, set that yourself. You can also add filters for other commands. Yours win over the built-in ones:
+
+```toml
+[output_filters.terraform]
+match     = "terraform plan"            # the words the command starts with
+drop      = ["Refreshing state", "^$"]  # hide lines matching any of these (extended regular expressions)
+# keep    = ["^Plan:", "^  # "]         # or show only lines matching one of these
+max_lines = 100                         # then only the last 100
+```
 
 ## Built-in Tools
 

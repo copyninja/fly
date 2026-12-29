@@ -3,6 +3,7 @@
 
 #include "fly/agent.h"
 #include "fly/base.h"
+#include "fly/toml.h"
 
 /* Exact defaults matching ../pi/packages/coding-agent/src/core/tools/truncate.ts. */
 constexpr size_t FLY_DEFAULT_MAX_LINES = 2000u;
@@ -26,6 +27,9 @@ void                       fly_trunc_result_free(fly_trunc_result_t *r);
 [[nodiscard]] fly_status_t fly_truncate_head(const char *content, size_t len, size_t max_lines, size_t max_bytes, fly_trunc_result_t *out);
 [[nodiscard]] fly_status_t fly_truncate_tail(const char *content, size_t len, size_t max_lines, size_t max_bytes, fly_trunc_result_t *out);
 
+/* Shortens output of a command it knows. False = leave it alone. `name` gets the filter used. */
+bool fly_compact_output(const fly_toml_doc_t *cfg, const char *cmd, const char *raw, size_t len, fly_buf_t *out, char name[48]);
+
 /* Per-path file mutation serialization queue (prevents parallel edit/write races). */
 typedef struct fly_mutation_queue fly_mutation_queue_t;
 [[nodiscard]] fly_mutation_queue_t *fly_mutation_queue_create(void);
@@ -34,7 +38,6 @@ void                                fly_mutation_queue_lock(fly_mutation_queue_t
 void                                fly_mutation_queue_unlock(fly_mutation_queue_t *q, const char *path);
 
 typedef struct fly_tls_ctx fly_tls_ctx_t;
-typedef struct fly_toml_doc fly_toml_doc_t;
 typedef struct fly_store fly_store_t;
 
 typedef struct fly_tool_env {
@@ -44,6 +47,8 @@ typedef struct fly_tool_env {
     void                 *tls_ctx_owner;
     const fly_toml_doc_t *config;
     fly_store_t          *store;
+    _Atomic bool          full_output; /* /short-output off; the GUI may flip it during a command */
+    bool                (*ask_unconfined)(void *owner, const char *call_id, const fly_json_t *args); /* may the blocked command run again without the sandbox? owner = tls_ctx_owner */
 } fly_tool_env_t;
 
 /* Built-in v1 default coding tools (read, bash, edit, write, web_search, web_fetch). */

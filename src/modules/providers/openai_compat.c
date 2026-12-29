@@ -222,6 +222,7 @@ static int oai_on_sse(const fly_sse_event_t *ev, void *ctx) {
         if (in_n != nullptr && in_n->kind == FLY_JSON_NUMBER) sc->partial.usage.input = (uint64_t)in_n->as.number;
         if (out_n != nullptr && out_n->kind == FLY_JSON_NUMBER) sc->partial.usage.output = (uint64_t)out_n->as.number;
         if (tot_n != nullptr && tot_n->kind == FLY_JSON_NUMBER) sc->partial.usage.total_tokens = (uint64_t)tot_n->as.number;
+        fly_usage_split_cached(&sc->partial.usage, fly_json_obj_get(u, "prompt_tokens_details"));
     }
 
     const fly_json_t *choices = fly_json_obj_get(root, "choices");

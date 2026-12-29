@@ -1240,6 +1240,7 @@ static int gui_approve_tool_cb(const fly_approval_req_t *req, void *ctx) {
     snprintf(app->approval_prefix, sizeof(app->approval_prefix), "%s", req->prefix ? req->prefix : "");
     app->approval_can_exact = req->can_exact;
     app->approval_can_tool = req->can_tool;
+    app->approval_unconfined = req->unconfined;
     pthread_mutex_unlock(&app->approval_mu);
 
     ui_ev_push(&app->evq, UI_EV_APPROVAL_REQ, nullptr, nullptr, false);
@@ -1536,6 +1537,39 @@ static void *compact_worker_main(void *arg) {
     ui_ev_push(&app->evq, UI_EV_COMPACT_DONE, hdr, msg, st != FLY_OK);
     free(summary);
     return nullptr;
+}
+
+/* Swap between what the model got and the saved full output. */
+static void toggle_full_output(gui_app_t *app, fly_ui_block_t *blk) {
+    if (!blk->other_text) {
+        char *full = nullptr;
+        size_t len = 0;
+        fly_trunc_result_t tr = {};
+        if (fly_store_output_get(app->rt->store, blk->output_id, &full, &len) != FLY_OK) {
+            snprintf(app->status_msg, sizeof(app->status_msg), "The full output is no longer saved");
+            return;
+        }
+        fly_buf_t b;
+        fly_buf_init(&b);
+        /* shortcut: the start only, because every line shown is laid out each frame; page through it if that is not enough */
+        fly_status_t st = fly_truncate_head(full, len, FLY_DEFAULT_MAX_LINES, 256u * 1024u, &tr);
+        if (st == FLY_OK) st = fly_buf_append_cstr(&b, tr.content);
+        if (st == FLY_OK && tr.truncated) st = fly_buf_append_fmt(&b, "\n\n[First %zu of %zu lines]", tr.output_lines, tr.total_lines);
+        fly_trunc_result_free(&tr);
+        free(full);
+        blk->other_len = b.len;
+        if (st != FLY_OK || !b.data) { fly_buf_free(&b); return; }
+        blk->other_text = fly_buf_detach(&b);
+    }
+    char *t = blk->text;
+    size_t n = blk->len;
+    blk->text = blk->other_text;
+    blk->len = blk->other_len;
+    blk->cap = blk->len + 1;
+    blk->other_text = t;
+    blk->other_len = n;
+    blk->output_full = !blk->output_full;
+    app->sel_active = false; /* its positions belong to the other text */
 }
 
 static const char *tool_result_text(const fly_tool_result_t *r) {
@@ -4001,6 +4035,7 @@ static bool dispatch_mini_app_action(gui_app_t *app, fly_widget_tree_t **tree_sl
 }
 
 static bool set_tool_mode(gui_app_t *app, const char *mode);
+static void set_short_output(gui_app_t *app, bool on);
 static void template_insert(gui_app_t *app, const char *name, const char *body);
 static void composer_submit(gui_app_t *app);
 
@@ -5463,9 +5498,10 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         uint32_t win = app->rt->agent.config.model.context_window > 0 ? app->rt->agent.config.model.context_window : 200000u;
         double pct = ((double)est / (double)win) * 100.0;
         const fly_usage_t *u = &app->rt->session_usage;
-        double shown_cost = u->cost.total > 0.0
-                                ? u->cost.total
-                                : fly_usage_estimate_cost(app->rt->model_buf, u->input, u->output);
+        double cost = 0.0;
+        char cost_lbl[32];
+        if (fly_usage_cost(app->rt->model_buf, u, &cost)) snprintf(cost_lbl, sizeof(cost_lbl), "`$%.4f`", cost);
+        else snprintf(cost_lbl, sizeof(cost_lbl), "no price known");
         char md[1152];
         snprintf(md, sizeof(md),
                  "## Session Stats\n\n"
@@ -5478,7 +5514,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
                  "| Input tokens | `%llu` |\n"
                  "| Output tokens | `%llu` |\n"
                  "| Cache read / write | `%llu / %llu` |\n"
-                 "| Cost (%s) | `$%.4f` |\n"
+                 "| Cost (%s) | %s |\n"
                  "| Messages in memory | `%zu` |\n",
                  app->rt->provider_buf, app->rt->model_buf,
                  app->rt->cwd[0] ? app->rt->cwd : "/",
@@ -5490,7 +5526,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
                  (unsigned long long)u->cache_read,
                  (unsigned long long)u->cache_write,
                  u->cost.total > 0.0 ? "reported" : "est.",
-                 shown_cost,
+                 cost_lbl,
                  app->rt->agent.messages_len);
         fly_blocks_append_markdown(&app->blocks, md);
         char csum[256] = "";
@@ -5500,10 +5536,23 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         fly_viz_chart_t *sp = fly_usage_build_daily_sparkline(app->rt->store, &today_cost);
         if (sp) fly_blocks_push_viz(&app->blocks, FLY_BLK_CHART, sp->title, sp, fly_viz_chart_free);
         if (csum[0]) fly_blocks_append_markdown(&app->blocks, csum);
+        fly_output_saving_t sv[12];
+        size_t svn = fly_store_output_savings(app->rt->store, sv, 12);
+        if (svn > 0) {
+            fly_buf_t sb;
+            fly_buf_init(&sb);
+            (void)fly_buf_append_cstr(&sb, "## Short Output\n\n| Command | Runs | Before | After | Saved |\n| --- | --- | --- | --- | --- |\n");
+            for (size_t i = 0; i < svn; i++) {
+                (void)fly_buf_append_fmt(&sb, "| `%s` | %llu | %.1f KB | %.1f KB | %.0f%% |\n", sv[i].filter, (unsigned long long)sv[i].runs, (double)sv[i].bytes_in / 1024.0,
+                                         (double)sv[i].bytes_out / 1024.0, sv[i].bytes_in > 0 ? 100.0 * (1.0 - (double)sv[i].bytes_out / (double)sv[i].bytes_in) : 0.0);
+            }
+            if (sb.data) fly_blocks_append_markdown(&app->blocks, sb.data);
+            fly_buf_free(&sb);
+        }
         double budget = fly_toml_get_float(&app->rt->config, "daily_budget_usd", 0.0);
         if (budget > 0.0 && today_cost > budget) {
             char bw[192];
-            snprintf(bw, sizeof(bw), "**Budget warning:** Today's reported spend (`$%.3f`) exceeds `daily_budget_usd = %.2f`.", today_cost, budget);
+            snprintf(bw, sizeof(bw), "**Budget warning:** Today's estimated spend (`$%.3f`) exceeds `daily_budget_usd = %.2f`.", today_cost, budget);
             fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Budget Alert", bw, false);
         }
         app->auto_scroll = true;
@@ -5542,6 +5591,17 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
         }
         if (!set_tool_mode(app, next)) {
             fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Mode", "Usage: /mode [auto|ask|readonly]", false);
+            app->auto_scroll = true;
+        }
+        return;
+    }
+    if (strcmp(raw, "/short-output") == 0 || strncmp(raw, "/short-output ", 14) == 0) {
+        const char *arg = raw + 13;
+        while (*arg == ' ') arg++;
+        if (!arg[0] || strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
+            set_short_output(app, arg[0] ? strcmp(arg, "on") == 0 : app->rt->tool_env.full_output);
+        } else {
+            fly_blocks_push(&app->blocks, FLY_BLK_ERROR, "Short output", "Usage: /short-output [on|off]", false);
             app->auto_scroll = true;
         }
         return;
@@ -5810,7 +5870,7 @@ static bool persist_skip_managed_key(const char *k) {
     if (!k) return true;
     static const char *const k_exact[] = {
         "default_provider", "default_model", "base_url", "thinking_level",
-        "theme", "style", "syntax_theme", "active_profile", "mcp.commands", "tool_mode", "zoom",
+        "theme", "style", "syntax_theme", "active_profile", "mcp.commands", "tool_mode", "zoom", "short_output",
     };
     for (size_t i = 0; i < sizeof(k_exact) / sizeof(k_exact[0]); i++) {
         if (strcmp(k, k_exact[i]) == 0) return true;
@@ -5849,6 +5909,7 @@ static bool persist_config_toml(const fly_runtime_t *rt, const char *prov, const
     write_toml_escaped(fp, "base_url", base_url);
     write_toml_escaped(fp, "thinking_level", thinking_name(rt->agent.config.thinking_level));
     write_toml_escaped(fp, "tool_mode", tool_mode_name(rt->tool_mode));
+    if (rt->tool_env.full_output) fprintf(fp, "short_output = false\n");
     if (g_zoom_save != 1.0f) fprintf(fp, "zoom = %.2f\n", (double)g_zoom_save);
     /* Theme & visual vibe preferences persisted alongside core config. */
     if (g_theme_save_str[0]) write_toml_escaped(fp, "theme", g_theme_save_str);
@@ -5903,6 +5964,18 @@ static bool set_tool_mode(gui_app_t *app, const char *mode) {
     bool ok = persist_config_toml(app->rt, app->rt->provider_buf, app->rt->model_buf, app->rt->base_url_buf);
     snprintf(app->status_msg, sizeof(app->status_msg), ok ? "Tool mode: %s" : "Tool mode: %s (not saved)", mode);
     return true;
+}
+
+static void set_short_output(gui_app_t *app, bool on) {
+    app->rt->tool_env.full_output = !on;
+    for (int s = 0; s < 4; s++) {
+        if (!app->qworkers[s].mu_init) continue;
+        pthread_mutex_lock(&app->qworkers[s].mu);
+        if (app->qworkers[s].live_rt) app->qworkers[s].live_rt->tool_env.full_output = !on;
+        pthread_mutex_unlock(&app->qworkers[s].mu);
+    }
+    bool ok = persist_config_toml(app->rt, app->rt->provider_buf, app->rt->model_buf, app->rt->base_url_buf);
+    snprintf(app->status_msg, sizeof(app->status_msg), "Short output: %s%s", on ? "on" : "off, the model reads full output", ok ? "" : " (not saved)");
 }
 
 static void add_mcp_server(gui_app_t *app) {
@@ -7767,6 +7840,7 @@ int collect_slash_items(const fly_runtime_t *rt, const char *query, slash_item_t
         { "/worktree",        "/worktree [on|off|diff|clean]",  "Isolate 2x2 panes in git worktrees",         "git",     false },
         { "/stop",            "/stop",                          "Stop every running agent, including panes",  "session", false },
         { "/mode",            "/mode [auto|ask|readonly]",      "Set tool permission / approval mode",        "builtin", false },
+        { "/short-output",    "/short-output [on|off]",         "Shorten command output for the model",       "builtin", false },
         { "/title",           "/title [custom name]",           "Summarize or rename current session title",  "session", false },
         { "/theme",           "/theme [system|dark|light]",     "Switch OS-synced, dark, or light theme",     "ui",      false },
         { "/vibe",            "/vibe [crisp|warm]",             "Switch Crisp (Linear) vs Warm (Editorial)",  "ui",      false },
@@ -7964,6 +8038,7 @@ int collect_palette_items(gui_app_t *app, palette_item_t *out, int max_items) {
         { "Review changes",                  "/changes", "/changes" },
         { "Switch model or provider",        "/models",  "/models" },
         { "Change tool approval mode",       "/mode",    "/mode" },
+        { "Short output: on or off",         "/short-output", "/short-output" },
         { "Find in this session",            FLY_MOD_LABEL "+Shift+F", "/find" },
         { "Search prompt history",           "Ctrl+R",   "@history" },
         { "Import shell history",            "/history import", "/history import" },
@@ -8349,6 +8424,7 @@ static void delete_block_by_id(gui_app_t *app, uint32_t id) {
         if (app->pinned_block_id == id) app->pinned_block_id = 0;
         if (app->selected_block_id == id) app->selected_block_id = 0;
         free(b->text);
+        free(b->other_text);
         free(b->args);
         if (b->viz_data && b->viz_free) b->viz_free(b->viz_data);
         if (i + 1 < app->blocks.count) {
@@ -8603,7 +8679,7 @@ static Clay_String fit_text(gui_app_t *app, const char *text, uint16_t font, uin
  * shortcut: counts are cached and rebuilt on cwd/session/tool changes or when the tab is clicked again;
  * a /allow or /trust typed in the composer therefore shows up after switching tabs. */
 
-enum { CACT_ALLOW, CACT_GUARDRAILS, CACT_MCP, CACT_SKILLS, CACT_CONFIG, CACT_MODE, CACT_TRUST, CACT_CWD, CACT_COUNT };
+enum { CACT_ALLOW, CACT_GUARDRAILS, CACT_MCP, CACT_SKILLS, CACT_CONFIG, CACT_MODE, CACT_SHORT, CACT_TRUST, CACT_CWD, CACT_COUNT };
 
 /* Selects the next {name} after the caret, starting over at the end, so typing replaces it. */
 static bool placeholder_next(gui_app_t *app) {
@@ -8955,8 +9031,15 @@ static void emit_control(gui_app_t *app, float w) {
                      : rt->tool_mode == 2 ? "bash, write and edit are blocked unless tool_allow matches"
                                           : "tools run without asking");
             control_line(app, w, line, false, th->text_hi);
+#ifdef __APPLE__
+            control_line(app, w, fly_toml_get_bool(&rt->config, rt->tool_mode == 0 ? "sandbox_auto" : "sandbox_allowed", rt->tool_mode != 0)
+                                     ? "Sandbox: on for commands that run without asking" : "Sandbox: off in this mode", false, th->text_hi);
+#endif
+            control_line(app, w, rt->tool_env.full_output ? "Short output: off, the model reads full command output" : "Short output: on, long command output is shortened for the model", false, th->text_hi);
+            if (strcmp(rt->provider_buf, "anthropic") == 0) control_line(app, w, rt->prov_rt.no_prompt_cache ? "Prompt caching: off" : "Prompt caching: on", false, th->text_hi);
             control_action(app, CACT_CONFIG, "Settings  /config");
             control_action(app, CACT_MODE, "Cycle tool mode  /mode");
+            control_action(app, CACT_SHORT, rt->tool_env.full_output ? "Turn on short output  /short-output" : "Turn off short output  /short-output");
         }
         control_label(app, "THIS PROJECT");
         control_line(app, w, rt->cwd[0] ? rt->cwd : "(no folder)", true, th->text_dim);
@@ -9040,7 +9123,7 @@ static bool control_click(gui_app_t *app) {
     for (int a = 0; a < CACT_COUNT; a++) {
         if (!Clay_PointerOver(CLAY_IDI("ControlAct", (uint32_t)a))) continue;
         app->control_key_cwd[0] = '\0'; /* counts may change (mode, trust, rules) */
-        static const char *const k_cmd[CACT_COUNT] = { "/allow", "/guardrails", "/mcp", "/skills", "/config", "/mode", "/trust", "/cwd" };
+        static const char *const k_cmd[CACT_COUNT] = { "/allow", "/guardrails", "/mcp", "/skills", "/config", "/mode", "/short-output", "/trust", "/cwd" };
         submit_prompt(app, k_cmd[a]);
         return true;
     }
@@ -9798,7 +9881,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                         }
                                         if (blk->allowed_by[0]) {
                                             char abuf[80];
-                                            snprintf(abuf, sizeof(abuf), "allowed: %s", blk->allowed_by);
+                                            snprintf(abuf, sizeof(abuf), strncmp(blk->allowed_by, "in sandbox", 10) == 0 || strncmp(blk->allowed_by, "by you", 6) == 0 ? "allowed %s" : "allowed: %s", blk->allowed_by);
                                             CLAY_TEXT(str_arena_cstr(&app->sarena, abuf),
                                                       CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 12, .textColor = text_dim, .wrapMode = CLAY_TEXT_WRAP_NONE }));
                                         }
@@ -10135,7 +10218,22 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                         emit_wrapped_text(app, blk->args, an, FLY_FONT_MONO, 12, stream_inner_w, text_dim);
                                         if (blk->args[an]) CLAY_TEXT(CLAY_STRING("Input shortened to 16 KB"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = text_dim }));
                                     }
-                                    CLAY_TEXT(CLAY_STRING("Output"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 12, .textColor = text_dim }));
+                                    CLAY({ .layout = { .childGap = 10, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+                                        CLAY_TEXT(str_arena_cstr(&app->sarena, !blk->output_id[0] ? "Output" : blk->output_full ? "Full output" : "Output the model got"),
+                                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 12, .textColor = text_dim }));
+                                        if (blk->output_id[0]) {
+                                            CLAY({
+                                                .id = CLAY_IDI("FullOutBtn", blk->id),
+                                                .layout = { .padding = { 8, 8, 4, 4 } },
+                                                .backgroundColor = Clay_Hovered() ? accent_bg : bg,
+                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                                .border = { .color = border, .width = { 1, 1, 1, 1, 0 } },
+                                            }) {
+                                                CLAY_TEXT(str_arena_cstr(&app->sarena, blk->output_full ? "Show what the model got" : "Show full output"),
+                                                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 12, .textColor = accent }));
+                                            }
+                                        }
+                                    }
                                     if (blk->text && blk->len > 0) {
                                         emit_wrapped_text_sel(app, blk->id, 0, blk->text, blk->len, FLY_FONT_MONO, 13, stream_inner_w, text_hi);
                                     } else {
@@ -10492,9 +10590,8 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                 double pct = ((double)est / (double)win) * 100.0;
                 char clbl[80];
                 const fly_usage_t *su = &app->rt->session_usage;
-                double pin, pout, cost = su->cost.total;
-                if (cost <= 0.0 && fly_usage_price(app->rt->model_buf, &pin, &pout)) cost = fly_usage_estimate_cost(app->rt->model_buf, su->input, su->output);
-                if (cost > 0.0) {
+                double cost = 0.0;
+                if (fly_usage_cost(app->rt->model_buf, su, &cost) && cost > 0.0) {
                     snprintf(clbl, sizeof(clbl), "context %.0f%% · %s$%.2f", pct, su->cost.total > 0.0 ? "" : "~", cost);
                 } else if (est >= 1000u) {
                     snprintf(clbl, sizeof(clbl), "context %.0f%% · %.1fk", pct, (double)est / 1000.0);
@@ -11647,12 +11744,13 @@ static bool selftest_theme(void) {
            status_color(&t, "Pane 2 active").r == t.text_dim.r;
 }
 
-typedef struct { int answer, asked; char prefix[64], why[64]; bool can_exact, can_tool; bool sandbox; } allow_probe_t;
+typedef struct { int answer, asked; char prefix[64], why[64]; bool can_exact, can_tool, sandbox, told_sandbox, unconfined; } allow_probe_t;
 
 static int allow_probe_ask(const fly_approval_req_t *req, void *ctx) {
     allow_probe_t *p = (allow_probe_t *)ctx;
     p->asked++;
     p->can_exact = req->can_exact;
+    p->unconfined = req->unconfined;
     p->can_tool = req->can_tool;
     snprintf(p->prefix, sizeof(p->prefix), "%s", req->prefix);
     return p->answer;
@@ -11660,7 +11758,9 @@ static int allow_probe_ask(const fly_approval_req_t *req, void *ctx) {
 
 static void allow_probe_why(const char *tool_call_id, const char *why, void *ctx) {
     (void)tool_call_id;
-    snprintf(((allow_probe_t *)ctx)->why, sizeof(((allow_probe_t *)ctx)->why), "%s", why);
+    allow_probe_t *p = (allow_probe_t *)ctx;
+    p->told_sandbox = strncmp(why, "in sandbox: ", 12) == 0;
+    snprintf(p->why, sizeof(p->why), "%s", why + (p->told_sandbox ? 12 : 0));
 }
 
 /* Runs one tool call through the real gate. Returns 'r' = ran unasked, 'y' = asked and ran, 'n' = asked and blocked, 'b' = blocked unasked. */
@@ -11705,7 +11805,7 @@ static bool selftest_allow(void) {
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test", FLY_APPROVE_PREFIX) == 'y';
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test V=1", 0) == 'r' && strcmp(p.why, "make test") == 0;
 #ifdef __APPLE__
-    ok = ok && p.sandbox && allow_probe_run(&rt, &p, "bash", "command", "make install", FLY_APPROVE_ONCE) == 'y' && !p.sandbox;
+    ok = ok && p.sandbox && p.told_sandbox && allow_probe_run(&rt, &p, "bash", "command", "make install", FLY_APPROVE_ONCE) == 'y' && !p.sandbox;
 #endif
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test; rm -rf x", 0) == 'n';
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", FLY_APPROVE_EXACT | FLY_APPROVE_SESSION) == 'y' && !p.prefix[0];
@@ -11731,6 +11831,25 @@ static bool selftest_allow(void) {
          allow_probe_run(&rt, &p, "write", "path", "src/docs/a", 0) == 'n';
     rt.tool_mode = 2; /* saved rules and the read-only list are for ask mode */
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test", 0) == 'b' && allow_probe_run(&rt, &p, "bash", "command", "git push", 0) == 'r';
+    /* Auto mode is confined only on request. After a block, the user may let the command run again without the sandbox. */
+    rt.tool_mode = 0;
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", 0) == 'r' && !p.sandbox && !p.why[0];
+#ifdef __APPLE__
+    fly_toml_destroy(&rt.config);
+    static const char cfg2[] = "sandbox_auto = true\n";
+    ok = ok && fly_toml_parse(&rt.config, cfg2, strlen(cfg2), err, sizeof(err)) == FLY_OK;
+    ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", 0) == 'r' && p.sandbox && p.told_sandbox && allow_probe_run(&rt, &p, "read", "path", "a", 0) == 'r' && !p.sandbox;
+#endif
+    fly_arena_t rar;
+    fly_arena_init(&rar, 0);
+    fly_json_t *rargs = nullptr;
+    static const char rjs[] = "{\"command\":\"git push\"}";
+    ok = ok && fly_json_parse(&rar, rjs, strlen(rjs), &rargs, nullptr, 0) == FLY_OK;
+    p.answer = FLY_APPROVE_NO;
+    ok = ok && !rt.tool_env.ask_unconfined(&rt, "c1", rargs) && p.unconfined && !p.can_exact;
+    p.answer = FLY_APPROVE_ONCE;
+    ok = ok && rt.tool_env.ask_unconfined(&rt, "c1", rargs) && strcmp(p.why, "by you, without the sandbox") == 0;
+    fly_arena_destroy(&rar);
     fly_runtime_destroy(&rt);
     return ok;
 }
@@ -13294,6 +13413,11 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             if (blk->text && blk->len > 0 &&
                                 Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("FavBtn"), blk->id))) {
                                 toggle_block_favorite(&app, blk);
+                                block_ui_hit = true;
+                                continue;
+                            }
+                            if (blk->output_id[0] && !blk->collapsed && !blk->folded && Clay_PointerOver(CLAY_IDI("FullOutBtn", blk->id))) {
+                                toggle_full_output(&app, blk);
                                 block_ui_hit = true;
                                 continue;
                             }

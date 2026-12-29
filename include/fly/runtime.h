@@ -60,6 +60,7 @@ typedef struct fly_approval_req {
     const char *prefix;    /* "make test": commands starting with this; empty = not on offer */
     bool        can_exact; /* this exact command */
     bool        can_tool;  /* this tool, whatever its input */
+    bool        unconfined; /* it already ran and the sandbox blocked part of it: run it again without? */
 } fly_approval_req_t;
 
 typedef enum {
@@ -119,7 +120,7 @@ typedef struct fly_runtime {
     bool                    turn_modified_files;
     uint8_t                 tool_mode; /* 0=auto, 1=ask, 2=readonly */
     int                   (*approve_tool_fn)(const fly_approval_req_t *req, void *ctx); /* fly_approval_t, plus FLY_APPROVE_SESSION */
-    void                  (*tool_allowed_fn)(const char *tool_call_id, const char *why, void *ctx); /* ask mode let one run unasked */
+    void                  (*tool_allowed_fn)(const char *tool_call_id, const char *why, void *ctx); /* why one ran unasked, or how */
     void                   *approve_tool_ctx; /* for both */
     char                    allow_session_id[64]; /* subagents: use the rules of the session that started them */
 } fly_runtime_t;

@@ -43,6 +43,10 @@ typedef struct fly_ui_block {
     char             summary[160]; /* tools: the command, path or query, on one line */
     char             call_id[64];  /* tools: matches a result to its start when several run at once */
     char             allowed_by[64]; /* tools: why it ran without asking in ask mode */
+    char             output_id[16];  /* bash: the saved full output, when the model got a shorter one */
+    char            *other_text;     /* bash: whichever of the two is not shown now */
+    size_t           other_len;
+    bool             output_full;    /* text is the full output */
     uint64_t         start_ms;     /* tools: when it started, 0 for reloaded sessions */
     char            *args;         /* tools: heap-owned readable input */
     char            *text;         /* heap-owned UTF-8 (tools: output) */

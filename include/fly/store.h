@@ -155,6 +155,20 @@ void                       fly_store_close(fly_store_t *store);
     size_t       *out_len
 );
 
+/* Full command output, kept for 30 days (newest 300). `out_id` is what the read tool takes after "output:". */
+[[nodiscard]] fly_status_t fly_store_output_put(fly_store_t *store, const char *text, size_t len, char out_id[16]);
+[[nodiscard]] fly_status_t fly_store_output_get(fly_store_t *store, const char *id, char **out_text, size_t *out_len);
+
+typedef struct fly_output_saving {
+    char     filter[48];
+    uint64_t runs;
+    uint64_t bytes_in;  /* what would have been sent */
+    uint64_t bytes_out; /* what was sent */
+} fly_output_saving_t;
+
+[[nodiscard]] fly_status_t fly_store_output_saving_add(fly_store_t *store, const char *filter, size_t bytes_in, size_t bytes_out);
+size_t                     fly_store_output_savings(fly_store_t *store, fly_output_saving_t *out, size_t cap); /* biggest first */
+
 /* Project trust & auth credentials in SQLite. */
 [[nodiscard]] fly_status_t fly_store_trust_get(fly_store_t *store, const char *cwd, char out_decision[16]);
 [[nodiscard]] fly_status_t fly_store_trust_set(fly_store_t *store, const char *cwd, const char *decision);
@@ -192,12 +206,15 @@ typedef struct fly_usage_model_stat {
     uint64_t turns;
     uint64_t in_tokens;
     uint64_t out_tokens;
+    uint64_t cache_read;
+    uint64_t cache_write;
     uint64_t total_tokens;
     double   reported_cost;
 } fly_usage_model_stat_t;
 
 [[nodiscard]] fly_status_t fly_store_usage_by_model(
     fly_store_t             *store,
+    uint64_t                 since_ms, /* 0 = all time */
     size_t                   limit,
     fly_usage_model_stat_t **out_stats,
     size_t                  *out_count

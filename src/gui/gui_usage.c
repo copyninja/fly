@@ -1,33 +1,117 @@
 #include "gui_usage.h"
 
+#include <time.h>
+#include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-bool fly_usage_price(const char *model, double *in_out, double *out_out) {
-    if (!model) model = "";
-    double in_pm = 0.0, out_pm = 0.0;
-    bool known = true;
-    if (strcasestr(model, "opus")) { in_pm = 15.0; out_pm = 75.0; }
-    else if (strcasestr(model, "sonnet")) { in_pm = 3.0; out_pm = 15.0; }
-    else if (strcasestr(model, "haiku")) { in_pm = 0.80; out_pm = 4.0; }
-    else if (strcasestr(model, "gpt-4o-mini")) { in_pm = 0.15; out_pm = 0.60; }
-    else if (strcasestr(model, "gpt-4o")) { in_pm = 2.50; out_pm = 10.0; }
-    else if (strcasestr(model, "gpt-5") || strcasestr(model, "o3") || strcasestr(model, "o1")) { in_pm = 5.0; out_pm = 15.0; }
-    else if (strcasestr(model, "gemini") && strcasestr(model, "flash")) { in_pm = 0.15; out_pm = 0.60; }
-    else if (strcasestr(model, "gemini") && strcasestr(model, "pro")) { in_pm = 1.25; out_pm = 5.0; }
-    else if (strcasestr(model, "llama") || strcasestr(model, "qwen") || strcasestr(model, "lfm")) { in_pm = 0.0; out_pm = 0.0; }
-    else { in_pm = 1.0; out_pm = 3.0; known = false; }
-    *in_out = in_pm;
-    *out_out = out_pm;
-    return known;
+/* USD per million tokens, from the providers' price pages on 2026-12-28 (Gemini 3.6 and 3.8 Flash: the price from 2027-01-01).
+ * shortcut: standard short-prompt prices; very long prompts, fast and batch modes cost differently. Update when prices change. */
+static const struct { const char *id; double in, out, cache_read, cache_write; } k_prices[] = {
+    { "claude-fable-5-2", 8, 40, 0.2, 10 },
+    { "claude-mythos-5-2", 8, 40, 0.2, 10 },
+    { "claude-fable-5-1", 10, 50, 0.25, 12.5 },
+    { "claude-mythos-5-1", 10, 50, 0.25, 12.5 },
+    { "claude-fable-5", 10, 50, 1, 12.5 },
+    { "claude-mythos-5", 10, 50, 1, 12.5 },
+    { "claude-opus-5-6", 4, 20, 0.2, 5 },
+    { "claude-opus-5-5", 4, 20, 0.2, 5 },
+    { "claude-opus-5", 5, 25, 0.5, 6.25 },
+    { "claude-opus-4-8", 5, 25, 0.5, 6.25 },
+    { "claude-opus-4-7", 5, 25, 0.5, 6.25 },
+    { "claude-opus-4-6", 5, 25, 0.5, 6.25 },
+    { "claude-opus-4-5", 5, 25, 0.5, 6.25 },
+    { "claude-opus-4-1", 15, 75, 1.5, 18.75 },
+    { "claude-opus-4", 15, 75, 1.5, 18.75 },
+    { "claude-sonnet-5-6", 2, 10, 0.1, 2.5 },
+    { "claude-sonnet-5-5", 2, 10, 0.1, 2.5 },
+    { "claude-sonnet-5", 2, 10, 0.2, 2.5 },
+    { "claude-sonnet-4-6", 3, 15, 0.3, 3.75 },
+    { "claude-sonnet-4-5", 3, 15, 0.3, 3.75 },
+    { "claude-sonnet-4", 3, 15, 0.3, 3.75 },
+    { "claude-haiku-5-5", 0.1, 0.5, 0.01, 0.125 },
+    { "claude-haiku-4-5", 1, 5, 0.1, 1.25 },
+    { "gpt-6-3-astra", 8, 40, 0.4, 10 },
+    { "gpt-6-2-astra", 8, 40, 0.4, 10 },
+    { "gpt-6-astra", 10, 50, 1, 12.5 },
+    { "gpt-6-2-sol", 2, 10, 0.1, 2.5 },
+    { "gpt-6-1-sol", 2, 10, 0.1, 2.5 },
+    { "gpt-6-sol", 2, 10, 0.2, 2.5 },
+    { "gpt-6-1-terra", 1, 5, 0.05, 1.25 },
+    { "gpt-6-luna", 0.1, 0.5, 0.01, 0.125 },
+    { "gpt-5-6-sol", 5, 30, 0.5, 6.25 },
+    { "gpt-5-6-terra", 2, 12, 0.2, 2.5 },
+    { "gpt-5-6-luna", 0.2, 1.2, 0.02, 0.25 },
+    { "gpt-5-5", 5, 30, 0.5, 5 },
+    { "gpt-5-5-pro", 30, 180, 30, 30 },
+    { "gpt-5-4", 2.5, 15, 0.25, 2.5 },
+    { "gpt-5-4-pro", 30, 180, 30, 30 },
+    { "gpt-5-4-mini", 0.75, 4.5, 0.075, 0.75 },
+    { "gpt-5-4-nano", 0.2, 1.25, 0.02, 0.2 },
+    { "gpt-5-2", 1.75, 14, 0.175, 1.75 },
+    { "gpt-5-2-pro", 21, 168, 21, 21 },
+    { "gpt-5-1", 1.25, 10, 0.125, 1.25 },
+    { "gpt-4-1", 2, 8, 0.5, 2 },
+    { "gpt-4-1-mini", 0.4, 1.6, 0.1, 0.4 },
+    { "gpt-4o", 2.5, 10, 1.25, 2.5 },
+    { "gpt-4o-mini", 0.15, 0.6, 0.075, 0.15 },
+    { "gemini-4-carbon", 4, 20, 0.2, 4 },
+    { "gemini-4-neon", 3, 15, 0.15, 3 },
+    { "gemini-helium", 1.5, 7.5, 0.075, 1.5 },
+    { "gemini-4-hydrogen", 1.5, 7.5, 0.075, 1.5 },
+    { "gemini-3-8-flash", 1.5, 7.5, 0.15, 1.5 },
+    { "gemini-3-6-flash", 1.5, 7.5, 0.15, 1.5 },
+    { "gemini-3-5-flash-lite", 0.3, 2.5, 0.03, 0.3 },
+    { "gemini-3-1-flash-lite", 0.25, 1.5, 0.025, 0.25 },
+    { "gemini-3-1-pro-preview", 2, 12, 0.2, 2 },
+    { "gemini-3-flash-preview", 0.5, 3, 0.05, 0.5 },
+    { "gemini-2-5-flash-lite", 0.1, 0.4, 0.01, 0.1 },
+};
+
+/* The id may have a provider in front and a date or "latest" behind. Anything else is another model, maybe at another price. */
+static bool price_match(const char *model, const char *id) {
+    char m[160];
+    snprintf(m, sizeof(m), "%s", model);
+    for (char *p = m; *p; p++) *p = *p == '.' ? '-' : (char)tolower((unsigned char)*p);
+    const char *at = strstr(m, id);
+    if (!at || (at > m && isalnum((unsigned char)at[-1]))) return false;
+    const char *rest = at + strlen(id);
+    return *rest == '\0' || *rest == '@' || strcmp(rest, "-latest") == 0 || (*rest == '-' && strspn(rest + 1, "0123456789") >= 4);
 }
 
-double fly_usage_estimate_cost(const char *model, uint64_t in_tokens, uint64_t out_tokens) {
-    double in_pm, out_pm;
-    (void)fly_usage_price(model, &in_pm, &out_pm);
-    return ((double)in_tokens * in_pm + (double)out_tokens * out_pm) / 1000000.0;
+bool fly_usage_cost(const char *model, const fly_usage_t *u, double *out) {
+    *out = u->cost.total;
+    if (*out > 0.0) return true;
+    for (size_t i = 0; model && i < sizeof(k_prices) / sizeof(k_prices[0]); i++) {
+        if (!price_match(model, k_prices[i].id)) continue;
+        *out = ((double)u->input * k_prices[i].in + (double)u->output * k_prices[i].out +
+                (double)u->cache_read * k_prices[i].cache_read + (double)u->cache_write * k_prices[i].cache_write) / 1000000.0;
+        return true;
+    }
+    return false;
+}
+
+static bool stat_cost(const fly_usage_model_stat_t *s, double *out) {
+    fly_usage_t u = { .input = s->in_tokens, .output = s->out_tokens, .cache_read = s->cache_read, .cache_write = s->cache_write, .cost.total = s->reported_cost };
+    return fly_usage_cost(s->model, &u, out);
+}
+
+static double cost_today(fly_store_t *store) {
+    time_t now = time(nullptr);
+    struct tm t;
+    localtime_r(&now, &t);
+    t.tm_hour = t.tm_min = t.tm_sec = 0;
+    t.tm_isdst = -1;
+    fly_usage_model_stat_t *stats = nullptr;
+    size_t n = 0;
+    double sum = 0.0, c;
+    if (fly_store_usage_by_model(store, (uint64_t)mktime(&t) * 1000u, 64, &stats, &n) != FLY_OK) return 0.0;
+    for (size_t i = 0; i < n; i++) if (stat_cost(&stats[i], &c)) sum += c;
+    free(stats);
+    return sum;
 }
 
 fly_viz_chart_t *fly_usage_build_model_chart(fly_store_t *store, char *out_summary, size_t summary_cap) {
@@ -36,7 +120,7 @@ fly_viz_chart_t *fly_usage_build_model_chart(fly_store_t *store, char *out_summa
 
     fly_usage_model_stat_t *stats = nullptr;
     size_t count = 0;
-    if (fly_store_usage_by_model(store, 8, &stats, &count) != FLY_OK || count == 0) {
+    if (fly_store_usage_by_model(store, 0, 8, &stats, &count) != FLY_OK || count == 0) {
         free(stats);
         if (out_summary) snprintf(out_summary, summary_cap, "No token usage recorded yet.");
         return nullptr;
@@ -62,11 +146,11 @@ fly_viz_chart_t *fly_usage_build_model_chart(fly_store_t *store, char *out_summa
 
     uint64_t grand_tok = 0, grand_turns = 0;
     double grand_cost = 0.0;
+    size_t unpriced = 0;
     for (size_t i = 0; i < n; i++) {
         uint64_t tot = stats[i].total_tokens > 0 ? stats[i].total_tokens : (stats[i].in_tokens + stats[i].out_tokens);
-        double est = stats[i].reported_cost > 0.0
-                         ? stats[i].reported_cost
-                         : fly_usage_estimate_cost(stats[i].model, stats[i].in_tokens, stats[i].out_tokens);
+        double est = 0.0;
+        if (!stat_cost(&stats[i], &est)) unpriced++;
         grand_tok += tot;
         grand_turns += stats[i].turns;
         grand_cost += est;
@@ -79,6 +163,8 @@ fly_viz_chart_t *fly_usage_build_model_chart(fly_store_t *store, char *out_summa
         snprintf(out_summary, summary_cap,
                  "Recorded across **%zu** model(s), **%llu** turn(s): **%.1fk** tokens (est. **$%.3f** total).",
                  count, (unsigned long long)grand_turns, (double)grand_tok / 1000.0, grand_cost);
+        size_t sl = strlen(out_summary);
+        if (unpriced > 0) snprintf(out_summary + sl, summary_cap - sl, " No price known for %zu of them, so not counted.", unpriced);
     }
     free(stats);
     return c;
@@ -93,7 +179,7 @@ fly_viz_chart_t *fly_usage_build_daily_sparkline(fly_store_t *store, double *out
         free(days);
         return nullptr;
     }
-    if (out_today_cost) *out_today_cost = days[count - 1u].reported_cost;
+    if (out_today_cost) *out_today_cost = cost_today(store);
     float vals[14] = { 0 };
     size_t n = count < 14 ? count : 14;
     for (size_t i = 0; i < n; i++) vals[i] = (float)((double)days[i].total_tokens / 1000.0);
@@ -166,8 +252,12 @@ fly_viz_graph_t *fly_tree_build_session_dag(fly_store_t *store, const char *acti
 }
 
 bool fly_usage_self_test(void) {
-    double c1 = fly_usage_estimate_cost("claude-sonnet-4-5", 1000000, 1000000);
-    bool price_ok = (c1 > 17.9 && c1 < 18.1);
+    fly_usage_t mu = { .input = 1000000, .output = 1000000, .cache_read = 1000000, .cache_write = 1000000 };
+    double c1 = 0.0, c2 = 0.0, c3 = 0.0;
+    bool price_ok = fly_usage_cost("claude-sonnet-4-5-20250929", &mu, &c1) && fabs(c1 - 22.05) < 0.001 &&
+                    fly_usage_cost("anthropic/claude-opus-5.6", &mu, &c2) && fabs(c2 - 29.2) < 0.001 &&
+                    fly_usage_cost("gpt-5.4-mini", &mu, &c3) && fabs(c3 - 6.075) < 0.001 &&
+                    !fly_usage_cost("claude-opus-5-7", &mu, &c3) && !fly_usage_cost("gpt-6-sol-pro", &mu, &c3) && !fly_usage_cost("llama3.2", &mu, &c3);
     bool chart_ok = false, dag_ok = false;
     fly_store_t *s = nullptr;
     if (fly_store_open(":memory:", &s) == FLY_OK) {
@@ -180,6 +270,16 @@ bool fly_usage_self_test(void) {
         fly_viz_graph_free(g);
         fly_viz_chart_t *c = fly_usage_build_model_chart(s, sum, sizeof(sum));
         chart_ok = (c == nullptr && sum[0] != '\0');
+        /* Today's cost adds up entries by model, leaving out models without a price. */
+        fly_entry_record_t e = { .kind = FLY_ENTRY_MESSAGE, .role = FLY_ROLE_ASSISTANT, .usage = { .input = 1000000, .total_tokens = 1000000 }, .text_body = (char *)"x" };
+        snprintf(e.session_id, sizeof(e.session_id), "root-1");
+        e.ts_ms = (uint64_t)time(nullptr) * 1000u;
+        snprintf(e.id, sizeof(e.id), "e1");
+        e.model = (char *)"claude-opus-5-6";
+        chart_ok = chart_ok && fly_store_entry_append(s, &e) == FLY_OK;
+        snprintf(e.id, sizeof(e.id), "e2");
+        e.model = (char *)"mystery";
+        chart_ok = chart_ok && fly_store_entry_append(s, &e) == FLY_OK && fabs(cost_today(s) - 4.0) < 0.001;
         fly_store_close(s);
     }
     return price_ok && dag_ok && chart_ok;

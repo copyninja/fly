@@ -11,6 +11,7 @@ typedef struct fly_provider_runtime {
     uint32_t        max_retries;    /* default 3 if 0 */
     uint32_t        base_delay_ms;  /* default 2000 if 0 */
     uint32_t        max_delay_ms;   /* default 60000 if 0 */
+    bool            no_prompt_cache; /* anthropic: prompt_cache = false */
 } fly_provider_runtime_t;
 
 /* Compiled-in v1 provider stream entry points (M2). */
