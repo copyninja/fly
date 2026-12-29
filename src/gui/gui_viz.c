@@ -977,11 +977,11 @@ bool fly_viz_chart_to_svg(const fly_viz_chart_t *c, char **out_svg, size_t *out_
     char tmp[256];
     snprintf(tmp, sizeof(tmp),
              "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 %.0f %.0f\" width=\"%.0f\" height=\"%.0f\">"
-             "<rect x=\"0\" y=\"0\" width=\"%.0f\" height=\"%.0f\" rx=\"10\" fill=\"#0e1117\" stroke=\"#323a4a\"/>",
+             "<rect x=\"0\" y=\"0\" width=\"%.0f\" height=\"%.0f\" rx=\"8\" fill=\"#ffffff\" stroke=\"#d8dde6\"/>",
              W, H, W, H, W, H);
     (void)fly_buf_append_cstr(&b, tmp);
 
-    (void)fly_buf_append_cstr(&b, "<text x=\"16\" y=\"22\" fill=\"#e8eef8\" font-family=\"sans-serif\" font-size=\"13\" font-weight=\"600\">");
+    (void)fly_buf_append_cstr(&b, "<text x=\"16\" y=\"22\" fill=\"#1a1d24\" font-family=\"sans-serif\" font-size=\"13\" font-weight=\"600\">");
     svg_esc_append(&b, c->title[0] ? c->title : "Chart");
     (void)fly_buf_append_cstr(&b, "</text>");
 
@@ -999,8 +999,8 @@ bool fly_viz_chart_to_svg(const fly_viz_chart_t *c, char **out_svg, size_t *out_
             float frac = (float)i / 4.0f;
             float y = pad_t + gh * (1.0f - frac);
             snprintf(tmp, sizeof(tmp),
-                     "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"#2b3344\" stroke-width=\"1\"/>"
-                     "<text x=\"%.1f\" y=\"%.1f\" fill=\"#8fa0ba\" font-family=\"monospace\" font-size=\"10\" text-anchor=\"end\">%.0f</text>",
+                     "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"#e5e9f0\" stroke-width=\"1\"/>"
+                     "<text x=\"%.1f\" y=\"%.1f\" fill=\"#57606a\" font-family=\"monospace\" font-size=\"10\" text-anchor=\"end\">%.0f</text>",
                      pad_l, y, pad_l + gw, y, pad_l - 8.0f, y + 3.5f, y_max * frac);
             (void)fly_buf_append_cstr(&b, tmp);
         }
@@ -1015,7 +1015,7 @@ bool fly_viz_chart_to_svg(const fly_viz_chart_t *c, char **out_svg, size_t *out_
                      (unsigned)(c->series[s].color.b * 255.0f));
             float tw = (float)strlen(c->series[s].name) * 6.5f;
             lx -= tw;
-            snprintf(tmp, sizeof(tmp), "<text x=\"%.1f\" y=\"22\" fill=\"#b8c7dc\" font-family=\"monospace\" font-size=\"10\">", lx);
+            snprintf(tmp, sizeof(tmp), "<text x=\"%.1f\" y=\"22\" fill=\"#24292f\" font-family=\"monospace\" font-size=\"10\">", lx);
             (void)fly_buf_append_cstr(&b, tmp);
             svg_esc_append(&b, c->series[s].name);
             (void)fly_buf_append_cstr(&b, "</text>");
@@ -1047,7 +1047,7 @@ bool fly_viz_chart_to_svg(const fly_viz_chart_t *c, char **out_svg, size_t *out_
                     (void)fly_buf_append_cstr(&b, tmp);
                 }
                 snprintf(tmp, sizeof(tmp),
-                         "<text x=\"%.1f\" y=\"%.1f\" fill=\"#8fa0ba\" font-family=\"monospace\" font-size=\"10\" text-anchor=\"middle\">",
+                         "<text x=\"%.1f\" y=\"%.1f\" fill=\"#57606a\" font-family=\"monospace\" font-size=\"10\" text-anchor=\"middle\">",
                          pad_l + (float)i * group_w + group_w * 0.5f, pad_t + gh + 18.0f);
                 (void)fly_buf_append_cstr(&b, tmp);
                 svg_esc_append(&b, c->x_labels[i]);
@@ -1084,7 +1084,7 @@ bool fly_viz_chart_to_svg(const fly_viz_chart_t *c, char **out_svg, size_t *out_
             for (size_t i = 0; i < c->x_label_count; i++) {
                 float px = pad_l + gw * (c->x_label_count > 1 ? ((float)i / (float)(c->x_label_count - 1)) : 0.5f);
                 snprintf(tmp, sizeof(tmp),
-                         "<text x=\"%.1f\" y=\"%.1f\" fill=\"#8fa0ba\" font-family=\"monospace\" font-size=\"10\" text-anchor=\"middle\">",
+                         "<text x=\"%.1f\" y=\"%.1f\" fill=\"#57606a\" font-family=\"monospace\" font-size=\"10\" text-anchor=\"middle\">",
                          px, pad_t + gh + 18.0f);
                 (void)fly_buf_append_cstr(&b, tmp);
                 svg_esc_append(&b, c->x_labels[i]);

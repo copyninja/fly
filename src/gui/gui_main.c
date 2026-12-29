@@ -8869,6 +8869,8 @@ static void update_cursor(gui_app_t *app, float mx, float my) {
         }
         if (over_link ||
             Clay_PointerOver(CLAY_ID("SidebarToggle")) ||
+            Clay_PointerOver(CLAY_ID("SessionTitleBtn")) ||
+            Clay_PointerOver(CLAY_ID("SessionSearchBtn")) ||
             Clay_PointerOver(CLAY_ID("ChangesBtn")) ||
             Clay_PointerOver(CLAY_ID("GridToggle")) ||
             Clay_PointerOver(CLAY_ID("MoreBtn")) ||
@@ -9029,9 +9031,7 @@ static bool setup_visible(const gui_app_t *app) {
 static const struct { const char *label, *cmd; } k_discover[] = {
     { "Import shell history",   "/history import" },
     { "Run a shell command",    "!" }, /* only typed for you */
-    { "Split into four panes",  "/split" },
     { "Connect tools with MCP", "/mcp" },
-    { "Take the tour",          "/tour" },
 };
 enum { FLY_DISCOVER_COUNT = sizeof(k_discover) / sizeof(k_discover[0]), FLY_DISCOVER_SHOWN = 3 };
 
@@ -9682,6 +9682,36 @@ static bool control_click(gui_app_t *app) {
 
 #define SESS_ROW_H 44.0f
 
+typedef struct sess_sort_key {
+    size_t      idx;
+    uint64_t    ts;
+    const char *id;
+} sess_sort_key_t;
+
+static int sess_sort_cmp(const void *a, const void *b) {
+    const sess_sort_key_t *ka = (const sess_sort_key_t *)a;
+    const sess_sort_key_t *kb = (const sess_sort_key_t *)b;
+    if (ka->ts != kb->ts) return (kb->ts > ka->ts) ? 1 : -1;
+    return strcmp(kb->id, ka->id);
+}
+
+/* Stable reverse-chronological order by creation time so sessions never jump when clicked, renamed, or edited. */
+static size_t sessions_sorted_order(const gui_app_t *app, size_t *out, size_t cap) {
+    size_t n = app->session_count < cap ? app->session_count : cap;
+    if (n == 0) return 0;
+    sess_sort_key_t keys[512];
+    if (n > 512) n = 512;
+    for (size_t i = 0; i < n; i++) {
+        const fly_session_record_t *sr = &app->sessions[i];
+        keys[i].idx = i;
+        keys[i].ts = sr->created_at_ms > 0 ? sr->created_at_ms : sr->updated_at_ms;
+        keys[i].id = sr->id;
+    }
+    qsort(keys, n, sizeof(keys[0]), sess_sort_cmp);
+    for (size_t i = 0; i < n; i++) out[i] = keys[i].idx;
+    return n;
+}
+
 static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
     const gui_theme_t *th = &app->th;
     const char *active_id = (app->rt != nullptr) ? app->rt->session.id : "";
@@ -9774,10 +9804,12 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
         }
         return;
     }
+    size_t order[512];
+    size_t total = sessions_sorted_order(app, order, 512);
     Clay_ScrollContainerData sc = Clay_GetScrollContainerData(CLAY_ID("SessionsList"));
     float top = sc.found && sc.scrollPosition ? fmaxf(0.0f, -sc.scrollPosition->y) : 0.0f;
     size_t first = (size_t)(top / SESS_ROW_H), end = first + (size_t)(body_h / SESS_ROW_H) + 2;
-    if (end > app->session_count) end = app->session_count;
+    if (end > total) end = total;
     if (first > end) first = end;
     app->sessions_first = first;
     app->sessions_end = end;
@@ -9789,11 +9821,13 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
         if (first > 0) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)first * SESS_ROW_H) } } }) {}
         float row_w = fmaxf(0.0f, w - 10.0f);
         for (size_t i = first; i < end; i++) {
-            const fly_session_record_t *sr = &app->sessions[i];
+            const fly_session_record_t *sr = &app->sessions[order[i]];
             bool active = active_id[0] != '\0' && strcmp(sr->id, active_id) == 0;
             const char *title = sr->name[0] ? sr->name : "Untitled session";
+            fly_session_record_t disp = *sr;
+            if (disp.created_at_ms > 0) disp.updated_at_ms = disp.created_at_ms;
             char meta[256];
-            format_session_meta_ws(app, sr, meta, sizeof(meta));
+            format_session_meta_ws(app, &disp, meta, sizeof(meta));
             CLAY({
                 .id = CLAY_IDI("SessionRow", (uint32_t)i),
                 .layout = {
@@ -9829,7 +9863,7 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
                                              .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->text_dim }));
             }
         }
-        if (end < app->session_count) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)(app->session_count - end) * SESS_ROW_H) } } }) {}
+        if (end < total) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)(total - end) * SESS_ROW_H) } } }) {}
     }
 }
 
@@ -9852,13 +9886,15 @@ static bool sessions_sidebar_click(gui_app_t *app) {
         return true;
     }
     if (!Clay_PointerOver(CLAY_ID("SessionsList"))) return false;
-    for (size_t i = app->sessions_first; i < app->sessions_end && i < app->session_count; i++) {
+    size_t order[512];
+    size_t total = sessions_sorted_order(app, order, 512);
+    for (size_t i = app->sessions_first; i < app->sessions_end && i < total; i++) {
         if (!Clay_PointerOver(CLAY_IDI("SessionRow", (uint32_t)i))) continue;
         if (app->is_streaming) {
             snprintf(app->status_msg, sizeof(app->status_msg), "Stop streaming before switching sessions");
             return true;
         }
-        open_session_in_ui(app, app->sessions[i].id);
+        open_session_in_ui(app, app->sessions[order[i]].id);
         app->show_favorites = false;
         app->drawer_max = false;
         return true;
@@ -10184,6 +10220,14 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
             }) {
                 CLAY_TEXT(str_arena_cstr(&app->sarena, title_buf),
                           CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 16, .textColor = text_hi }));
+            }
+            CLAY({
+                .id = CLAY_ID("SessionSearchBtn"),
+                .layout = { .padding = { 6, 6, 6, 6 }, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+                .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                .cornerRadius = CLAY_CORNER_RADIUS(6),
+            }) {
+                emit_ui_icon(app, FLY_ICON_SEARCH, 14.0f, Clay_Hovered() ? text_hi : text_dim);
             }
 
             CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
@@ -10546,6 +10590,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                             CLAY({ .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .padding = { 0, 0, 4, 0 } } }) {
                                 emit_text_button(app, CLAY_ID("TryExplain"), "Explain this repo", false);
                                 emit_text_button(app, CLAY_ID("TryReview"), "Review my changes", false);
+                                emit_text_button(app, CLAY_ID("TryTour"), "Take a tour", false);
                             }
                             int more[FLY_DISCOVER_SHOWN];
                             int mn = discover_items(app, more);
@@ -12274,19 +12319,26 @@ static bool selftest_window(void) {
         app->workspaces = &dummy_ws;
         app->workspace_count = 1;
         fly_session_record_t dummy_sess[2] = {};
-        snprintf(dummy_sess[0].id, sizeof(dummy_sess[0].id), "s-cur");
-        snprintf(dummy_sess[0].name, sizeof(dummy_sess[0].name), "Current work");
+        snprintf(dummy_sess[0].id, sizeof(dummy_sess[0].id), "s-old");
+        snprintf(dummy_sess[0].name, sizeof(dummy_sess[0].name), "Older work");
         snprintf(dummy_sess[0].cwd, sizeof(dummy_sess[0].cwd), "/tmp");
-        snprintf(dummy_sess[1].id, sizeof(dummy_sess[1].id), "s-old");
-        snprintf(dummy_sess[1].name, sizeof(dummy_sess[1].name), "Older work");
+        dummy_sess[0].created_at_ms = 100;
+        dummy_sess[0].updated_at_ms = 999; /* recently touched, must still stay below newer-created */
+        snprintf(dummy_sess[1].id, sizeof(dummy_sess[1].id), "s-new");
+        snprintf(dummy_sess[1].name, sizeof(dummy_sess[1].name), "Newer work");
         snprintf(dummy_sess[1].cwd, sizeof(dummy_sess[1].cwd), "/tmp");
+        dummy_sess[1].created_at_ms = 200;
+        dummy_sess[1].updated_at_ms = 200;
         fly_session_record_t *saved_sess = app->sessions;
         size_t saved_sc = app->session_count;
         app->sessions = dummy_sess;
         app->session_count = 2;
+        size_t sorder[4] = {};
+        bool sort_ok = sessions_sorted_order(app, sorder, 4) == 2 && sorder[0] == 1 && sorder[1] == 0;
         app->sidebar_tab = 2;
         (void)layout_frame(app, &unsettled);
-        bool sess_ok = Clay_GetElementData(CLAY_ID("SidebarTabSessions")).found &&
+        bool sess_ok = sort_ok &&
+                       Clay_GetElementData(CLAY_ID("SidebarTabSessions")).found &&
                        Clay_GetElementData(CLAY_ID("WsList")).found &&
                        Clay_GetElementData(CLAY_IDI("WsRow", 0)).found &&
                        Clay_GetElementData(CLAY_ID("SessionsList")).found &&
@@ -12597,9 +12649,9 @@ static bool selftest_flow(void) {
     int show[FLY_DISCOVER_SHOWN];
     history_push(&app->history, "/history import", "/here", 1);
     history_push(&app->history, "!imported", "", 1);
-    ok = ok && discover_items(app, show) == 3 && show[0] == 1 && show[1] == 2;
+    ok = ok && discover_items(app, show) == 2 && show[0] == 1 && show[1] == 2;
     history_push(&app->history, "!ls", "/here", 1);
-    ok = ok && discover_items(app, show) == 3 && show[0] == 2 && show[2] == 4;
+    ok = ok && discover_items(app, show) == 1 && show[0] == 2;
 
     /* The suggestion shows only at the end of a `!` line and only a key takes it. */
     if (fly_store_open(":memory:", &rt.store) != FLY_OK) ok = false;
@@ -12981,6 +13033,10 @@ static bool empty_screen_visible(const gui_app_t *app) {
 
 /* Setup buttons and starter prompts. The folder button is handled in the event loop. */
 static bool empty_screen_click(gui_app_t *app) {
+    if (Clay_PointerOver(CLAY_ID("TryTour"))) {
+        submit_prompt(app, "/tour");
+        return true;
+    }
     bool explain = Clay_PointerOver(CLAY_ID("TryExplain")), review = Clay_PointerOver(CLAY_ID("TryReview"));
     if (explain || review) {
         if (strcmp(app->rt->cwd, "/") == 0) snprintf(app->status_msg, sizeof(app->status_msg), "Choose a folder first");
@@ -13470,11 +13526,13 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 break;
                             }
                         } else if (app.show_sidebar && app.sidebar_tab == 2 && Clay_PointerOver(CLAY_ID("SessionsList"))) {
-                            for (size_t i = app.sessions_first; i < app.sessions_end && i < app.session_count; i++) {
+                            size_t order[512];
+                            size_t total = sessions_sorted_order(&app, order, 512);
+                            for (size_t i = app.sessions_first; i < app.sessions_end && i < total; i++) {
                                 if (!Clay_PointerOver(CLAY_IDI("SessionRow", (uint32_t)i))) continue;
                                 app.show_sess_ctx = true;
                                 app.show_ctx_menu = false;
-                                snprintf(app.sess_ctx_id, sizeof(app.sess_ctx_id), "%s", app.sessions[i].id);
+                                snprintf(app.sess_ctx_id, sizeof(app.sess_ctx_id), "%s", app.sessions[order[i]].id);
                                 app.sess_ctx_x = mx;
                                 app.sess_ctx_y = my;
                                 break;
@@ -14185,6 +14243,8 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SidebarToggle")))) {
                         app.show_sidebar = !app.show_sidebar;
                     } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SessionTitleBtn")))) {
+                        if (app.rt && app.rt->session.id[0]) open_rename_modal(&app, app.rt->session.id);
+                    } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("SessionSearchBtn")))) {
                         palette_open(&app, "session: ");
                     } else if (app.find.open && Clay_PointerOver(Clay_GetElementId(CLAY_STRING("FindBar")))) {
                         if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("FindCloseBtn")))) {
@@ -15447,6 +15507,9 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
     if (app.reload_worker_active) {
         pthread_join(app.reload_worker, nullptr);
         app.reload_worker_active = false;
+    }
+    if (!app.pending_exec_restart && rt != nullptr && !rt->opts.no_session && rt->store != nullptr) {
+        (void)fly_store_session_prune_empty(rt->store, nullptr, 0);
     }
     SDL_DestroyWindow(window);
     SDL_Quit();

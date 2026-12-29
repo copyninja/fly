@@ -2133,17 +2133,12 @@ void fly_runtime_apply_workspace_defaults(fly_runtime_t *rt, const fly_workspace
 }
 
 fly_status_t fly_runtime_new_session(fly_runtime_t *rt, const char *custom_id, const char *parent_id) {
-    char prev_id[64];
-    snprintf(prev_id, sizeof(prev_id), "%s", rt->session.id);
     fly_session_record_t next = {};
     if (rt->workspace.id[0] != '\0') {
         fly_runtime_apply_workspace_defaults(rt, &rt->workspace);
     }
     fly_status_t st = fly_store_session_create(rt->store, rt->cwd, custom_id, parent_id, &next);
     if (st != FLY_OK) return st;
-    if (prev_id[0] != '\0' && strcmp(prev_id, next.id) != 0 && (!parent_id || strcmp(prev_id, parent_id) != 0)) {
-        (void)fly_store_session_delete_if_empty(rt->store, prev_id);
-    }
     if (rt->workspace.id[0] != '\0') {
         (void)fly_store_session_set_workspace(rt->store, next.id, rt->workspace.id);
         snprintf(next.workspace_id, sizeof(next.workspace_id), "%s", rt->workspace.id);
@@ -2168,14 +2163,9 @@ fly_status_t fly_runtime_new_session(fly_runtime_t *rt, const char *custom_id, c
 }
 
 fly_status_t fly_runtime_switch_session(fly_runtime_t *rt, const char *session_id) {
-    char prev_id[64];
-    snprintf(prev_id, sizeof(prev_id), "%s", rt->session.id);
     fly_session_record_t target = {};
     fly_status_t st = fly_store_session_get(rt->store, session_id, &target);
     if (st != FLY_OK) return st;
-    if (prev_id[0] != '\0' && strcmp(prev_id, target.id) != 0) {
-        (void)fly_store_session_delete_if_empty(rt->store, prev_id);
-    }
     rt->session = target;
     memset(&rt->workspace, 0, sizeof(rt->workspace));
     if (target.workspace_id[0] != '\0') {
