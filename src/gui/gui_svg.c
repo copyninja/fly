@@ -277,6 +277,10 @@ bool fly_svg_rasterize_icon(fly_ui_icon_id_t id, uint32_t px, uint8_t **out_rgba
         "<circle cx='11' cy='11' r='6.5' fill='none' stroke='#ffffff' stroke-width='2'/>"
         "<path d='M16 16l4.5 4.5' fill='none' stroke='#ffffff' stroke-width='2' stroke-linecap='round'/>"
         "</svg>",
+        /* FLY_ICON_ARROW_UP */
+        "<svg viewBox='0 0 24 24' width='24' height='24'>"
+        "<path d='M12 19V5M6 11l6-6 6 6' fill='none' stroke='#ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>",
     };
     *out_rgba = nullptr;
     if ((int)id < 0 || id >= FLY_ICON_COUNT) return false;

@@ -427,7 +427,7 @@ static void render_html(const fly_block_stream_t *bs, const fly_export_meta_t *m
         ".md h2,.md h3,.md h4,.md h5{line-height:1.3;margin:18px 0 8px;color:var(--fg)}"
         ".md p,.md ul,.md ol,.md table,.md pre,.md blockquote{margin:10px 0}"
         ".md ul,.md ol{padding-left:24px}.md li{margin:3px 0}.md li.task{list-style:none}"
-        ".md code{background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:1px 5px;font:13px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}"
+        ".md code{font:0.92em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}"
         ".md a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}"
         ".md blockquote{border-left:3px solid var(--border);padding:2px 12px;color:var(--muted)}"
         ".md hr{border:0;border-top:1px solid var(--border);margin:16px 0}"
