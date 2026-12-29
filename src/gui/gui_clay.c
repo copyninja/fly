@@ -39,6 +39,9 @@ bool fly_clay_init(fly_clay_ctx_t *ctx, fly_text_engine_t *te, float width, floa
 }
 
 void fly_clay_destroy(fly_clay_ctx_t *ctx) {
+    if (ctx->clay && Clay_GetCurrentContext() == ctx->clay) {
+        Clay_SetCurrentContext(nullptr);
+    }
     free(ctx->arena_mem);
     ctx->arena_mem = nullptr;
     ctx->clay = nullptr;

@@ -8823,10 +8823,41 @@ static void emit_pane_block(gui_app_t *app, const fly_ui_block_t *b, float max_w
     if (n < b->len) emit_wrapped_text(app, "Maximize the pane to see the rest", 33, FLY_FONT_UI, 12, max_w, dim);
 }
 
+void gui_effective_panel_widths(const gui_app_t *app, float *out_sidebar_w, float *out_drawer_w, float *out_pane_w) {
+    float win = fmaxf(320.0f, (float)app->win_w);
+    float sw = app->show_sidebar ? app->sidebar_w : 0.0f;
+    float dw = 0.0f;
+    if (app->show_drawer) {
+        if (app->drawer_max) {
+            sw = app->show_sidebar ? fminf(sw, fmaxf(140.0f, win * 0.25f)) : 0.0f;
+            dw = fmaxf(260.0f, win - sw);
+        } else {
+            float min_pane = (win >= 640.0f) ? 260.0f : win * 0.35f;
+            if (app->show_sidebar) {
+                float max_sw = fmaxf(140.0f, win * 0.24f);
+                if (sw > max_sw) sw = max_sw;
+            }
+            float max_dw = fmaxf(260.0f, win - sw - min_pane);
+            dw = fminf(fmaxf(260.0f, app->drawer_w), max_dw);
+            if (sw + dw > win - min_pane && app->show_sidebar) {
+                sw = fmaxf(0.0f, win - dw - min_pane);
+            }
+        }
+    } else if (app->show_sidebar) {
+        float max_sw = fmaxf(160.0f, win - 260.0f);
+        if (sw > max_sw) sw = max_sw;
+    }
+    float pw = fmaxf(0.0f, win - sw - dw);
+    if (out_sidebar_w) *out_sidebar_w = sw;
+    if (out_drawer_w) *out_drawer_w = dw;
+    if (out_pane_w) *out_pane_w = pw;
+}
+
 /* Text width inside the composer: window minus panels, pane padding, the button(s) and the box padding. */
 static float composer_wrap_width(const gui_app_t *app) {
-    float w = (float)app->win_w - (app->show_sidebar ? app->sidebar_w : 0.0f) - (app->show_drawer ? app->drawer_w : 0.0f);
-    return fmaxf(160.0f, w - 124.0f - (app->is_streaming ? 70.0f : 0.0f));
+    float w = 0.0f;
+    gui_effective_panel_widths(app, nullptr, nullptr, &w);
+    return fmaxf(120.0f, w - 124.0f - (app->is_streaming ? 70.0f : 0.0f));
 }
 
 static bool jump_latest_visible(const gui_app_t *app) {
@@ -9501,12 +9532,14 @@ static void emit_outline(gui_app_t *app, float body_h) {
     const gui_theme_t *th = &app->th;
     const fly_block_stream_t *bs = outline_blocks(app);
     outline_build(app);
-    float w = app->sidebar_w - 12.0f;
+    float eff_sw = app->sidebar_w;
+    gui_effective_panel_widths(app, &eff_sw, nullptr, nullptr);
+    float w = eff_sw - 12.0f;
     CLAY({
         .id = CLAY_ID("Sidebar"),
         .layout = {
             .layoutDirection = CLAY_TOP_TO_BOTTOM,
-            .sizing = { CLAY_SIZING_FIXED(app->sidebar_w), CLAY_SIZING_FIXED(body_h) },
+            .sizing = { CLAY_SIZING_FIXED(eff_sw), CLAY_SIZING_FIXED(body_h) },
             .padding = { 6, 6, 4, 4 },
             .childGap = 4,
         },
@@ -9702,12 +9735,10 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
     const Clay_Color accent = app->th.accent, accent_bg = app->th.accent_bg, green = app->th.green, amber = app->th.amber, red = app->th.red;
     const Clay_Color text_hi = app->th.text_hi, text_dim = app->th.text_dim;
 
-    float sidebar_w = app->show_sidebar ? app->sidebar_w : 0.0f;
-    float drawer_w  = app->show_drawer ? (app->drawer_max ? ((float)app->win_w - sidebar_w) : app->drawer_w) : 0.0f;
-    float pane_w    = (float)app->win_w - sidebar_w - drawer_w;
+    float sidebar_w = 0.0f, drawer_w = 0.0f, pane_w = 0.0f;
+    gui_effective_panel_widths(app, &sidebar_w, &drawer_w, &pane_w);
     float side_pad  = 6.0f;
-    float stream_inner_w = pane_w - side_pad * 2.0f - 20.0f;
-    if (stream_inner_w < 260.0f) stream_inner_w = 260.0f;
+    float stream_inner_w = fmaxf(160.0f, pane_w - side_pad * 2.0f - 20.0f);
 
     char model_pill[320];
     snprintf(model_pill, sizeof(model_pill), "%s / %s", app->rt->provider_buf, app->rt->model_buf);
@@ -9849,11 +9880,11 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                 .id = CLAY_ID("MainPane"),
                 .layout = {
                     .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(body_h) },
+                    .sizing = { CLAY_SIZING_FIXED(pane_w), CLAY_SIZING_FIXED(body_h) },
                     .padding = { (uint16_t)side_pad, (uint16_t)side_pad, (uint16_t)PANE_GAP, (uint16_t)PANE_GAP },
                     .childGap = (uint16_t)PANE_GAP,
                 },
-                .clip = { .vertical = true },
+                .clip = { .horizontal = true, .vertical = true },
             }) {
                 /* Scrollable Stream Container (or 2x2 multi-session matrix). */
                 if (app->grid_2x2 && !app->show_favorites) {

@@ -31,9 +31,9 @@ static void record_cmd(fly_gpu_t *g, fly_draw_kind_t kind, uint32_t offset, uint
     g->cmds[g->cmd_count++] = (fly_draw_cmd_t){ .kind = kind, .offset = offset, .count = count };
 }
 
+#if defined(__APPLE__)
 static SDL_GPUShader *compile_msl_shader(SDL_GPUDevice *dev, const char *src, SDL_GPUShaderStage stage,
                                          uint32_t num_samplers, uint32_t num_ubufs) {
-#if defined(__APPLE__)
     SDL_GPUShaderCreateInfo info = {
         .code = (const Uint8 *)src,
         .code_size = strlen(src),
@@ -44,11 +44,23 @@ static SDL_GPUShader *compile_msl_shader(SDL_GPUDevice *dev, const char *src, SD
         .num_uniform_buffers = num_ubufs,
     };
     return SDL_CreateGPUShader(dev, &info);
-#else
-    (void)dev; (void)src; (void)stage; (void)num_samplers; (void)num_ubufs;
-    return nullptr;
-#endif
 }
+#else
+static SDL_GPUShader *compile_spirv_shader(SDL_GPUDevice *dev, const uint32_t *code, size_t code_size,
+                                           SDL_GPUShaderStage stage,
+                                           uint32_t num_samplers, uint32_t num_ubufs) {
+    SDL_GPUShaderCreateInfo info = {
+        .code = (const Uint8 *)code,
+        .code_size = code_size,
+        .entrypoint = "main",
+        .format = SDL_GPU_SHADERFORMAT_SPIRV,
+        .stage = stage,
+        .num_samplers = num_samplers,
+        .num_uniform_buffers = num_ubufs,
+    };
+    return SDL_CreateGPUShader(dev, &info);
+}
+#endif
 
 static SDL_GPUColorTargetBlendState alpha_blend_state(void) {
     return (SDL_GPUColorTargetBlendState){
@@ -97,7 +109,8 @@ bool fly_gpu_init(fly_gpu_t *g, SDL_Window *window) {
     SDL_GPUShader *sdf_vs = compile_msl_shader(g->device, FLY_MSL_SDF_BOX, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
     SDL_GPUShader *sdf_fs = compile_msl_shader(g->device, FLY_MSL_SDF_BOX, SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
 #else
-    SDL_GPUShader *sdf_vs = nullptr, *sdf_fs = nullptr;
+    SDL_GPUShader *sdf_vs = compile_spirv_shader(g->device, FLY_SPV_SDF_BOX_VS, sizeof(FLY_SPV_SDF_BOX_VS), SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+    SDL_GPUShader *sdf_fs = compile_spirv_shader(g->device, FLY_SPV_SDF_BOX_FS, sizeof(FLY_SPV_SDF_BOX_FS), SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
 #endif
     if (!sdf_vs || !sdf_fs) {
         fprintf(stderr, "[fly-gui] Failed to create sdf_box shaders: %s\n", SDL_GetError());
@@ -138,7 +151,8 @@ bool fly_gpu_init(fly_gpu_t *g, SDL_Window *window) {
     SDL_GPUShader *vec_vs = compile_msl_shader(g->device, FLY_MSL_VECTOR, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
     SDL_GPUShader *vec_fs = compile_msl_shader(g->device, FLY_MSL_VECTOR, SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
 #else
-    SDL_GPUShader *vec_vs = nullptr, *vec_fs = nullptr;
+    SDL_GPUShader *vec_vs = compile_spirv_shader(g->device, FLY_SPV_VECTOR_VS, sizeof(FLY_SPV_VECTOR_VS), SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+    SDL_GPUShader *vec_fs = compile_spirv_shader(g->device, FLY_SPV_VECTOR_FS, sizeof(FLY_SPV_VECTOR_FS), SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
 #endif
     if (!vec_vs || !vec_fs) return false;
     SDL_GPUVertexBufferDescription vec_vbd = {
@@ -168,7 +182,8 @@ bool fly_gpu_init(fly_gpu_t *g, SDL_Window *window) {
     SDL_GPUShader *txt_vs = compile_msl_shader(g->device, FLY_MSL_TEXT, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
     SDL_GPUShader *txt_fs = compile_msl_shader(g->device, FLY_MSL_TEXT, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
 #else
-    SDL_GPUShader *txt_vs = nullptr, *txt_fs = nullptr;
+    SDL_GPUShader *txt_vs = compile_spirv_shader(g->device, FLY_SPV_TEXT_VS, sizeof(FLY_SPV_TEXT_VS), SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+    SDL_GPUShader *txt_fs = compile_spirv_shader(g->device, FLY_SPV_TEXT_FS, sizeof(FLY_SPV_TEXT_FS), SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
 #endif
     if (!txt_vs || !txt_fs) return false;
     SDL_GPUVertexBufferDescription txt_vbd = {
@@ -199,7 +214,8 @@ bool fly_gpu_init(fly_gpu_t *g, SDL_Window *window) {
     SDL_GPUShader *img_vs = compile_msl_shader(g->device, FLY_MSL_IMAGE, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
     SDL_GPUShader *img_fs = compile_msl_shader(g->device, FLY_MSL_IMAGE, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
 #else
-    SDL_GPUShader *img_vs = nullptr, *img_fs = nullptr;
+    SDL_GPUShader *img_vs = compile_spirv_shader(g->device, FLY_SPV_IMAGE_VS, sizeof(FLY_SPV_IMAGE_VS), SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+    SDL_GPUShader *img_fs = compile_spirv_shader(g->device, FLY_SPV_IMAGE_FS, sizeof(FLY_SPV_IMAGE_FS), SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
 #endif
     if (!img_vs || !img_fs) return false;
     SDL_GPUGraphicsPipelineCreateInfo img_pi = {

@@ -1,7 +1,9 @@
 #ifndef FLY_TOOL_COMMON_H
 #define FLY_TOOL_COMMON_H
 
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "fly/tools.h"
 

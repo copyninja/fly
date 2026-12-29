@@ -57,7 +57,7 @@
 
 ### Prerequisites
 
-- macOS (or Linux for the headless core) with Xcode Command Line Tools (`clang`)
+- macOS (Xcode Command Line Tools / `clang`) or Linux (`clang`, `make`; plus `cmake`, `pkg-config`, and X11/Wayland/EGL dev headers for `fly-gui`)
 - [`ftlc`](https://rysana.com/ftlc) is optional — only for the whole-program `FLY_CC=ftlc` build
 
 ### Headless CLI (`clang`)
@@ -74,6 +74,30 @@ FLY_CC=ftlc make build-only   # outputs build/ftlc/fly
 ```sh
 make gui                  # outputs build/fly-gui
 make app                  # outputs build/fly.app (with procedural dragonfly icon)
+```
+
+### Linux GUI via `sbuild` / Rootless `unshare` (Debian)
+To build `build/fly-gui` without installing X11/Wayland dev packages on the host, use an `sbuild` unshare tarball (e.g. `~/.cache/sbuild/unstable-amd64-sbuild.tar`):
+```sh
+mkdir -p /tmp/fly-chroot
+unshare --map-root-user --map-auto --mount --pid --fork sh -c '
+  tar -xf "$HOME/.cache/sbuild/unstable-amd64-sbuild.tar" -C /tmp/fly-chroot
+  rm -f /tmp/fly-chroot/etc/resolv.conf && cp /etc/resolv.conf /tmp/fly-chroot/etc/resolv.conf
+  mount -t proc proc /tmp/fly-chroot/proc
+  touch /tmp/fly-chroot/dev/null /tmp/fly-chroot/dev/zero /tmp/fly-chroot/dev/urandom
+  mount --bind /dev/null /tmp/fly-chroot/dev/null
+  mount --bind /dev/zero /tmp/fly-chroot/dev/zero
+  mount --bind /dev/urandom /tmp/fly-chroot/dev/urandom
+  mkdir -p /tmp/fly-chroot/build/fly && mount --bind "$PWD" /tmp/fly-chroot/build/fly
+  /usr/sbin/chroot /tmp/fly-chroot env DEBIAN_FRONTEND=noninteractive PATH=/usr/sbin:/usr/bin:/sbin:/bin sh -c "
+    apt-get update && apt-get install -y --no-install-recommends \
+      clang cmake make pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+      libxi-dev libxfixes-dev libxinerama-dev libxss-dev libxtst-dev \
+      libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libdrm-dev libgbm-dev &&
+    cd /build/fly && make -j\$(nproc) gui
+  "
+'
+rm -rf /tmp/fly-chroot
 ```
 
 ---
