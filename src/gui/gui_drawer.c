@@ -14,9 +14,8 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
     (void)accent; (void)accent_bg; (void)green; (void)amber; (void)red; (void)text_hi; (void)text_dim;
             /* --- G4: Pinned Split Artifact Drawer (+ Interactive Tour Panel) --- */
             if (app->show_drawer) {
-                float sidebar_w = app->show_sidebar ? app->sidebar_w : 0.0f;
-                float eff_w = app->drawer_max ? ((float)app->win_w - sidebar_w) : app->drawer_w;
-                if (eff_w < 260.0f) eff_w = 260.0f;
+                float eff_w = 0.0f;
+                gui_effective_panel_widths(app, nullptr, &eff_w, nullptr);
                 float d_inner_w = (eff_w > 60.0f) ? (eff_w - 24.0f) : 220.0f;
                 CLAY({
                     .id = CLAY_ID("ArtifactDrawer"),
