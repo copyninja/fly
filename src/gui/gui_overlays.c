@@ -526,7 +526,7 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                 float cx = app->ctx_x;
                 float cy = app->ctx_y;
                 if (cx + 200.0f > (float)app->win_w) cx = fmaxf(8.0f, (float)app->win_w - 208.0f);
-                if (cy + 200.0f > (float)app->win_h) cy = fmaxf(8.0f, (float)app->win_h - 208.0f);
+                if (cy + 300.0f > (float)app->win_h) cy = fmaxf(8.0f, (float)app->win_h - 308.0f);
                 CLAY({
                     .id = CLAY_ID("ContextMenu"),
                     .layout = {
@@ -598,6 +598,32 @@ void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner
                         }) {
                             emit_ui_icon(app, FLY_ICON_PLUS, 12.0f, text_hi);
                             CLAY_TEXT(CLAY_STRING("Render as chart"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_hi }));
+                        }
+                    }
+                    if (cb->kind == FLY_BLK_USER && cb->text && cb->len > 0) {
+                        CLAY({
+                            .id = CLAY_ID("CtxEdit"),
+                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 10, 10, 6, 6 } },
+                            .backgroundColor = Clay_Hovered() ? accent_bg : card,
+                            .cornerRadius = CLAY_CORNER_RADIUS(5),
+                        }) {
+                            CLAY_TEXT(CLAY_STRING("Edit prompt"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_hi }));
+                        }
+                        CLAY({
+                            .id = CLAY_ID("CtxRewind"),
+                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 10, 10, 6, 6 } },
+                            .backgroundColor = Clay_Hovered() ? accent_bg : card,
+                            .cornerRadius = CLAY_CORNER_RADIUS(5),
+                        }) {
+                            CLAY_TEXT(CLAY_STRING("Rewind here"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = text_hi }));
+                        }
+                        CLAY({
+                            .id = CLAY_ID("CtxXray"),
+                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) }, .padding = { 10, 10, 6, 6 } },
+                            .backgroundColor = Clay_Hovered() ? accent_bg : card,
+                            .cornerRadius = CLAY_CORNER_RADIUS(5),
+                        }) {
+                            CLAY_TEXT(CLAY_STRING("X-ray turn"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 13, .textColor = accent }));
                         }
                     }
                     CLAY({

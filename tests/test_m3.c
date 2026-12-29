@@ -845,6 +845,40 @@ static void test_trace(void) {
     CHECK(fly_trace_turn_count() == 0);
 }
 
+static void test_empty_sessions(void) {
+    fly_store_t *store = nullptr;
+    CHECK(fly_store_open(":memory:", &store) == FLY_OK);
+    fly_session_record_t s = {}, got = {};
+    CHECK(fly_store_session_create(store, "/tmp", "empty-1", nullptr, &s) == FLY_OK);
+    CHECK(fly_store_session_create(store, "/tmp", "named-1", nullptr, &s) == FLY_OK);
+    CHECK(fly_store_session_set_name(store, "named-1", "Keep me") == FLY_OK);
+    CHECK(fly_store_session_create(store, "/tmp", "parent-1", nullptr, &s) == FLY_OK);
+    CHECK(fly_store_session_create(store, "/tmp", "child-1", "parent-1", &s) == FLY_OK);
+    CHECK(fly_store_session_create(store, "/tmp", "used-1", nullptr, &s) == FLY_OK);
+    fly_entry_record_t e = { .kind = FLY_ENTRY_MESSAGE, .role = FLY_ROLE_USER, .ts_ms = 1, .text_body = strdup("hi") };
+    snprintf(e.session_id, sizeof(e.session_id), "used-1");
+    CHECK(fly_store_entry_append(store, &e) == FLY_OK);
+    fly_entry_record_free(&e);
+
+    CHECK(fly_store_session_delete_if_empty(store, "empty-1") == FLY_OK);
+    CHECK(fly_store_session_delete_if_empty(store, "named-1") == FLY_OK);
+    CHECK(fly_store_session_delete_if_empty(store, "parent-1") == FLY_OK);
+    CHECK(fly_store_session_delete_if_empty(store, "used-1") == FLY_OK);
+    CHECK(fly_store_session_get(store, "empty-1", &got) == FLY_ERR_NOT_FOUND);
+    CHECK(fly_store_session_get(store, "named-1", &got) == FLY_OK);
+    CHECK(fly_store_session_get(store, "parent-1", &got) == FLY_OK);
+    CHECK(fly_store_session_get(store, "used-1", &got) == FLY_OK);
+
+    CHECK(fly_store_session_create(store, "/tmp", "keep-empty", nullptr, &s) == FLY_OK);
+    CHECK(fly_store_session_prune_empty(store, "keep-empty", 0) == FLY_OK);
+    CHECK(fly_store_session_get(store, "keep-empty", &got) == FLY_OK);
+    CHECK(fly_store_session_get(store, "child-1", &got) == FLY_ERR_NOT_FOUND);
+    CHECK(fly_store_session_get(store, "parent-1", &got) == FLY_OK); /* still kept by itself? no, child gone now */
+    CHECK(fly_store_session_prune_empty(store, "keep-empty", 0) == FLY_OK);
+    CHECK(fly_store_session_get(store, "parent-1", &got) == FLY_ERR_NOT_FOUND);
+    fly_store_close(store);
+}
+
 int main(void) {
     test_allow();
     test_history_suggest();
@@ -856,6 +890,7 @@ int main(void) {
     test_compact_output();
     test_workspaces();
     test_trace();
+    test_empty_sessions();
 
     if (g_failures > 0) {
         fprintf(stderr, "[M3] FAILED (%d failures)\n", g_failures);

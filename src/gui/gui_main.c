@@ -7925,6 +7925,12 @@ static void draw_scrollbars_overlay(gui_app_t *app) {
         float track_h = view_h - 8.0f;
         float track_y = ed.boundingBox.y + 4.0f;
         float track_x = ed.boundingBox.x + ed.boundingBox.width - 8.0f;
+        if (i == 0) {
+            Clay_ElementData mp = Clay_GetElementData(CLAY_ID("MainPane"));
+            if (mp.found && track_x > mp.boundingBox.x + mp.boundingBox.width - 8.0f) {
+                track_x = mp.boundingBox.x + mp.boundingBox.width - 8.0f;
+            }
+        }
         float thumb_h = fmaxf(28.0f, track_h * (view_h / cont_h));
         float prog = -sc.scrollPosition->y / max_s;
         if (prog < 0.0f) prog = 0.0f;
@@ -9731,7 +9737,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
 
     app->th = gui_theme_for(app->style_vibe == 1, app->theme_is_light);
     const Clay_Color bg = app->th.bg, card = app->th.card, card_hi = app->th.card_hi;
-    const Clay_Color user_bg = app->th.user_bg, err_bg = app->th.err_bg, border = app->th.border;
+    const Clay_Color err_bg = app->th.err_bg, border = app->th.border;
     const Clay_Color accent = app->th.accent, accent_bg = app->th.accent_bg, green = app->th.green, amber = app->th.amber, red = app->th.red;
     const Clay_Color text_hi = app->th.text_hi, text_dim = app->th.text_dim;
 
@@ -10043,11 +10049,11 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                     .id = CLAY_ID("Stream"),
                     .layout = {
                         .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(stream_h) },
+                        .sizing = { CLAY_SIZING_FIXED(fmaxf(0.0f, pane_w - side_pad * 2.0f)), CLAY_SIZING_FIXED(stream_h) },
                         .padding = { .right = 12 }, /* room for the scrollbar */
                         .childGap = (uint16_t)STREAM_GAP,
                     },
-                    .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
+                    .clip = { .horizontal = true, .vertical = true, .childOffset = Clay_GetScrollOffset() },
                 }) {
                     if (app->show_favorites) {
                         /* Reverse-chronological /favorites summary page */
@@ -10262,7 +10268,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                 .id = CLAY_IDI("BlockCard", blk->id),
                                 .layout = {
                                     .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                                    .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                                    .sizing = { CLAY_SIZING_FIXED(fmaxf(0.0f, pane_w - side_pad * 2.0f - 12.0f)), CLAY_SIZING_FIT(0) },
                                     .padding = { pad_x, pad_x, pad_y, pad_y },
                                     .childGap = 3,
                                 },
@@ -10274,10 +10280,7 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                 bool hide_title = (blk->kind == FLY_BLK_USER || blk->kind == FLY_BLK_PROSE) &&
                                                   (strcmp(blk->title, "You") == 0 || strcmp(blk->title, "Assistant") == 0) &&
                                                   blk->meta[0] == '\0';
-                                bool has_active_badge = (blk->fav_id > 0) || (app->pinned_block_id == blk->id) ||
-                                                        (blk->kind == FLY_BLK_DIFF && blk->diff_split) ||
-                                                        (blk->kind == FLY_BLK_SVG && blk->show_raw);
-                                bool emit_hdr = !hide_title || card_hovered || has_active_badge;
+                                bool emit_hdr = !hide_title;
                                 if (blk->group_n > 0) emit_group_row(app, i);
                                 if (blk->group_n > 0 && !blk->group_open) emit_hdr = false;
                                 if (emit_hdr) {
@@ -10285,25 +10288,11 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                         .id = CLAY_IDI("BlockHdr", blk->id),
                                         .layout = {
                                             .layoutDirection = CLAY_LEFT_TO_RIGHT,
-                                            .sizing = hide_title
-                                                ? (Clay_Sizing){ CLAY_SIZING_FIT(0), CLAY_SIZING_FIT(0) }
-                                                : (Clay_Sizing){ CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(26) },
-                                            .padding = hide_title ? (Clay_Padding){ 6, 6, 3, 3 } : (Clay_Padding){ 0, 0, 0, 0 },
+                                            .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(26) },
                                             .childGap = 6,
                                             .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
                                         },
                                     };
-                                    if (hide_title) {
-                                        hdr_decl.backgroundColor = (blk->kind == FLY_BLK_USER) ? user_bg : card;
-                                        hdr_decl.cornerRadius = CLAY_CORNER_RADIUS(6);
-                                        hdr_decl.floating = (Clay_FloatingElementConfig){
-                                            .attachTo = CLAY_ATTACH_TO_PARENT,
-                                            .clipTo = CLAY_CLIP_TO_ATTACHED_PARENT,
-                                            .attachPoints = { .element = CLAY_ATTACH_POINT_RIGHT_TOP, .parent = CLAY_ATTACH_POINT_RIGHT_TOP },
-                                            .offset = { -6, 6 },
-                                            .zIndex = 10,
-                                        };
-                                    }
                                     CLAY(hdr_decl) {
                                     if (!hide_title) {
                                         if (collapsible) emit_ui_icon(app, blk->collapsed ? FLY_ICON_CHEVRON_RIGHT : FLY_ICON_CHEVRON_DOWN, 13.0f, text_dim);
@@ -10708,6 +10697,56 @@ static Clay_RenderCommandArray build_ui(gui_app_t *app) {
                                         emit_wrapped_text_sel(app, blk->id, 0, blk->text, blk->len, FLY_FONT_MONO, 14, fminf(stream_inner_w - 8.0f, FLY_PROSE_W), text_hi);
                                     } else {
                                         emit_wrapped_text_sel(app, blk->id, 0, blk->text, blk->len, FLY_FONT_UI, 14, fminf(stream_inner_w, FLY_PROSE_W), text_hi);
+                                    }
+                                }
+                                if (hide_title && blk->text && blk->len > 0) {
+                                    CLAY({
+                                        .layout = {
+                                            .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                            .sizing = { CLAY_SIZING_FIT(0), CLAY_SIZING_FIT(0) },
+                                            .padding = { 0, 0, 4, 0 },
+                                            .childGap = 4,
+                                            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                                        },
+                                    }) {
+                                        CLAY({
+                                            .id = CLAY_IDI("CopyBtn", blk->id),
+                                            .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 4, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 6, 2, 2 } },
+                                            .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        }) {
+                                            emit_ui_icon(app, FLY_ICON_COPY, 11.0f, Clay_Hovered() ? text_hi : text_dim);
+                                            CLAY_TEXT(CLAY_STRING("Copy"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = Clay_Hovered() ? text_hi : text_dim }));
+                                        }
+                                        if (blk->kind == FLY_BLK_USER) {
+                                            CLAY({
+                                                .id = CLAY_IDI("RegenUserBtn", blk->id),
+                                                .layout = { .padding = { 6, 6, 2, 2 } },
+                                                .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                            }) {
+                                                CLAY_TEXT(CLAY_STRING("Retry"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = Clay_Hovered() ? accent : text_dim }));
+                                            }
+                                        }
+                                        if (blk->fav_id > 0) {
+                                            CLAY({
+                                                .id = CLAY_IDI("FavBtn", blk->id),
+                                                .layout = { .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 3, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }, .padding = { 6, 6, 2, 2 } },
+                                                .backgroundColor = accent_bg,
+                                                .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                            }) {
+                                                emit_ui_icon(app, FLY_ICON_STAR_FILL, 10.0f, accent);
+                                                CLAY_TEXT(CLAY_STRING("Fav"), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = accent }));
+                                            }
+                                        }
+                                        CLAY({
+                                            .id = CLAY_IDI("BlockMoreBtn", blk->id),
+                                            .layout = { .padding = { 6, 6, 2, 2 } },
+                                            .backgroundColor = Clay_Hovered() ? card_hi : (Clay_Color){ 0, 0, 0, 0 },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        }) {
+                                            CLAY_TEXT(CLAY_STRING("..."), CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 11, .textColor = Clay_Hovered() ? text_hi : text_dim }));
+                                        }
                                     }
                                 }
                             }
@@ -13151,6 +13190,51 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 app.auto_scroll = true;
                                 snprintf(app.status_msg, sizeof(app.status_msg), "Chart created from table");
                             }
+                        } else if (cb && Clay_PointerOver(CLAY_ID("CtxEdit")) && cb->kind == FLY_BLK_USER && cb->text) {
+                            if (cb->len >= sizeof(app.edit_fork_text)) {
+                                snprintf(app.status_msg, sizeof(app.status_msg), "This prompt is too long to edit here");
+                            } else {
+                                bool had_draft = app.input_len > 0;
+                                composer_replace(&app, cb->text);
+                                snprintf(app.edit_fork_text, sizeof(app.edit_fork_text), "%s", cb->text);
+                                snprintf(app.status_msg, sizeof(app.status_msg), "%s",
+                                         had_draft ? "Editing an earlier prompt. Your draft is kept: press Up" : "Editing an earlier prompt");
+                            }
+                        } else if (cb && Clay_PointerOver(CLAY_ID("CtxRewind")) && cb->kind == FLY_BLK_USER && cb->text) {
+                            if (!app.is_streaming) {
+                                char e_id[64] = "", ck_cwd[1024] = "", tree_sha[64] = "";
+                                if (app.rt->store &&
+                                    fly_store_checkpoint_find_by_text(app.rt->store, app.rt->session.id, cb->text,
+                                                                      e_id, ck_cwd, sizeof(ck_cwd), tree_sha) == FLY_OK) {
+                                    char rerr[256] = "";
+                                    if (rewind_files(&app, ck_cwd, tree_sha, rerr, sizeof(rerr))) {
+                                        char *dup = strdup(cb->text);
+                                        if (dup) {
+                                            if (fly_runtime_fork_before_text(app.rt, dup) == FLY_OK) {
+                                                load_session_blocks(&app, app.rt->session.id);
+                                                refresh_sessions(&app);
+                                            }
+                                            composer_replace(&app, dup);
+                                            free(dup);
+                                        }
+                                        snprintf(app.status_msg, sizeof(app.status_msg), "Rewound files + branch to %.10s", tree_sha);
+                                    } else {
+                                        snprintf(app.status_msg, sizeof(app.status_msg), "Rewind failed: %.120s", rerr);
+                                    }
+                                } else {
+                                    snprintf(app.status_msg, sizeof(app.status_msg), "No checkpoint saved for this turn");
+                                }
+                            } else {
+                                snprintf(app.status_msg, sizeof(app.status_msg), "Stop streaming before rewinding");
+                            }
+                        } else if (cb && Clay_PointerOver(CLAY_ID("CtxXray")) && cb->kind == FLY_BLK_USER) {
+                            app.show_drawer = true;
+                            app.drawer_mode = 7;
+                            if (app.drawer_w < 480.0f) app.drawer_w = 480.0f;
+                            if (!app.xray_sections) app.xray_sections = 0x01u;
+                            app.xray_turn_idx = 0;
+                            app.xray_open_span = -1;
+                            app.last_xray_seq = fly_trace_seq();
                         } else if (cb && Clay_PointerOver(CLAY_ID("CtxFork"))) {
                             if (!app.is_streaming && fly_runtime_fork_session(app.rt, cb->text, 0) == FLY_OK) {
                                 load_session_blocks(&app, app.rt->session.id);
@@ -14178,6 +14262,15 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                     break;
                                 }
                                 if (hunk_hit) continue;
+                            }
+                            if (blk->text && blk->len > 0 &&
+                                Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("BlockMoreBtn"), blk->id))) {
+                                app.show_ctx_menu = true;
+                                app.ctx_block_id = blk->id;
+                                app.ctx_x = mx;
+                                app.ctx_y = my;
+                                block_ui_hit = true;
+                                continue;
                             }
                             if (blk->kind == FLY_BLK_USER && blk->text && blk->len > 0) {
                                 if (Clay_PointerOver(Clay_GetElementIdWithIndex(CLAY_STRING("EditUserBtn"), blk->id))) {

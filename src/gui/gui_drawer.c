@@ -26,7 +26,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                         .childGap = 6,
                     },
                     .backgroundColor = sidebar_bg,
-                    .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
+                    .clip = { .horizontal = true, .vertical = true, .childOffset = Clay_GetScrollOffset() },
                 }) {
                     if (app->drawer_mode == 7) {
                         /* --- X-ray turn trace inspector (order: B Decisions -> C Wire -> A Perf/Cost) --- */

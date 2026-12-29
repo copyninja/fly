@@ -155,6 +155,10 @@ void                       fly_store_close(fly_store_t *store);
 [[nodiscard]] fly_status_t fly_store_session_set_model(fly_store_t *store, const char *session_id, const char *provider, const char *model_id);
 [[nodiscard]] fly_status_t fly_store_session_set_thinking(fly_store_t *store, const char *session_id, const char *thinking_level);
 [[nodiscard]] fly_status_t fly_store_session_delete(fly_store_t *store, const char *session_id);
+/* Deletes a session only when it has no entries, no custom name, and no child forks. */
+[[nodiscard]] fly_status_t fly_store_session_delete_if_empty(fly_store_t *store, const char *session_id);
+/* Deletes empty, unnamed, childless sessions except keep_id (and newer than older_than_ms if > 0). */
+[[nodiscard]] fly_status_t fly_store_session_prune_empty(fly_store_t *store, const char *keep_id, uint64_t older_than_ms);
 
 /* Entries & tree projection (honors latest compaction + context_edit). */
 [[nodiscard]] fly_status_t fly_store_entry_append(fly_store_t *store, fly_entry_record_t *entry);

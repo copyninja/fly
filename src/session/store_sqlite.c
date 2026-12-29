@@ -825,6 +825,38 @@ fly_status_t fly_store_session_delete(fly_store_t *store, const char *session_id
     return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
 }
 
+fly_status_t fly_store_session_delete_if_empty(fly_store_t *store, const char *session_id) {
+    if (store == nullptr || session_id == nullptr || session_id[0] == '\0') return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "DELETE FROM sessions WHERE id = ?1 "
+        "AND (name IS NULL OR name = '') "
+        "AND NOT EXISTS (SELECT 1 FROM entries WHERE session_id = sessions.id) "
+        "AND NOT EXISTS (SELECT 1 FROM sessions c WHERE c.parent_session_id = sessions.id);";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, session_id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_session_prune_empty(fly_store_t *store, const char *keep_id, uint64_t older_than_ms) {
+    if (store == nullptr) return FLY_ERR_INVALID_ARG;
+    sqlite3_stmt *st = nullptr;
+    const char *sql =
+        "DELETE FROM sessions WHERE id != COALESCE(?1, '') "
+        "AND (name IS NULL OR name = '') "
+        "AND (?2 = 0 OR updated_at_ms < ?2) "
+        "AND NOT EXISTS (SELECT 1 FROM entries WHERE session_id = sessions.id) "
+        "AND NOT EXISTS (SELECT 1 FROM sessions c WHERE c.parent_session_id = sessions.id);";
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_text(st, 1, keep_id != nullptr ? keep_id : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)older_than_ms);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? FLY_OK : FLY_ERR_IO;
+}
+
 fly_status_t fly_store_entry_append(fly_store_t *store, fly_entry_record_t *entry) {
     if (store == nullptr || entry == nullptr || entry->session_id[0] == '\0') return FLY_ERR_INVALID_ARG;
     if (entry->id[0] == '\0') fly_random_hex_id(entry->id);
