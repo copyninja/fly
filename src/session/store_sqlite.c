@@ -4,6 +4,7 @@
 #include "fly/guardrails.h"
 #include "fly/json.h"
 #include "fly/store.h"
+#include "fly/trace.h"
 #include "sqlite3.h"
 
 #include <ctype.h>
@@ -15,88 +16,6 @@
 struct fly_store {
     sqlite3 *db;
 };
-
-/* Minimal SHA-256 for content-addressed raw binary blob keys. */
-static const uint32_t K256[64] = {
-    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-};
-static inline uint32_t ror32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
-
-static void sha256_blob(const uint8_t *data, size_t len, char out_hex[65]) {
-    uint32_t h[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-    };
-    uint8_t blk[64];
-    size_t bl = 0;
-    uint64_t bitlen = 0;
-
-    for (size_t i = 0; i < len + 1; ++i) {
-        if (i < len) {
-            blk[bl++] = data[i];
-        } else {
-            blk[bl++] = 0x80;
-            while (bl != 56) {
-                if (bl == 64) {
-                    goto compress;
-                }
-                blk[bl++] = 0;
-            }
-            uint64_t bits = bitlen + (uint64_t)len * 8u;
-            for (int k = 7; k >= 0; --k) blk[56 + (7 - k)] = (uint8_t)(bits >> (k * 8));
-            bl = 64;
-        }
-        if (bl == 64) {
-        compress:
-            {
-                uint32_t w[64];
-                for (size_t j = 0; j < 16; ++j) {
-                    w[j] = ((uint32_t)blk[j * 4] << 24) | ((uint32_t)blk[j * 4 + 1] << 16) |
-                           ((uint32_t)blk[j * 4 + 2] << 8) | (uint32_t)blk[j * 4 + 3];
-                }
-                for (size_t j = 16; j < 64; ++j) {
-                    uint32_t s0 = ror32(w[j - 15], 7) ^ ror32(w[j - 15], 18) ^ (w[j - 15] >> 3);
-                    uint32_t s1 = ror32(w[j - 2], 17) ^ ror32(w[j - 2], 19) ^ (w[j - 2] >> 10);
-                    w[j] = w[j - 16] + s0 + w[j - 7] + s1;
-                }
-                uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-                for (size_t j = 0; j < 64; ++j) {
-                    uint32_t S1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
-                    uint32_t ch = (e & f) ^ ((~e) & g);
-                    uint32_t t1 = hh + S1 + ch + K256[j] + w[j];
-                    uint32_t S0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
-                    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-                    uint32_t t2 = S0 + maj;
-                    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-                }
-                h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-            }
-            bl = 0;
-            if (i == len && len % 64 >= 56) {
-                memset(blk, 0, 56);
-                uint64_t bits = (uint64_t)len * 8u;
-                for (int k = 7; k >= 0; --k) blk[56 + (7 - k)] = (uint8_t)(bits >> (k * 8));
-                goto compress;
-            }
-        }
-    }
-    static const char HEX[] = "0123456789abcdef";
-    for (size_t i = 0; i < 8; ++i) {
-        for (int k = 3; k >= 0; --k) {
-            uint8_t byte = (uint8_t)(h[i] >> (k * 8));
-            out_hex[i * 8 + (3 - k) * 2] = HEX[byte >> 4];
-            out_hex[i * 8 + (3 - k) * 2 + 1] = HEX[byte & 0x0fu];
-        }
-    }
-    out_hex[64] = '\0';
-}
 
 static char *dup_col_text(sqlite3_stmt *st, int col) {
     const unsigned char *t = sqlite3_column_text(st, col);
@@ -311,6 +230,53 @@ static const char *TEMPLATE_SCHEMA_SQL =
     "  created_at_ms INTEGER NOT NULL"
     ");";
 
+static const char *TRACE_SCHEMA_SQL =
+    "CREATE TABLE IF NOT EXISTS trace_turns ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  session_id TEXT NOT NULL,"
+    "  entry_id TEXT,"
+    "  started_ms INTEGER NOT NULL,"
+    "  duration_us INTEGER NOT NULL DEFAULT 0,"
+    "  ttft_us INTEGER NOT NULL DEFAULT 0,"
+    "  provider TEXT,"
+    "  model TEXT,"
+    "  tool_mode TEXT,"
+    "  prompt_hash TEXT,"
+    "  status TEXT NOT NULL DEFAULT 'ok',"
+    "  in_tokens INTEGER NOT NULL DEFAULT 0,"
+    "  out_tokens INTEGER NOT NULL DEFAULT 0,"
+    "  cache_read INTEGER NOT NULL DEFAULT 0,"
+    "  cache_write INTEGER NOT NULL DEFAULT 0,"
+    "  cost_total REAL NOT NULL DEFAULT 0.0,"
+    "  turn_steps INTEGER NOT NULL DEFAULT 0,"
+    "  tool_calls INTEGER NOT NULL DEFAULT 0,"
+    "  error_count INTEGER NOT NULL DEFAULT 0,"
+    "  dropped_spans INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_trace_turns_started ON trace_turns(started_ms DESC, id DESC);"
+    "CREATE INDEX IF NOT EXISTS idx_trace_turns_session ON trace_turns(session_id, started_ms DESC, id DESC);"
+    "CREATE TABLE IF NOT EXISTS trace_events ("
+    "  turn_id INTEGER NOT NULL REFERENCES trace_turns(id) ON DELETE CASCADE,"
+    "  seq INTEGER NOT NULL,"
+    "  cat INTEGER NOT NULL,"
+    "  status INTEGER NOT NULL,"
+    "  start_us INTEGER NOT NULL DEFAULT 0,"
+    "  end_us INTEGER NOT NULL DEFAULT 0,"
+    "  title TEXT,"
+    "  detail TEXT,"
+    "  bytes_in INTEGER NOT NULL DEFAULT 0,"
+    "  bytes_out INTEGER NOT NULL DEFAULT 0,"
+    "  in_tok INTEGER NOT NULL DEFAULT 0,"
+    "  out_tok INTEGER NOT NULL DEFAULT 0,"
+    "  cache_read INTEGER NOT NULL DEFAULT 0,"
+    "  cache_write INTEGER NOT NULL DEFAULT 0,"
+    "  wire_sha256 TEXT,"
+    "  blob_sha256 TEXT,"
+    "  payload_truncated INTEGER NOT NULL DEFAULT 0,"
+    "  PRIMARY KEY (turn_id, seq)"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_trace_events_blob ON trace_events(blob_sha256);";
+
 static void workspace_migrate(sqlite3 *db) {
     sqlite3_stmt *st = nullptr;
     bool has_col = false;
@@ -366,7 +332,9 @@ fly_status_t fly_store_open(const char *db_path, fly_store_t **out_store) {
     }
 
     char *err = nullptr;
-    if (sqlite3_exec(db, SCHEMA_SQL, nullptr, nullptr, &err) != SQLITE_OK || sqlite3_exec(db, TEMPLATE_SCHEMA_SQL, nullptr, nullptr, &err) != SQLITE_OK) {
+    if (sqlite3_exec(db, SCHEMA_SQL, nullptr, nullptr, &err) != SQLITE_OK ||
+        sqlite3_exec(db, TEMPLATE_SCHEMA_SQL, nullptr, nullptr, &err) != SQLITE_OK ||
+        sqlite3_exec(db, TRACE_SCHEMA_SQL, nullptr, nullptr, &err) != SQLITE_OK) {
         fprintf(stderr, "fly_store: schema init failed: %s\n", err != nullptr ? err : sqlite3_errmsg(db));
         sqlite3_free(err);
         sqlite3_close(db);
@@ -1168,7 +1136,7 @@ fly_status_t fly_store_blob_put(
     char         out_sha256[65]
 ) {
     if (store == nullptr || mime_type == nullptr || (data == nullptr && len > 0)) return FLY_ERR_INVALID_ARG;
-    sha256_blob((const uint8_t *)(data != nullptr ? data : ""), len, out_sha256);
+    fly_trace_sha256_hex((const uint8_t *)(data != nullptr ? data : ""), len, out_sha256);
 
     sqlite3_stmt *st = nullptr;
     const char *sql = "INSERT OR IGNORE INTO blobs(sha256, mime_type, data, created_at_ms) VALUES (?1, ?2, ?3, ?4);";
@@ -2849,5 +2817,402 @@ fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, 
         (void)fly_buf_append_cstr(out, "}\n");
     }
     sqlite3_finalize(q);
+    return FLY_OK;
+}
+
+#define TRACE_WIRE_MIME "application/vnd.fly.trace+json"
+
+static const char *trace_cat_str(fly_trace_cat_t c) {
+    return c == FLY_TRACE_CAT_DECISION ? "decision" : c == FLY_TRACE_CAT_WIRE ? "wire" : "perf";
+}
+
+static const char *trace_status_str(fly_trace_status_t s) {
+    return s == FLY_TRACE_BLOCKED ? "blocked" : s == FLY_TRACE_WARN ? "warn" : "ok";
+}
+
+fly_status_t fly_store_trace_save(
+    fly_store_t            *store,
+    const fly_trace_turn_t *turn,
+    int64_t                *out_turn_id
+) {
+    if (store == nullptr || turn == nullptr) return FLY_ERR_INVALID_ARG;
+    if (out_turn_id != nullptr) *out_turn_id = 0;
+
+    uint64_t duration_us = (turn->end_us > turn->start_us) ? (turn->end_us - turn->start_us) : 0u;
+    uint64_t started_ms = turn->started_ms > 0u ? turn->started_ms : fly_now_ms();
+    uint64_t in_tok = 0, out_tok = 0, cache_read = 0, cache_write = 0;
+    uint32_t turn_steps = 0, tool_calls = 0, error_count = 0;
+    for (size_t i = 0; i < turn->span_count; ++i) {
+        const fly_trace_span_t *sp = &turn->spans[i];
+        in_tok += sp->in_tok;
+        out_tok += sp->out_tok;
+        cache_read += sp->cache_read;
+        cache_write += sp->cache_write;
+        if (sp->cat == FLY_TRACE_CAT_PERF && strcmp(sp->title, "llm") == 0) turn_steps++;
+        if (sp->cat == FLY_TRACE_CAT_DECISION &&
+            (strcmp(sp->title, "allow") == 0 || strcmp(sp->title, "approval") == 0 || strcmp(sp->title, "sandbox") == 0)) {
+            tool_calls++;
+        }
+        if (sp->status == FLY_TRACE_BLOCKED) error_count++;
+    }
+    const char *status = (turn->status[0] && strcmp(turn->status, "live") != 0) ? turn->status : "ok";
+
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+
+    const char *tsql =
+        "INSERT INTO trace_turns ("
+        "  session_id, entry_id, started_ms, duration_us, ttft_us, provider, model, tool_mode, prompt_hash, status,"
+        "  in_tokens, out_tokens, cache_read, cache_write, cost_total, turn_steps, tool_calls, error_count, dropped_spans"
+        ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19);";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, tsql, -1, &st, nullptr) != SQLITE_OK) {
+        (void)sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+    sqlite3_bind_text(st, 1, turn->session_id, -1, SQLITE_STATIC);
+    if (turn->entry_id[0]) sqlite3_bind_text(st, 2, turn->entry_id, -1, SQLITE_STATIC); else sqlite3_bind_null(st, 2);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)started_ms);
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)duration_us);
+    sqlite3_bind_int64(st, 5, (sqlite3_int64)turn->ttft_us);
+    if (turn->provider[0]) sqlite3_bind_text(st, 6, turn->provider, -1, SQLITE_STATIC); else sqlite3_bind_null(st, 6);
+    if (turn->model[0]) sqlite3_bind_text(st, 7, turn->model, -1, SQLITE_STATIC); else sqlite3_bind_null(st, 7);
+    if (turn->tool_mode[0]) sqlite3_bind_text(st, 8, turn->tool_mode, -1, SQLITE_STATIC); else sqlite3_bind_null(st, 8);
+    if (turn->prompt_hash[0]) sqlite3_bind_text(st, 9, turn->prompt_hash, -1, SQLITE_STATIC); else sqlite3_bind_null(st, 9);
+    sqlite3_bind_text(st, 10, status, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 11, (sqlite3_int64)in_tok);
+    sqlite3_bind_int64(st, 12, (sqlite3_int64)out_tok);
+    sqlite3_bind_int64(st, 13, (sqlite3_int64)cache_read);
+    sqlite3_bind_int64(st, 14, (sqlite3_int64)cache_write);
+    sqlite3_bind_double(st, 15, turn->cost_total);
+    sqlite3_bind_int64(st, 16, (sqlite3_int64)turn_steps);
+    sqlite3_bind_int64(st, 17, (sqlite3_int64)tool_calls);
+    sqlite3_bind_int64(st, 18, (sqlite3_int64)error_count);
+    sqlite3_bind_int64(st, 19, (sqlite3_int64)turn->dropped_spans);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) {
+        (void)sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+
+    int64_t tid = sqlite3_last_insert_rowid(store->db);
+    const char *esql =
+        "INSERT INTO trace_events ("
+        "  turn_id, seq, cat, status, start_us, end_us, title, detail, bytes_in, bytes_out,"
+        "  in_tok, out_tok, cache_read, cache_write, wire_sha256, blob_sha256, payload_truncated"
+        ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17);";
+    sqlite3_stmt *est = nullptr;
+    if (sqlite3_prepare_v2(store->db, esql, -1, &est, nullptr) != SQLITE_OK) {
+        (void)sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+    const char *bsql = "INSERT OR IGNORE INTO blobs(sha256, mime_type, data, created_at_ms) VALUES (?1, ?2, ?3, ?4);";
+    sqlite3_stmt *bst = nullptr;
+    bool ok = (sqlite3_prepare_v2(store->db, bsql, -1, &bst, nullptr) == SQLITE_OK);
+
+    for (size_t i = 0; ok && i < turn->span_count; ++i) {
+        const fly_trace_span_t *sp = &turn->spans[i];
+        char bsha[65] = { 0 };
+        if (sp->payload != nullptr && sp->payload[0] != '\0') {
+            size_t plen = strlen(sp->payload);
+            fly_trace_sha256_hex((const uint8_t *)sp->payload, plen, bsha);
+            sqlite3_reset(bst);
+            sqlite3_clear_bindings(bst);
+            sqlite3_bind_text(bst, 1, bsha, -1, SQLITE_STATIC);
+            sqlite3_bind_text(bst, 2, TRACE_WIRE_MIME, -1, SQLITE_STATIC);
+            sqlite3_bind_blob(bst, 3, sp->payload, (int)plen, SQLITE_STATIC);
+            sqlite3_bind_int64(bst, 4, (sqlite3_int64)started_ms);
+            if (sqlite3_step(bst) != SQLITE_DONE) { ok = false; break; }
+        }
+        uint64_t rel_start = (sp->start_us >= turn->start_us) ? (sp->start_us - turn->start_us) : 0u;
+        uint64_t rel_end = (sp->end_us >= turn->start_us) ? (sp->end_us - turn->start_us) : rel_start;
+
+        sqlite3_reset(est);
+        sqlite3_clear_bindings(est);
+        sqlite3_bind_int64(est, 1, tid);
+        sqlite3_bind_int64(est, 2, (sqlite3_int64)i);
+        sqlite3_bind_int(est, 3, (int)sp->cat);
+        sqlite3_bind_int(est, 4, (int)sp->status);
+        sqlite3_bind_int64(est, 5, (sqlite3_int64)rel_start);
+        sqlite3_bind_int64(est, 6, (sqlite3_int64)rel_end);
+        sqlite3_bind_text(est, 7, sp->title, -1, SQLITE_STATIC);
+        sqlite3_bind_text(est, 8, sp->detail, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(est, 9, (sqlite3_int64)sp->bytes_in);
+        sqlite3_bind_int64(est, 10, (sqlite3_int64)sp->bytes_out);
+        sqlite3_bind_int64(est, 11, (sqlite3_int64)sp->in_tok);
+        sqlite3_bind_int64(est, 12, (sqlite3_int64)sp->out_tok);
+        sqlite3_bind_int64(est, 13, (sqlite3_int64)sp->cache_read);
+        sqlite3_bind_int64(est, 14, (sqlite3_int64)sp->cache_write);
+        if (sp->wire_sha256[0]) sqlite3_bind_text(est, 15, sp->wire_sha256, -1, SQLITE_STATIC); else sqlite3_bind_null(est, 15);
+        if (bsha[0]) sqlite3_bind_text(est, 16, bsha, -1, SQLITE_TRANSIENT); else sqlite3_bind_null(est, 16);
+        sqlite3_bind_int(est, 17, sp->payload_truncated ? 1 : 0);
+        if (sqlite3_step(est) != SQLITE_DONE) { ok = false; break; }
+    }
+    if (bst) sqlite3_finalize(bst);
+    sqlite3_finalize(est);
+    if (!ok) {
+        (void)sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+    if (sqlite3_exec(store->db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    if (out_turn_id != nullptr) *out_turn_id = tid;
+    return FLY_OK;
+}
+
+static void read_trace_turn_record(sqlite3_stmt *st, fly_trace_turn_record_t *out) {
+    memset(out, 0, sizeof(*out));
+    const unsigned char *v;
+    out->id = sqlite3_column_int64(st, 0);
+    if ((v = sqlite3_column_text(st, 1)) != nullptr) snprintf(out->session_id, sizeof(out->session_id), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 2)) != nullptr) snprintf(out->entry_id, sizeof(out->entry_id), "%s", (const char *)v);
+    out->started_ms = (uint64_t)sqlite3_column_int64(st, 3);
+    out->duration_us = (uint64_t)sqlite3_column_int64(st, 4);
+    out->ttft_us = (uint64_t)sqlite3_column_int64(st, 5);
+    if ((v = sqlite3_column_text(st, 6)) != nullptr) snprintf(out->provider, sizeof(out->provider), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 7)) != nullptr) snprintf(out->model, sizeof(out->model), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 8)) != nullptr) snprintf(out->tool_mode, sizeof(out->tool_mode), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 9)) != nullptr) snprintf(out->prompt_hash, sizeof(out->prompt_hash), "%s", (const char *)v);
+    if ((v = sqlite3_column_text(st, 10)) != nullptr) snprintf(out->status, sizeof(out->status), "%s", (const char *)v);
+    out->in_tokens = (uint64_t)sqlite3_column_int64(st, 11);
+    out->out_tokens = (uint64_t)sqlite3_column_int64(st, 12);
+    out->cache_read = (uint64_t)sqlite3_column_int64(st, 13);
+    out->cache_write = (uint64_t)sqlite3_column_int64(st, 14);
+    out->cost_total = sqlite3_column_double(st, 15);
+    out->turn_steps = (uint32_t)sqlite3_column_int64(st, 16);
+    out->tool_calls = (uint32_t)sqlite3_column_int64(st, 17);
+    out->error_count = (uint32_t)sqlite3_column_int64(st, 18);
+    out->dropped_spans = (uint32_t)sqlite3_column_int64(st, 19);
+}
+
+#define TRACE_TURN_COLS "id, session_id, entry_id, started_ms, duration_us, ttft_us, provider, model, tool_mode, prompt_hash, status, in_tokens, out_tokens, cache_read, cache_write, cost_total, turn_steps, tool_calls, error_count, dropped_spans"
+
+fly_status_t fly_store_trace_list(
+    fly_store_t              *store,
+    const char               *session_id,
+    size_t                    limit,
+    fly_trace_turn_record_t **out_items,
+    size_t                   *out_count
+) {
+    if (store == nullptr || out_items == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_items = nullptr;
+    *out_count = 0;
+    size_t lim = limit > 0 ? limit : 100u;
+    bool by_sess = (session_id != nullptr && session_id[0] != '\0');
+    const char *sql = by_sess
+        ? "SELECT " TRACE_TURN_COLS " FROM trace_turns WHERE session_id = ?1 ORDER BY started_ms DESC, id DESC LIMIT ?2;"
+        : "SELECT " TRACE_TURN_COLS " FROM trace_turns ORDER BY started_ms DESC, id DESC LIMIT ?1;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    if (by_sess) {
+        sqlite3_bind_text(st, 1, session_id, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 2, (sqlite3_int64)lim);
+    } else {
+        sqlite3_bind_int64(st, 1, (sqlite3_int64)lim);
+    }
+
+    size_t cap = 16u, n = 0;
+    fly_trace_turn_record_t *arr = calloc(cap, sizeof(*arr));
+    if (arr == nullptr) { sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (n == cap) {
+            cap *= 2u;
+            fly_trace_turn_record_t *na = realloc(arr, cap * sizeof(*arr));
+            if (na == nullptr) { free(arr); sqlite3_finalize(st); return FLY_ERR_NO_MEMORY; }
+            arr = na;
+        }
+        read_trace_turn_record(st, &arr[n++]);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) { free(arr); return FLY_ERR_IO; }
+    *out_items = arr;
+    *out_count = n;
+    return FLY_OK;
+}
+
+fly_status_t fly_store_trace_count(fly_store_t *store, const char *session_id, size_t *out_count) {
+    if (store == nullptr || out_count == nullptr) return FLY_ERR_INVALID_ARG;
+    *out_count = 0;
+    bool by_sess = (session_id != nullptr && session_id[0] != '\0');
+    const char *sql = by_sess
+        ? "SELECT COUNT(*) FROM trace_turns WHERE session_id = ?1;"
+        : "SELECT COUNT(*) FROM trace_turns;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    if (by_sess) sqlite3_bind_text(st, 1, session_id, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) *out_count = (size_t)sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return (rc == SQLITE_ROW || rc == SQLITE_DONE) ? FLY_OK : FLY_ERR_IO;
+}
+
+fly_status_t fly_store_trace_load(fly_store_t *store, int64_t turn_id, fly_trace_turn_t *out) {
+    if (store == nullptr || turn_id <= 0 || out == nullptr) return FLY_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    const char *tsql = "SELECT " TRACE_TURN_COLS " FROM trace_turns WHERE id = ?1;";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, tsql, -1, &st, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_int64(st, 1, turn_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return FLY_ERR_NOT_FOUND;
+    }
+    fly_trace_turn_record_t rec;
+    read_trace_turn_record(st, &rec);
+    sqlite3_finalize(st);
+
+    out->db_id = rec.id;
+    out->seq = (uint64_t)rec.id;
+    out->started_ms = rec.started_ms;
+    out->start_us = 0;
+    out->end_us = rec.duration_us;
+    out->ttft_us = rec.ttft_us;
+    out->dropped_spans = rec.dropped_spans;
+    out->cost_total = rec.cost_total;
+    out->active = false;
+    snprintf(out->session_id, sizeof(out->session_id), "%s", rec.session_id);
+    snprintf(out->entry_id, sizeof(out->entry_id), "%s", rec.entry_id);
+    snprintf(out->provider, sizeof(out->provider), "%s", rec.provider);
+    snprintf(out->model, sizeof(out->model), "%s", rec.model);
+    snprintf(out->tool_mode, sizeof(out->tool_mode), "%s", rec.tool_mode);
+    snprintf(out->prompt_hash, sizeof(out->prompt_hash), "%s", rec.prompt_hash);
+    snprintf(out->status, sizeof(out->status), "%s", rec.status[0] ? rec.status : "ok");
+
+    const char *esql =
+        "SELECT e.cat, e.status, e.start_us, e.end_us, e.title, e.detail, e.bytes_in, e.bytes_out,"
+        "       e.in_tok, e.out_tok, e.cache_read, e.cache_write, e.wire_sha256, e.blob_sha256, e.payload_truncated, b.data "
+        "FROM trace_events e "
+        "LEFT JOIN blobs b ON b.sha256 = e.blob_sha256 "
+        "WHERE e.turn_id = ?1 ORDER BY e.seq ASC;";
+    sqlite3_stmt *est = nullptr;
+    if (sqlite3_prepare_v2(store->db, esql, -1, &est, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_bind_int64(est, 1, turn_id);
+    while (sqlite3_step(est) == SQLITE_ROW && out->span_count < FLY_TRACE_SPAN_CAP) {
+        fly_trace_span_t *sp = &out->spans[out->span_count++];
+        memset(sp, 0, sizeof(*sp));
+        sp->cat = (fly_trace_cat_t)sqlite3_column_int(est, 0);
+        sp->status = (fly_trace_status_t)sqlite3_column_int(est, 1);
+        sp->start_us = (uint64_t)sqlite3_column_int64(est, 2);
+        sp->end_us = (uint64_t)sqlite3_column_int64(est, 3);
+        const unsigned char *v;
+        if ((v = sqlite3_column_text(est, 4)) != nullptr) snprintf(sp->title, sizeof(sp->title), "%s", (const char *)v);
+        if ((v = sqlite3_column_text(est, 5)) != nullptr) snprintf(sp->detail, sizeof(sp->detail), "%s", (const char *)v);
+        sp->bytes_in = (uint64_t)sqlite3_column_int64(est, 6);
+        sp->bytes_out = (uint64_t)sqlite3_column_int64(est, 7);
+        sp->in_tok = (uint64_t)sqlite3_column_int64(est, 8);
+        sp->out_tok = (uint64_t)sqlite3_column_int64(est, 9);
+        sp->cache_read = (uint64_t)sqlite3_column_int64(est, 10);
+        sp->cache_write = (uint64_t)sqlite3_column_int64(est, 11);
+        if ((v = sqlite3_column_text(est, 12)) != nullptr) snprintf(sp->wire_sha256, sizeof(sp->wire_sha256), "%s", (const char *)v);
+        if ((v = sqlite3_column_text(est, 13)) != nullptr) snprintf(sp->blob_sha256, sizeof(sp->blob_sha256), "%s", (const char *)v);
+        sp->payload_truncated = sqlite3_column_int(est, 14) != 0;
+        const void *bdata = sqlite3_column_blob(est, 15);
+        int blen = sqlite3_column_bytes(est, 15);
+        if (bdata != nullptr && blen > 0) {
+            sp->payload = malloc((size_t)blen + 1u);
+            if (sp->payload != nullptr) {
+                memcpy(sp->payload, bdata, (size_t)blen);
+                sp->payload[blen] = '\0';
+                out->wire_captured = true;
+            }
+        }
+    }
+    sqlite3_finalize(est);
+    return FLY_OK;
+}
+
+fly_status_t fly_store_trace_prune(fly_store_t *store, uint32_t max_age_days, size_t *out_deleted) {
+    if (store == nullptr) return FLY_ERR_INVALID_ARG;
+    if (out_deleted != nullptr) *out_deleted = 0;
+    uint64_t now = fly_now_ms();
+    uint64_t window_ms = (uint64_t)max_age_days * 86400ull * 1000ull;
+    if (max_age_days == 0u || now <= window_ms) return FLY_OK;
+    uint64_t cutoff = now - window_ms;
+
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM trace_turns WHERE started_ms < ?1;", -1, &st, nullptr) != SQLITE_OK) {
+        (void)sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)cutoff);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) {
+        (void)sqlite3_exec(store->db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return FLY_ERR_IO;
+    }
+    size_t deleted = (size_t)sqlite3_changes(store->db);
+    (void)sqlite3_exec(
+        store->db,
+        "DELETE FROM blobs WHERE mime_type = '" TRACE_WIRE_MIME "' "
+        "AND sha256 NOT IN (SELECT blob_sha256 FROM trace_events WHERE blob_sha256 IS NOT NULL);",
+        nullptr, nullptr, nullptr
+    );
+    if (sqlite3_exec(store->db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) return FLY_ERR_IO;
+    if (out_deleted != nullptr) *out_deleted = deleted;
+    return FLY_OK;
+}
+
+fly_status_t fly_store_trace_export_jsonl(fly_store_t *store, const char *session_id, size_t limit, fly_buf_t *out) {
+    if (store == nullptr || out == nullptr) return FLY_ERR_INVALID_ARG;
+    fly_trace_turn_record_t *items = nullptr;
+    size_t count = 0;
+    fly_status_t st = fly_store_trace_list(store, session_id, limit, &items, &count);
+    if (st != FLY_OK) return st;
+
+    for (size_t i = count; i > 0; --i) {
+        fly_trace_turn_t *tr = calloc(1, sizeof(*tr));
+        if (tr == nullptr) { free(items); return FLY_ERR_NO_MEMORY; }
+        if (fly_store_trace_load(store, items[i - 1u].id, tr) == FLY_OK) {
+            (void)fly_buf_append_fmt(out, "{\"type\":\"trace_turn\",\"id\":%lld,\"session_id\":", (long long)tr->db_id);
+            (void)fly_json_write_escaped_string(out, tr->session_id, strlen(tr->session_id));
+            (void)fly_buf_append_cstr(out, ",\"entry_id\":");
+            if (tr->entry_id[0]) (void)fly_json_write_escaped_string(out, tr->entry_id, strlen(tr->entry_id));
+            else (void)fly_buf_append_cstr(out, "null");
+            (void)fly_buf_append_fmt(out, ",\"started_ms\":%llu,\"duration_us\":%llu,\"ttft_us\":%llu,\"provider\":",
+                                     (unsigned long long)tr->started_ms,
+                                     (unsigned long long)(tr->end_us > tr->start_us ? tr->end_us - tr->start_us : 0u),
+                                     (unsigned long long)tr->ttft_us);
+            (void)fly_json_write_escaped_string(out, tr->provider, strlen(tr->provider));
+            (void)fly_buf_append_cstr(out, ",\"model\":");
+            (void)fly_json_write_escaped_string(out, tr->model, strlen(tr->model));
+            (void)fly_buf_append_cstr(out, ",\"tool_mode\":");
+            (void)fly_json_write_escaped_string(out, tr->tool_mode, strlen(tr->tool_mode));
+            (void)fly_buf_append_cstr(out, ",\"prompt_hash\":");
+            (void)fly_json_write_escaped_string(out, tr->prompt_hash, strlen(tr->prompt_hash));
+            (void)fly_buf_append_cstr(out, ",\"status\":");
+            (void)fly_json_write_escaped_string(out, tr->status, strlen(tr->status));
+            (void)fly_buf_append_fmt(out, ",\"cost_total\":%.6f,\"dropped_spans\":%u,\"events\":[",
+                                     tr->cost_total, tr->dropped_spans);
+            for (size_t j = 0; j < tr->span_count; ++j) {
+                const fly_trace_span_t *sp = &tr->spans[j];
+                if (j > 0) (void)fly_buf_append_ch(out, ',');
+                (void)fly_buf_append_fmt(out, "{\"seq\":%zu,\"cat\":\"%s\",\"status\":\"%s\",\"start_us\":%llu,\"end_us\":%llu,\"title\":",
+                                         j, trace_cat_str(sp->cat), trace_status_str(sp->status),
+                                         (unsigned long long)sp->start_us, (unsigned long long)sp->end_us);
+                (void)fly_json_write_escaped_string(out, sp->title, strlen(sp->title));
+                (void)fly_buf_append_cstr(out, ",\"detail\":");
+                (void)fly_json_write_escaped_string(out, sp->detail, strlen(sp->detail));
+                (void)fly_buf_append_fmt(out, ",\"bytes_in\":%llu,\"bytes_out\":%llu,\"in_tok\":%llu,\"out_tok\":%llu,\"cache_read\":%llu,\"cache_write\":%llu",
+                                         (unsigned long long)sp->bytes_in, (unsigned long long)sp->bytes_out,
+                                         (unsigned long long)sp->in_tok, (unsigned long long)sp->out_tok,
+                                         (unsigned long long)sp->cache_read, (unsigned long long)sp->cache_write);
+                if (sp->wire_sha256[0]) {
+                    (void)fly_buf_append_cstr(out, ",\"wire_sha256\":");
+                    (void)fly_json_write_escaped_string(out, sp->wire_sha256, strlen(sp->wire_sha256));
+                }
+                if (sp->blob_sha256[0]) {
+                    (void)fly_buf_append_cstr(out, ",\"blob_sha256\":");
+                    (void)fly_json_write_escaped_string(out, sp->blob_sha256, strlen(sp->blob_sha256));
+                }
+                (void)fly_buf_append_ch(out, '}');
+            }
+            (void)fly_buf_append_cstr(out, "]}\n");
+        }
+        fly_trace_turn_free(tr);
+        free(tr);
+    }
+    free(items);
     return FLY_OK;
 }

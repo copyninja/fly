@@ -3,6 +3,7 @@
 
 #include "fly/ai.h"
 #include "fly/base.h"
+#include "fly/trace.h"
 
 /*
  * Minimal C23 SQLite boundary ("SQLite where we can, JSON where we must").
@@ -448,6 +449,68 @@ void fly_template_array_free(fly_template_record_t *items, size_t count);
 [[nodiscard]] fly_status_t fly_store_template_del(fly_store_t *store, const char *name);
 /* A consistent copy of the whole database at dest_path (its folder must exist). */
 [[nodiscard]] fly_status_t fly_store_backup_db(fly_store_t *store, const char *dest_path);
+
+/* Persisted format-agnostic turn traces (X-ray backend & prompt/agent tuning). */
+typedef struct fly_trace_turn_record {
+    int64_t  id;
+    char     session_id[64];
+    char     entry_id[64];
+    uint64_t started_ms;
+    uint64_t duration_us;
+    uint64_t ttft_us;
+    char     provider[48];
+    char     model[128];
+    char     tool_mode[16];
+    char     prompt_hash[65];
+    char     status[16];
+    uint64_t in_tokens;
+    uint64_t out_tokens;
+    uint64_t cache_read;
+    uint64_t cache_write;
+    double   cost_total;
+    uint32_t turn_steps;
+    uint32_t tool_calls;
+    uint32_t error_count;
+    uint32_t dropped_spans;
+} fly_trace_turn_record_t;
+
+[[nodiscard]] fly_status_t fly_store_trace_save(
+    fly_store_t            *store,
+    const fly_trace_turn_t *turn,
+    int64_t                *out_turn_id
+);
+/* session_id nullptr or "" = recent turns across all sessions, newest first. */
+[[nodiscard]] fly_status_t fly_store_trace_list(
+    fly_store_t              *store,
+    const char               *session_id,
+    size_t                    limit,
+    fly_trace_turn_record_t **out_items,
+    size_t                   *out_count
+);
+[[nodiscard]] fly_status_t fly_store_trace_count(
+    fly_store_t *store,
+    const char  *session_id,
+    size_t      *out_count
+);
+/* Reconstructs a saved turn and its events (plus redacted wire blobs if stored). Caller calls fly_trace_turn_free(). */
+[[nodiscard]] fly_status_t fly_store_trace_load(
+    fly_store_t      *store,
+    int64_t           turn_id,
+    fly_trace_turn_t *out
+);
+/* Rolling retention cleanup (e.g. 30 days) + orphaned trace blob GC. */
+[[nodiscard]] fly_status_t fly_store_trace_prune(
+    fly_store_t *store,
+    uint32_t     max_age_days,
+    size_t      *out_deleted
+);
+/* Neutral JSONL export of saved traces (seam for future standard exporters). */
+[[nodiscard]] fly_status_t fly_store_trace_export_jsonl(
+    fly_store_t *store,
+    const char  *session_id,
+    size_t       limit,
+    fly_buf_t   *out
+);
 
 /* Explicit JSONL export for human inspection / interoperability. */
 [[nodiscard]] fly_status_t fly_store_export_jsonl(fly_store_t *store, const char *session_id, fly_buf_t *out);

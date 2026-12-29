@@ -474,6 +474,9 @@ static void rt_persist_message(fly_runtime_t *rt, const fly_message_t *msg) {
     if (fly_store_entry_append(rt->store, &e) == FLY_OK) {
         snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", e.id);
         snprintf(rt->session.leaf_id, sizeof(rt->session.leaf_id), "%s", e.id);
+        if (msg->role == FLY_ROLE_USER) {
+            fly_trace_turn_set_entry(e.id);
+        }
         /* Silently capture a shadow-git checkpoint on each user turn for coupled file+DAG rewind. */
         if (msg->role == FLY_ROLE_USER && !rt->opts.no_session &&
             rt->cwd[0] != '\0' && strcmp(rt->cwd, "/") != 0) {
@@ -499,22 +502,43 @@ static void rt_event_listener(const fly_agent_event_t *ev, void *ctx) {
         char mscope[96], trust_dec[16] = "unset";
         const char *ms = fly_runtime_memory_scope(rt, mscope, sizeof(mscope));
         if (rt->store) (void)fly_store_trust_get(rt->store, fly_runtime_trust_key(rt), trust_dec);
+        rt->trace_turn_cost = 0.0;
+        snprintf(rt->trace_turn_status, sizeof(rt->trace_turn_status), "ok");
+        const char *tmode = rt->tool_mode == 1 ? "ask" : rt->tool_mode == 2 ? "readonly" : "auto";
+        char phash[65] = { 0 };
+        if (rt->system_prompt_buf != nullptr && rt->system_prompt_buf[0] != '\0') {
+            fly_trace_sha256_hex((const uint8_t *)rt->system_prompt_buf, strlen(rt->system_prompt_buf), phash);
+        }
         (void)fly_trace_turn_begin(rt->session.id, rt->model_buf, "");
+        fly_trace_turn_set_meta(rt->provider_buf, tmode, phash);
         fly_trace_span_simple(FLY_TRACE_CAT_DECISION, strcmp(trust_dec, "deny") == 0 ? FLY_TRACE_BLOCKED : FLY_TRACE_OK,
                               "context", "ws=%s trust=%s mode=%s mem=%s docs=%zu",
                               rt->workspace.id[0] ? rt->workspace.name : "independent",
                               trust_dec,
-                              rt->tool_mode == 1 ? "ask" : rt->tool_mode == 2 ? "readonly" : "auto",
+                              tmode,
                               strncmp(ms, "ws:", 3) == 0 ? "workspace" : strcmp(ms, "global") == 0 ? "global" : "folder",
                               rt->project_doc_count);
     } else if (ev->kind == FLY_AGENT_EV_MESSAGE_UPDATE) {
         fly_trace_turn_mark_ttft();
     } else if (ev->kind == FLY_AGENT_EV_END) {
-        fly_trace_turn_end();
+        fly_trace_turn_set_status(rt->trace_turn_status, rt->trace_turn_cost);
+        fly_trace_turn_t *snap = calloc(1, sizeof(*snap));
+        if (snap != nullptr && fly_trace_turn_end_snapshot(snap)) {
+            if (rt->store != nullptr && !rt->opts.no_session) {
+                (void)fly_store_trace_save(rt->store, snap, nullptr);
+            }
+            fly_trace_turn_free(snap);
+        } else {
+            fly_trace_turn_end();
+        }
+        free(snap);
     }
     if (ev->kind == FLY_AGENT_EV_MESSAGE_END && ev->message != nullptr) {
         rt_persist_message(rt, ev->message);
         if (ev->message->role == FLY_ROLE_ASSISTANT) {
+            if (ev->message->stop_reason == FLY_STOP_ERROR) snprintf(rt->trace_turn_status, sizeof(rt->trace_turn_status), "error");
+            else if (ev->message->stop_reason == FLY_STOP_ABORTED) snprintf(rt->trace_turn_status, sizeof(rt->trace_turn_status), "aborted");
+            rt->trace_turn_cost += ev->message->usage.cost.total;
             fly_trace_span_t ps = {
                 .in_tok = ev->message->usage.input,
                 .out_tok = ev->message->usage.output,
@@ -1183,6 +1207,7 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
         uint64_t now = fly_now_ms();
         uint64_t cutoff = now > 3600000ull ? now - 3600000ull : 0;
         if (cutoff > 0) (void)fly_store_session_prune_empty(rt->store, rt->session.id, cutoff);
+        (void)fly_store_trace_prune(rt->store, 30u, nullptr);
     }
     if (opts->session_name != nullptr && opts->session_name[0] != '\0') {
         (void)fly_store_session_set_name(rt->store, rt->session.id, opts->session_name);

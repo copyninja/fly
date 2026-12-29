@@ -119,6 +119,8 @@ typedef struct fly_runtime {
     fly_usage_t             session_usage;
     uint32_t                compact_count;
     bool                    turn_modified_files;
+    double                  trace_turn_cost;
+    char                    trace_turn_status[16];
     uint8_t                 tool_mode; /* 0=auto, 1=ask, 2=readonly */
     int                   (*approve_tool_fn)(const fly_approval_req_t *req, void *ctx); /* fly_approval_t, plus FLY_APPROVE_SESSION */
     void                  (*tool_allowed_fn)(const char *tool_call_id, const char *why, void *ctx); /* why one ran unasked, or how */

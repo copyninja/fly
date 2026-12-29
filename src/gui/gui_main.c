@@ -14278,16 +14278,19 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             snprintf(app.status_msg, sizeof(app.status_msg),
                                      next ? "X-ray: Full wire capture on (redacted)" : "X-ray: Metadata only");
                         } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("XrayPrevBtn")))) {
-                            size_t tc = fly_trace_turn_count();
+                            size_t tc = 0;
+                            (void)gui_xray_load_turn(&app, app.xray_turn_idx, nullptr, &tc, nullptr);
                             if (tc > 0 && app.xray_turn_idx + 1u < tc) { app.xray_turn_idx++; app.xray_open_span = -1; }
                         } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("XrayNextBtn")))) {
                             if (app.xray_turn_idx > 0) { app.xray_turn_idx--; app.xray_open_span = -1; }
                         } else if (Clay_PointerOver(Clay_GetElementId(CLAY_STRING("XrayCopyBtn")))) {
                             fly_trace_turn_t *tr = calloc(1, sizeof(*tr));
-                            if (tr && fly_trace_snapshot_turn(app.xray_turn_idx, tr)) {
+                            if (tr && gui_xray_load_turn(&app, app.xray_turn_idx, tr, nullptr, nullptr)) {
                                 fly_buf_t xb;
                                 fly_buf_init(&xb);
                                 (void)fly_buf_append_fmt(&xb, "Turn #%llu (%s)\n", (unsigned long long)tr->seq, tr->model);
+                                if (tr->prompt_hash[0]) (void)fly_buf_append_fmt(&xb, "prompt_hash: %s\n", tr->prompt_hash);
+                                if (tr->dropped_spans > 0) (void)fly_buf_append_fmt(&xb, "dropped_spans: %u\n", tr->dropped_spans);
                                 for (size_t i = 0; i < tr->span_count; i++) {
                                     const fly_trace_span_t *sp = &tr->spans[i];
                                     (void)fly_buf_append_fmt(&xb, "[%s] %s: %s\n",
@@ -14316,7 +14319,7 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                             if (!hit) {
                                 size_t nsp = 0;
                                 fly_trace_turn_t *tr = calloc(1, sizeof(*tr));
-                                if (tr && fly_trace_snapshot_turn(app.xray_turn_idx, tr)) nsp = tr->span_count;
+                                if (tr && gui_xray_load_turn(&app, app.xray_turn_idx, tr, nullptr, nullptr)) nsp = tr->span_count;
                                 fly_trace_turn_free(tr);
                                 free(tr);
                                 for (size_t i = 0; i < nsp; i++) {

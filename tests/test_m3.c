@@ -8,6 +8,7 @@
 #include "fly/tools.h"
 #include "fly/trace.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -824,33 +825,112 @@ static void redact_cb(char *buf, size_t len) {
     (void)fly_guardrails_redact_secrets(buf, len);
 }
 
+typedef struct trace_worker_arg {
+    const char *sid;
+    const char *tag;
+    bool        ok;
+} trace_worker_arg_t;
+
+static void *trace_worker_fn(void *arg) {
+    trace_worker_arg_t *w = (trace_worker_arg_t *)arg;
+    (void)fly_trace_turn_begin(w->sid, "m-tls", w->tag);
+    for (int i = 0; i < 6; i++) {
+        fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_OK, w->tag, "step %d", i);
+    }
+    fly_trace_turn_t snap = {};
+    w->ok = fly_trace_turn_end_snapshot(&snap) && strcmp(snap.session_id, w->sid) == 0 && snap.span_count == 6u;
+    for (size_t i = 0; w->ok && i < snap.span_count; i++) {
+        if (strcmp(snap.spans[i].title, w->tag) != 0) w->ok = false;
+    }
+    fly_trace_turn_free(&snap);
+    return nullptr;
+}
+
 static void test_trace(void) {
     fly_trace_clear();
     fly_trace_set_redactor(redact_cb);
     fly_trace_set_capture_wire(false);
     (void)fly_trace_turn_begin("s1", "claude-opus-4-6", "hello sk-abcdefghijklmnopqrstuvwxyz");
+    fly_trace_turn_set_meta("anthropic", "ask", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    fly_trace_turn_set_entry("e1");
     fly_trace_turn_mark_ttft();
     fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_OK, "guardrails", "ok");
     static const char wire[] = "{\"prompt\":\"sk-abcdefghijklmnopqrstuvwxyz\"}";
     fly_trace_span_t ws = { .cat = FLY_TRACE_CAT_WIRE, .status = FLY_TRACE_OK, .bytes_out = sizeof(wire) - 1u };
     snprintf(ws.title, sizeof(ws.title), "anthropic");
     fly_trace_span_add(&ws, wire, sizeof(wire) - 1u);
+    fly_trace_turn_set_status("ok", 0.0125);
     fly_trace_turn_end();
 
     fly_trace_turn_t tr = {};
     CHECK(fly_trace_turn_count() == 1 && fly_trace_snapshot_turn(0, &tr));
-    CHECK(!tr.active && tr.ttft_us > 0 && tr.span_count == 2);
+    CHECK(!tr.active && tr.span_count == 2 && tr.dropped_spans == 0);
     CHECK(strstr(tr.prompt, "sk-abcd") == nullptr && !tr.wire_captured && tr.spans[1].payload == nullptr);
+    CHECK(strlen(tr.spans[1].wire_sha256) == 64u); /* hashed even in meta-only mode */
+    CHECK(strcmp(tr.provider, "anthropic") == 0 && strcmp(tr.tool_mode, "ask") == 0 && strcmp(tr.entry_id, "e1") == 0);
     fly_trace_turn_free(&tr);
 
     /* Opt-in full wire mode captures and redacts payload. */
     fly_trace_set_capture_wire(true);
     (void)fly_trace_turn_begin("s2", "gpt-4o", "ping");
     fly_trace_span_add(&ws, wire, sizeof(wire) - 1u);
-    fly_trace_turn_end();
-    CHECK(fly_trace_snapshot_turn(0, &tr) && tr.wire_captured && tr.spans[0].payload != nullptr);
-    CHECK(strstr(tr.spans[0].payload, "sk-abcd") == nullptr);
-    fly_trace_turn_free(&tr);
+    fly_trace_turn_t full_snap = {};
+    CHECK(fly_trace_turn_end_snapshot(&full_snap) && full_snap.wire_captured && full_snap.spans[0].payload != nullptr);
+    CHECK(strstr(full_snap.spans[0].payload, "sk-abcd") == nullptr);
+
+    /* Dropped-span counter increments past FLY_TRACE_SPAN_CAP instead of silently losing count. */
+    (void)fly_trace_turn_begin("s-drop", "gpt-4o", "many");
+    for (size_t i = 0; i < FLY_TRACE_SPAN_CAP + 5u; i++) {
+        fly_trace_span_simple(FLY_TRACE_CAT_DECISION, FLY_TRACE_OK, "s", "x");
+    }
+    fly_trace_turn_t drop_snap = {};
+    CHECK(fly_trace_turn_end_snapshot(&drop_snap) && drop_snap.span_count == FLY_TRACE_SPAN_CAP && drop_snap.dropped_spans == 5u);
+    fly_trace_turn_free(&drop_snap);
+
+    /* Per-thread active turn isolation under concurrent workers. */
+    trace_worker_arg_t a = { .sid = "ta", .tag = "alpha" }, b = { .sid = "tb", .tag = "beta" };
+    pthread_t th1, th2;
+    CHECK(pthread_create(&th1, nullptr, trace_worker_fn, &a) == 0);
+    CHECK(pthread_create(&th2, nullptr, trace_worker_fn, &b) == 0);
+    pthread_join(th1, nullptr);
+    pthread_join(th2, nullptr);
+    CHECK(a.ok && b.ok);
+
+    /* SQLite persistence: save, list, load (with redacted blob), dedup, JSONL export, 30-day prune. */
+    fly_store_t *store = nullptr;
+    CHECK(fly_store_open(":memory:", &store) == FLY_OK);
+    int64_t tid1 = 0, tid2 = 0, tid_old = 0;
+    CHECK(fly_store_trace_save(store, &full_snap, &tid1) == FLY_OK && tid1 > 0);
+    CHECK(fly_store_trace_save(store, &full_snap, &tid2) == FLY_OK && tid2 > tid1);
+    fly_trace_turn_t old_t = full_snap;
+    old_t.started_ms = fly_now_ms() - 40ull * 86400ull * 1000ull;
+    CHECK(fly_store_trace_save(store, &old_t, &tid_old) == FLY_OK && tid_old > 0);
+    fly_trace_turn_free(&full_snap);
+
+    size_t cnt = 0;
+    CHECK(fly_store_trace_count(store, "s2", &cnt) == FLY_OK && cnt == 3u);
+    fly_trace_turn_record_t *recs = nullptr;
+    size_t rcnt = 0;
+    CHECK(fly_store_trace_list(store, "s2", 10u, &recs, &rcnt) == FLY_OK && rcnt == 3u);
+    free(recs);
+
+    fly_trace_turn_t loaded = {};
+    CHECK(fly_store_trace_load(store, tid1, &loaded) == FLY_OK);
+    CHECK(loaded.db_id == tid1 && loaded.span_count == 1u && loaded.spans[0].payload != nullptr);
+    CHECK(strstr(loaded.spans[0].payload, "sk-abcd") == nullptr);
+    CHECK(strlen(loaded.spans[0].blob_sha256) == 64u && strlen(loaded.spans[0].wire_sha256) == 64u);
+    fly_trace_turn_free(&loaded);
+
+    fly_buf_t jsonl;
+    fly_buf_init(&jsonl);
+    CHECK(fly_store_trace_export_jsonl(store, "s2", 10u, &jsonl) == FLY_OK && jsonl.data != nullptr);
+    CHECK(strstr(jsonl.data, "\"type\":\"trace_turn\"") != nullptr && strstr(jsonl.data, "\"events\":[") != nullptr);
+    fly_buf_free(&jsonl);
+
+    size_t deleted = 0;
+    CHECK(fly_store_trace_prune(store, 30u, &deleted) == FLY_OK && deleted == 1u);
+    CHECK(fly_store_trace_count(store, "s2", &cnt) == FLY_OK && cnt == 2u);
+    fly_store_close(store);
 
     /* Ring caps at FLY_TRACE_TURN_CAP. */
     for (size_t i = 0; i < FLY_TRACE_TURN_CAP + 3u; i++) {

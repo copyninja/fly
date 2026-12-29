@@ -751,6 +751,7 @@ bool file_menu_active(const gui_app_t *app);
 int  find_at_mention_start(const char *buf, size_t caret, char *out_query, size_t qcap);
 
 void gui_effective_panel_widths(const gui_app_t *app, float *out_sidebar_w, float *out_drawer_w, float *out_pane_w);
+bool gui_xray_load_turn(gui_app_t *app, size_t rev_idx, fly_trace_turn_t *out, size_t *out_total, bool *out_from_db);
 void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h);
 void gui_draw_overlays(gui_app_t *app, const gui_theme_t *th, float stream_inner_w);
 void gui_draw_settings_page(gui_app_t *app, const gui_theme_t *th, float stream_inner_w);

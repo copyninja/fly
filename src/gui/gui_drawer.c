@@ -6,6 +6,55 @@
 #include <stdio.h>
 #include <time.h>
 
+bool gui_xray_load_turn(gui_app_t *app, size_t rev_idx, fly_trace_turn_t *out, size_t *out_total, bool *out_from_db) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (out_total) *out_total = 0;
+    if (out_from_db) *out_from_db = false;
+    if (!app) return false;
+
+    if (app->rt && app->rt->store && !app->rt->opts.no_session && app->rt->session.id[0]) {
+        bool has_active = false;
+        fly_trace_turn_t *active = calloc(1, sizeof(*active));
+        if (active && fly_trace_snapshot_session_active(app->rt->session.id, active)) {
+            has_active = true;
+        }
+        fly_trace_turn_record_t *recs = nullptr;
+        size_t db_cnt = 0;
+        (void)fly_store_trace_list(app->rt->store, app->rt->session.id, 100u, &recs, &db_cnt);
+        size_t total = (has_active ? 1u : 0u) + db_cnt;
+        if (total > 0) {
+            if (out_total) *out_total = total;
+            bool ok = false;
+            if (out && rev_idx < total) {
+                if (has_active && rev_idx == 0) {
+                    *out = *active;
+                    active->span_count = 0;
+                    if (out_from_db) *out_from_db = false;
+                    ok = true;
+                } else {
+                    size_t db_idx = rev_idx - (has_active ? 1u : 0u);
+                    if (db_idx < db_cnt && fly_store_trace_load(app->rt->store, recs[db_idx].id, out) == FLY_OK) {
+                        if (out_from_db) *out_from_db = true;
+                        ok = true;
+                    }
+                }
+            }
+            free(recs);
+            if (active) { fly_trace_turn_free(active); free(active); }
+            return ok;
+        }
+        free(recs);
+        if (active) { fly_trace_turn_free(active); free(active); }
+    }
+
+    size_t mem_cnt = fly_trace_turn_count();
+    if (out_total) *out_total = mem_cnt;
+    if (out && rev_idx < mem_cnt) {
+        return fly_trace_snapshot_turn(rev_idx, out);
+    }
+    return false;
+}
+
 void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) {
     const Clay_Color bg = th->bg, sidebar_bg = th->sidebar_bg, card = th->card, card_hi = th->card_hi;
     const Clay_Color err_bg = th->err_bg, border = th->border, accent = th->accent, accent_bg = th->accent_bg;
@@ -30,8 +79,14 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                 }) {
                     if (app->drawer_mode == 7) {
                         /* --- X-ray turn trace inspector (order: B Decisions -> C Wire -> A Perf/Cost) --- */
-                        size_t tcnt = fly_trace_turn_count();
-                        if (app->xray_turn_idx >= tcnt) app->xray_turn_idx = tcnt > 0 ? tcnt - 1u : 0;
+                        size_t tcnt = 0;
+                        bool from_db = false;
+                        fly_trace_turn_t *tr = calloc(1, sizeof(*tr));
+                        bool loaded = tr && gui_xray_load_turn(app, app->xray_turn_idx, tr, &tcnt, &from_db);
+                        if (!loaded && tcnt > 0 && app->xray_turn_idx >= tcnt) {
+                            app->xray_turn_idx = tcnt - 1u;
+                            loaded = tr && gui_xray_load_turn(app, app->xray_turn_idx, tr, &tcnt, &from_db);
+                        }
                         bool wire_on = fly_trace_capture_wire();
                         CLAY({
                             .layout = {
@@ -71,8 +126,7 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 emit_ui_icon(app, FLY_ICON_CLOSE, 12.0f, text_dim);
                             }
                         }
-                        fly_trace_turn_t *tr = calloc(1, sizeof(*tr));
-                        if (!tr || tcnt == 0 || !fly_trace_snapshot_turn(app->xray_turn_idx, tr)) {
+                        if (!loaded) {
                             free(tr);
                             CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = { 8, 8, 12, 12 }, .childGap = 6 } }) {
                                 CLAY_TEXT(CLAY_STRING("No turns captured yet."),
@@ -125,16 +179,18 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                 tot_u.cache_read += sp->cache_read;
                                 tot_u.cache_write += sp->cache_write;
                             }
-                            double est_cost = 0.0;
-                            bool has_cost = fly_usage_cost(tr->model, &tot_u, &est_cost);
-                            char sum_line[192];
+                            double est_cost = tr->cost_total;
+                            bool has_cost = est_cost > 0.0 || fly_usage_cost(tr->model, &tot_u, &est_cost);
+                            char sum_line[224];
                             if (has_cost) {
                                 snprintf(sum_line, sizeof(sum_line), "%s · %s · %.0f ms · $%.4f",
-                                         tr->model[0] ? tr->model : "model", tr->active ? "live" : "done",
+                                         tr->model[0] ? tr->model : "model",
+                                         tr->active ? "live" : (from_db ? "saved" : "done"),
                                          (double)wall_us / 1000.0, est_cost);
                             } else {
                                 snprintf(sum_line, sizeof(sum_line), "%s · %s · %.0f ms",
-                                         tr->model[0] ? tr->model : "model", tr->active ? "live" : "done",
+                                         tr->model[0] ? tr->model : "model",
+                                         tr->active ? "live" : (from_db ? "saved" : "done"),
                                          (double)wall_us / 1000.0);
                             }
                             CLAY({
@@ -168,12 +224,26 @@ void gui_draw_drawer_panel(gui_app_t *app, const gui_theme_t *th, float body_h) 
                                     if (wc >= 1.0f) CLAY({ .layout = { .sizing = { CLAY_SIZING_FIXED(wc), CLAY_SIZING_FIXED(8) } }, .backgroundColor = accent }) {}
                                     if (wr >= 1.0f) CLAY({ .layout = { .sizing = { CLAY_SIZING_FIXED(wr), CLAY_SIZING_FIXED(8) } }, .backgroundColor = green }) {}
                                 }
-                                char leg[128];
-                                snprintf(leg, sizeof(leg), "TTFT %.0f ms · Decisions %.0f ms%s · Wire %.0f ms",
-                                         (double)tr->ttft_us / 1000.0, (double)dec_us / 1000.0,
-                                         blocked_n > 0 ? " (blocked)" : "", (double)wire_us / 1000.0);
+                                char leg[192];
+                                if (tr->prompt_hash[0]) {
+                                    snprintf(leg, sizeof(leg), "TTFT %.0f ms · Dec %.0f ms%s · Wire %.0f ms · prompt %.8s",
+                                             (double)tr->ttft_us / 1000.0, (double)dec_us / 1000.0,
+                                             blocked_n > 0 ? " (blocked)" : "", (double)wire_us / 1000.0,
+                                             tr->prompt_hash);
+                                } else {
+                                    snprintf(leg, sizeof(leg), "TTFT %.0f ms · Decisions %.0f ms%s · Wire %.0f ms",
+                                             (double)tr->ttft_us / 1000.0, (double)dec_us / 1000.0,
+                                             blocked_n > 0 ? " (blocked)" : "", (double)wire_us / 1000.0);
+                                }
                                 CLAY_TEXT(str_arena_cstr(&app->sarena, leg),
                                           CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = text_dim }));
+                                if (tr->dropped_spans > 0) {
+                                    char drop_msg[64];
+                                    snprintf(drop_msg, sizeof(drop_msg), "Warning: %u spans dropped (> %zu cap)",
+                                             tr->dropped_spans, FLY_TRACE_SPAN_CAP);
+                                    CLAY_TEXT(str_arena_cstr(&app->sarena, drop_msg),
+                                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = amber }));
+                                }
                             }
 
                             /* Section order: B (Decisions & Safety), C (Wire Payloads), A (Performance & Cost) */
