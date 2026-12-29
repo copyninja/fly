@@ -3168,16 +3168,24 @@ static void clear_stream_view(gui_app_t *app) {
 
 static void load_session_blocks(gui_app_t *app, const char *session_id) {
     if (!app->rt || !app->rt->store || !session_id) return;
+    char sid[64];
+    snprintf(sid, sizeof(sid), "%s", session_id);
     /* Opening a session that is waiting to be deleted (favorites, /tree) keeps it. */
-    if (app->undo.kind == UNDO_DELETE_SESSION && strcmp(app->undo.sid, session_id) == 0) {
+    if (app->undo.kind == UNDO_DELETE_SESSION && strcmp(app->undo.sid, sid) == 0) {
         app->undo.kind = UNDO_NONE;
         refresh_sessions(app);
     }
-    if (fly_runtime_switch_session(app->rt, session_id) != FLY_OK) return;
+    if (fly_runtime_switch_session(app->rt, sid) != FLY_OK) {
+        refresh_sessions(app);
+        snprintf(app->status_msg, sizeof(app->status_msg), "That session is no longer saved");
+        return;
+    }
+    /* Refresh immediately so an empty session pruned on switch disappears from the sidebar. */
+    refresh_sessions(app);
     clear_blocks_with_textures(app);
     fly_entry_record_t *entries = nullptr;
     size_t count = 0;
-    if (fly_store_build_context_entries(app->rt->store, session_id, nullptr, &entries, &count) == FLY_OK) {
+    if (fly_store_build_context_entries(app->rt->store, sid, nullptr, &entries, &count) == FLY_OK) {
         fly_blocks_load_entries(&app->blocks, entries, count);
         fly_entry_record_array_free(entries, count);
     }
@@ -3192,7 +3200,7 @@ static void load_session_blocks(gui_app_t *app, const char *session_id) {
     if (app->rt->session.name[0] != '\0') {
         snprintf(app->status_msg, sizeof(app->status_msg), "Opened: %.64s", app->rt->session.name);
     } else {
-        snprintf(app->status_msg, sizeof(app->status_msg), "Opened session %.12s", session_id);
+        snprintf(app->status_msg, sizeof(app->status_msg), "Opened session %.12s", sid);
     }
 }
 
